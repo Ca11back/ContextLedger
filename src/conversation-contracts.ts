@@ -118,6 +118,16 @@ export interface TurnList {
   cursor: string | null;
 }
 
+export interface ConversationActivity {
+  /** Nonempty local dates with 24 counts in wall-clock hour order. */
+  days: { date: string; hours: number[] }[];
+}
+
+export interface ConversationActivityTurns {
+  turns: Pick<TurnSummary, 'turnIndex' | 'receivedAt'>[];
+  cursor: string | null;
+}
+
 export type Fragment =
   | { type: 'turn'; turn: TurnSummary }
   | { type: 'reset'; turnIndex: number; reason: 'window_changed' | 'no_prefix' }

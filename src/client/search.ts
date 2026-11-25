@@ -72,6 +72,11 @@ export function validateAppSearch(input: Record<string, unknown>): AppSearch {
   return appSearchSchema.parse(input);
 }
 
+/** Open a conversation or an exact turn while preserving the active list filters. */
+export function openAt(search: AppSearch, c: number, t?: number): AppSearch {
+  return validateAppSearch({ ...search, pane: undefined, c, t, r: undefined });
+}
+
 export function hasFilters(search: AppSearch): boolean {
   return filterKeys.some((key) => search[key] !== undefined);
 }

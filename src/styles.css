@@ -423,6 +423,257 @@ fieldset {
   max-width: 760px;
   overflow-wrap: anywhere;
 }
+.conversation-activity {
+  /* Keep the visually hidden date and hour inputs inside the reader scroll pane. */
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 850px;
+  margin-block-start: 3px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.conversation-activity summary {
+  padding: 7px 12px;
+  cursor: pointer;
+  color: var(--lineage-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.activity-content {
+  min-inline-size: 0;
+  display: grid;
+  gap: 10px;
+  padding: 2px 11px 10px;
+}
+.activity-toolbar,
+.activity-pages,
+.activity-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.activity-toolbar {
+  justify-content: space-between;
+}
+.activity-range,
+.activity-hours,
+.activity-date,
+.activity-weekday-table {
+  font-variant-numeric: tabular-nums;
+}
+.activity-pages .ghost {
+  min-block-size: 30px;
+  padding-block: 2px;
+}
+.activity-months {
+  display: grid;
+  inline-size: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  align-items: start;
+  gap: 6px 12px;
+}
+.activity-month {
+  inline-size: 100%;
+  table-layout: fixed;
+  border-spacing: 3px;
+  text-align: center;
+}
+.activity-month caption {
+  padding-inline-start: 3px;
+  text-align: start;
+  font-size: 13px;
+  font-weight: 600;
+}
+.activity-month th {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+.activity-month td {
+  padding: 0;
+}
+.activity-date {
+  display: block;
+  position: relative;
+  cursor: pointer;
+}
+.activity-date-tile {
+  display: grid;
+  place-content: center;
+  min-block-size: 34px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--activity-heat);
+  font-size: 11px;
+  line-height: 1.15;
+}
+.activity-date-tile small {
+  min-inline-size: 0;
+  color: var(--lineage-ink);
+  font-size: 10px;
+}
+.activity-date[data-heat="0"] small {
+  color: var(--muted);
+}
+.activity-date:hover .activity-date-tile {
+  border-color: var(--rail);
+}
+.activity-date input:checked + .activity-date-tile {
+  border-color: var(--lineage);
+  box-shadow: inset 0 0 0 1px var(--lineage);
+}
+.activity-date input:focus-visible + .activity-date-tile {
+  outline: 2px solid var(--lineage-ink);
+  outline-offset: 1px;
+}
+.conversation-activity [data-heat="0"] {
+  --activity-heat: var(--paper);
+}
+.conversation-activity [data-heat="1"] {
+  --activity-heat: color-mix(in srgb, var(--lineage) 12%, var(--sheet));
+}
+.conversation-activity [data-heat="2"] {
+  --activity-heat: color-mix(in srgb, var(--lineage) 23%, var(--sheet));
+}
+.conversation-activity [data-heat="3"] {
+  --activity-heat: color-mix(in srgb, var(--lineage) 35%, var(--sheet));
+}
+.conversation-activity [data-heat="4"] {
+  --activity-heat: color-mix(in srgb, var(--lineage) 46%, var(--sheet));
+}
+.activity-legend [data-heat] {
+  padding-inline: 6px;
+  border-radius: 4px;
+  background: var(--activity-heat);
+  font-size: 11px;
+}
+.activity-day-detail {
+  display: grid;
+  gap: 5px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--rule);
+}
+.activity-day-detail h2 {
+  font-size: 14px;
+}
+.activity-hours {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+}
+.activity-hour {
+  min-inline-size: 0;
+  position: relative;
+  text-align: center;
+}
+label.activity-hour {
+  cursor: pointer;
+}
+.activity-hour-plot {
+  display: flex;
+  justify-content: center;
+  align-items: end;
+  block-size: 80px;
+  padding-block-start: 15px;
+  border-block-end: 1px solid var(--rule);
+}
+.activity-hour input:focus-visible + .activity-hour-plot {
+  outline: 2px solid var(--lineage-ink);
+  outline-offset: 1px;
+}
+.activity-hour-bar {
+  position: relative;
+  inline-size: min(82%, 25px);
+  min-block-size: 2px;
+  border-radius: 4px 4px 0 0;
+  background: var(--lineage);
+}
+.activity-hour-bar > span {
+  position: absolute;
+  inset-block-end: 100%;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  color: var(--lineage-ink);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.activity-hour-tick {
+  display: block;
+  min-block-size: 17px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.activity-hour input:checked ~ .activity-hour-plot,
+label.activity-hour:hover .activity-hour-plot {
+  background: var(--lineage-soft);
+}
+.activity-hour input:checked ~ .activity-hour-plot .activity-hour-bar {
+  background: var(--lineage-ink);
+}
+.activity-turns {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding-block-start: 4px;
+}
+.activity-turns h3 {
+  font-size: 13px;
+}
+.activity-turns ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  inline-size: 100%;
+  gap: 3px 12px;
+}
+.activity-turns li a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--lineage-ink);
+  font-size: 12px;
+}
+.activity-weekdays {
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--rule);
+}
+.activity-weekdays summary {
+  padding-inline: 0;
+}
+.activity-weekday-scroll {
+  overflow-x: auto;
+}
+.activity-weekday-table {
+  inline-size: 100%;
+  border-spacing: 2px;
+  text-align: center;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.activity-weekday-table caption {
+  padding-block-end: 3px;
+  text-align: start;
+  color: var(--muted);
+}
+.activity-weekday-table th,
+.activity-weekday-table td {
+  min-inline-size: 21px;
+  padding: 2px;
+}
+.activity-weekday-table th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  background: var(--sheet);
+}
+.activity-weekday-table td[data-heat] {
+  border-radius: 3px;
+  background: var(--activity-heat);
+}
+.activity-weekday-table td[data-heat="0"] {
+  color: var(--muted);
+}
 .back {
   display: none;
   justify-self: start;

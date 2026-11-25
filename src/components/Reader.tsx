@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type Ref, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { hasActivityCalendar } from '../client/activity';
 import {
   cacheHit,
   clock,
@@ -29,21 +30,17 @@ import {
   type ReadingStart,
   useReadingPosition,
 } from '../client/reading';
-import { type AppSearch, validateAppSearch } from '../client/search';
+import { type AppSearch, openAt, validateAppSearch } from '../client/search';
 import { useSentinel } from '../client/sentinel';
 import { modalOpen } from '../client/shortcuts';
 import { buildTranscript, type TurnView } from '../client/transcript';
 import type { ConversationDetail, RequestRow } from '../conversation-contracts';
+import { ConversationActivity } from './ConversationActivity';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { LeadingHistory, MessageList } from './Message';
 import { RawBrowser, RawDrawer } from './RawDrawer';
 import { SearchOperations } from './Search';
-
-/** Search state for opening conversation `c` (optionally at turn `t`) from the current view. */
-function openAt(search: AppSearch, c: number, t?: number): AppSearch {
-  return validateAppSearch({ ...search, c, t, r: undefined });
-}
 
 const resetText = {
   window_changed: '上下文在这里发生了变化（客户端换了上下文窗口，常见于压缩）',
@@ -121,7 +118,7 @@ export function TurnBlock({
         ref={node}
         id={`turn-${turn.turnIndex}`}
         className={`turn${anchored ? ' anchored' : ''}${turn.superseded ? ' superseded' : ''}${expanded ? '' : ' collapsed'}`}
-        aria-label={`第 ${turn.turnIndex} 轮${anchored ? '，搜索命中' : ''}`}
+        aria-label={`第 ${turn.turnIndex} 轮${anchored ? '，已定位' : ''}`}
       >
         <div className="rail" aria-hidden="true">
           <span className="node">{turn.turnIndex}</span>
@@ -129,7 +126,7 @@ export function TurnBlock({
         <div className="turn-body">
           <div className="turn-head">
             <strong className="turn-label">第 {turn.turnIndex} 轮</strong>
-            {anchored && <span className="found">请求编号命中</span>}
+            {anchored && <span className="found">已定位</span>}
             <span>{clock(turn.receivedAt)}</span>
             <button
               type="button"
@@ -341,9 +338,11 @@ function InheritedBody({
 export function ConversationHeader({
   detail,
   search,
+  activityRef,
 }: {
   detail: ConversationDetail;
   search: AppSearch;
+  activityRef?: Ref<HTMLDetailsElement>;
 }) {
   const c = detail.conversation;
   const rate = hitRate(c.cacheReadTokens, c.inputTotalTokens);
@@ -461,6 +460,9 @@ export function ConversationHeader({
           {detail.subagentCount > detail.subagentsPreview.length && ' 等'}
         </p>
       )}
+      {hasActivityCalendar(c.firstAt, c.lastAt, c.ownTurns) ? (
+        <ConversationActivity conversation={c} search={search} activityRef={activityRef} />
+      ) : null}
     </section>
   );
 }
@@ -525,14 +527,25 @@ export function JumpControls({
   showEnd,
   toTop,
   toEnd,
+  toActivity,
 }: {
   showTop: boolean;
   showEnd: boolean;
   toTop: () => void;
   toEnd: () => void;
+  toActivity?: () => void;
 }) {
   return (
     <div className="jump">
+      {toActivity ? (
+        <button
+          type="button"
+          className={`jump-button${showTop ? '' : ' away'}`}
+          onClick={toActivity}
+        >
+          会话活动
+        </button>
+      ) : null}
       <button
         type="button"
         className={`jump-button${showTop ? '' : ' away'}`}
@@ -590,6 +603,15 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
   );
   const position = useReadingPosition();
   const { toEnd, toTop, release } = position;
+  const activityRef = useRef<HTMLDetailsElement>(null);
+  const jumpActivity = () => {
+    const activity = activityRef.current;
+    if (!activity) return;
+    release();
+    activity.open = true;
+    activity.scrollIntoView({ block: 'start' });
+    activity.querySelector('summary')?.focus({ preventScroll: true });
+  };
   // Opening at the latest turns follows the end until the reader scrolls; anchors take over.
   useEffect(() => {
     if (view.start.kind === 'tail') toEnd();
@@ -686,7 +708,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
     atBeginning && (view.earlier.length > 0 ? done.has(lowest) : !query.isPending);
   return (
     <>
-      <ConversationHeader detail={detail.data} search={search} />
+      <ConversationHeader detail={detail.data} search={search} activityRef={activityRef} />
       <div className="thread" ref={position.ref}>
         {!atBeginning && query.data !== undefined && (
           <div ref={top.ref} className="sentinel top-sentinel">
@@ -746,6 +768,15 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
         showEnd={!position.atEnd}
         toTop={jumpTop}
         toEnd={jumpEnd}
+        toActivity={
+          hasActivityCalendar(
+            detail.data.conversation.firstAt,
+            detail.data.conversation.lastAt,
+            detail.data.conversation.ownTurns,
+          )
+            ? jumpActivity
+            : undefined
+        }
       />
       {raw && <RawDrawer recordId={raw.recordId} title={raw.title} close={closeRaw} />}
     </>

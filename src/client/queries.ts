@@ -1,6 +1,8 @@
 import { infiniteQueryOptions, QueryClient, queryOptions } from '@tanstack/react-query';
 import type { Metrics, UploadList } from '../client-contracts';
 import type {
+  ConversationActivity,
+  ConversationActivityTurns,
   ConversationDetail,
   ConversationList,
   FragmentPage,
@@ -88,6 +90,45 @@ export function conversationQuery(id: number) {
   return queryOptions({
     queryKey: ['conversation', id],
     queryFn: ({ signal }) => readJson<ConversationDetail>(`/api/conversations/${id}`, signal),
+  });
+}
+
+type ActivityRange = { from: number; to: number; zone: string };
+
+function activityParams({ from, to, zone }: ActivityRange) {
+  return new URLSearchParams({ from: String(from), to: String(to), zone });
+}
+
+export function conversationActivityQuery(id: number, range: ActivityRange) {
+  const params = activityParams(range);
+  return queryOptions({
+    queryKey: ['conversation-activity', id, params.toString()],
+    queryFn: ({ signal }) =>
+      readJson<ConversationActivity>(`/api/conversations/${id}/activity?${params}`, signal),
+  });
+}
+
+export function conversationActivityTurnsQuery(
+  id: number,
+  range: ActivityRange,
+  date: string,
+  hour: number,
+) {
+  const params = activityParams(range);
+  params.set('date', date);
+  params.set('hour', String(hour));
+  return infiniteQueryOptions({
+    queryKey: ['conversation-activity-turns', id, params.toString()],
+    initialPageParam: null as string | null,
+    queryFn: ({ signal, pageParam }) => {
+      const page = new URLSearchParams(params);
+      if (pageParam) page.set('cursor', pageParam);
+      return readJson<ConversationActivityTurns>(
+        `/api/conversations/${id}/activity?${page}`,
+        signal,
+      );
+    },
+    getNextPageParam: (page) => page.cursor,
   });
 }
 

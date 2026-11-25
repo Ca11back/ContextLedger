@@ -46,6 +46,8 @@ export function earlierRanges(main: number, earlier: number[]): { from: number; 
  */
 function findAnchor(thread: Element, scroller: Element) {
   const box = scroller.getBoundingClientRect();
+  // Keep the header in view while earlier turns load beneath it.
+  if (thread.getBoundingClientRect().top > box.top) return null;
   let spanning: { node: Element; top: number } | null = null;
   for (const child of thread.querySelectorAll(':scope > .turn')) {
     const rect = child.getBoundingClientRect();
@@ -138,7 +140,10 @@ export function useReadingPosition() {
       if (pinned.current) box.scrollTop = box.scrollHeight;
       else {
         const saved = anchor.current;
-        if (saved?.node.isConnected) {
+        if (
+          saved?.node.isConnected &&
+          thread.getBoundingClientRect().top <= box.getBoundingClientRect().top
+        ) {
           const shift = saved.node.getBoundingClientRect().top - saved.top;
           if (Math.abs(shift) >= 1) box.scrollTop += shift;
         }
@@ -193,6 +198,7 @@ export function useReadingPosition() {
   /** Stop following the end without moving (an anchored turn takes over). */
   const release = useCallback(() => {
     pinned.current = false;
+    anchor.current = null;
   }, []);
 
   return { ref, scroller: pane, atTop: place.atTop, atEnd: place.atEnd, toEnd, toTop, release };

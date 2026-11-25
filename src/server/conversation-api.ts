@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { type Envelope, object, type RecordMeta } from '../contracts';
 import type {
   Completeness,
+  ConversationActivity,
+  ConversationActivityTurns,
   ConversationDetail,
   ConversationList,
   ConversationRow,
@@ -24,6 +26,10 @@ import type { Statistics } from './statistics';
 import type { Ledger } from './storage';
 
 const CONTENT_BUDGET = API_RESPONSE_MAX_BYTES - 2048;
+const DAY_MS = 86_400_000;
+const MAX_ACTIVITY_WINDOW = 94 * DAY_MS;
+// Keep derived local dates in the four-digit year range, including positive UTC offsets.
+const MAX_ACTIVITY_TIMESTAMP = Date.UTC(9999, 11, 31) - 1;
 type Args = (string | number | null)[];
 interface RequestDb extends RecordMeta, Statistics {
   protocol: string;
@@ -598,6 +604,113 @@ export function turns(store: Ledger, conversationId: number, params: URLSearchPa
   const result = page(store, rows, limit, scope, turnView, (r) => [r.turn_index, r.id]);
   return { turns: result.rows, cursor: result.cursor };
 }
+
+function activityClock(zone: string | null) {
+  if (!zone || zone.length > 128) bad();
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      calendar: 'iso8601',
+      numberingSystem: 'latn',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch (error) {
+    if (error instanceof RangeError) bad();
+    throw error;
+  }
+}
+
+function activityBucket(clock: Intl.DateTimeFormat, receivedAt: number) {
+  const parts = Object.fromEntries(clock.formatToParts(receivedAt).map((p) => [p.type, p.value]));
+  return { date: `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, hour: +parts.hour };
+}
+
+interface ActivityTurnDb {
+  id: number;
+  received_at: number;
+  turn_index: number;
+}
+
+export function conversationActivity(
+  store: Ledger,
+  conversationId: number,
+  params: URLSearchParams,
+): ConversationActivity | ConversationActivityTurns {
+  const from = integer(params.get('from'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
+  const to = integer(params.get('to'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
+  if (from < 0 || to < from || to - from >= MAX_ACTIVITY_WINDOW) bad();
+  const zone = params.get('zone');
+  const clock = activityClock(zone);
+  const date = params.get('date');
+  const hour = integer(params.get('hour'), -1, 0, 23);
+  const cursor = params.get('cursor');
+  const ownRange = 'conversation_id=? AND received_at BETWEEN ? AND ? AND turn_index IS NOT NULL';
+  existingConversation(store, conversationId);
+
+  if (date === null && hour === -1) {
+    if (cursor !== null || params.has('limit')) bad();
+    const counts = new Map<string, number[]>();
+    const rows = store.db.query<{ received_at: number }, [number, number, number]>(
+      `SELECT received_at FROM requests WHERE ${ownRange}`,
+    );
+    for (const row of rows.iterate(conversationId, from, to)) {
+      const bucket = activityBucket(clock, row.received_at);
+      let hours = counts.get(bucket.date);
+      if (!hours) {
+        hours = Array<number>(24).fill(0);
+        counts.set(bucket.date, hours);
+      }
+      hours[bucket.hour]++;
+    }
+    return { days: [...counts.keys()].sort().map((date) => ({ date, hours: counts.get(date)! })) };
+  }
+
+  if (date === null || hour === -1 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) bad();
+  const midnight = Date.parse(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) bad();
+  const limit = integer(params.get('limit'), 50, 1, 100);
+  const scope = JSON.stringify(['activity', conversationId, from, to, zone, date, hour]);
+  // A local hour can map to multiple UTC intervals. Prefilter by the maximum possible
+  // offset in either direction and verify the wall-clock bucket for every candidate.
+  const wallTime = midnight + hour * 3_600_000;
+  const startAt = Math.max(from, wallTime - DAY_MS);
+  const endAt = Math.min(to, wallTime + DAY_MS + 3_600_000 - 1);
+  let afterAt = startAt;
+  let afterId = 0;
+  if (cursor !== null) {
+    const position = decode<unknown>(store, cursor, scope);
+    numbers(position, 2);
+    [afterAt, afterId] = position as [number, number];
+    const row = existingRequest(store, afterId);
+    if (row.conversation_id !== conversationId || row.received_at !== afterAt || !row.turn_index)
+      bad('invalid_cursor');
+  }
+  const candidates = store.db.query<ActivityTurnDb, [number, number, number, number, number]>(
+    `SELECT id, received_at, turn_index FROM requests WHERE ${ownRange}
+      AND (received_at,id)>(?,?) ORDER BY received_at,id`,
+  );
+  const rows: ActivityTurnDb[] = [];
+  for (const row of candidates.iterate(conversationId, startAt, endAt, afterAt, afterId)) {
+    const bucket = activityBucket(clock, row.received_at);
+    if (bucket.date !== date || bucket.hour !== hour) continue;
+    rows.push(row);
+    if (rows.length > limit) break;
+  }
+  const result = page(
+    store,
+    rows,
+    limit,
+    scope,
+    (row) => ({ turnIndex: row.turn_index, receivedAt: row.received_at }),
+    (row) => [row.received_at, row.id],
+  );
+  return { turns: result.rows, cursor: result.cursor };
+}
+
 interface DisplayMessage {
   message: NormalizedMessage;
   leadingHistory: boolean;
@@ -822,6 +935,7 @@ export type ConversationEndpoint =
   | 'branches'
   | 'subagents'
   | 'turns'
+  | 'activity'
   | 'fragments'
   | 'text'
   | 'requests'
@@ -849,6 +963,9 @@ export function conversationHttp(
         break;
       case 'turns':
         result = turns(store, id(target ?? ''), params);
+        break;
+      case 'activity':
+        result = conversationActivity(store, id(target ?? ''), params);
         break;
       case 'fragments':
         result = fragments(store, id(target ?? ''), params);

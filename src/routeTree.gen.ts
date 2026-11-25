@@ -20,6 +20,7 @@ import { Route as ApiUploadsRouteImport } from './routes/api.uploads'
 import { Route as ApiConversationsIdRouteImport } from './routes/api.conversations.$id'
 import { Route as ApiRequestsIdRouteImport } from './routes/api.requests.$id'
 import { Route as ApiTextContinuationRouteImport } from './routes/api.text.$continuation'
+import { Route as ApiConversationsIdActivityRouteImport } from './routes/api.conversations.$id.activity'
 import { Route as ApiConversationsIdBranchesRouteImport } from './routes/api.conversations.$id.branches'
 import { Route as ApiConversationsIdFragmentsRouteImport } from './routes/api.conversations.$id.fragments'
 import { Route as ApiConversationsIdSubagentsRouteImport } from './routes/api.conversations.$id.subagents'
@@ -81,6 +82,12 @@ const ApiTextContinuationRoute = ApiTextContinuationRouteImport.update({
   path: '/api/text/$continuation',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiConversationsIdActivityRoute =
+  ApiConversationsIdActivityRouteImport.update({
+    id: '/activity',
+    path: '/activity',
+    getParentRoute: () => ApiConversationsIdRoute,
+  } as any)
 const ApiConversationsIdBranchesRoute =
   ApiConversationsIdBranchesRouteImport.update({
     id: '/branches',
@@ -122,6 +129,7 @@ export interface FileRoutesByFullPath {
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
   '/api/requests/$id': typeof ApiRequestsIdRoute
   '/api/text/$continuation': typeof ApiTextContinuationRoute
+  '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
@@ -140,6 +148,7 @@ export interface FileRoutesByTo {
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
   '/api/requests/$id': typeof ApiRequestsIdRoute
   '/api/text/$continuation': typeof ApiTextContinuationRoute
+  '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
@@ -159,6 +168,7 @@ export interface FileRoutesById {
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
   '/api/requests/$id': typeof ApiRequestsIdRoute
   '/api/text/$continuation': typeof ApiTextContinuationRoute
+  '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
@@ -179,6 +189,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id'
     | '/api/requests/$id'
     | '/api/text/$continuation'
+    | '/api/conversations/$id/activity'
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/subagents'
@@ -197,6 +208,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id'
     | '/api/requests/$id'
     | '/api/text/$continuation'
+    | '/api/conversations/$id/activity'
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/subagents'
@@ -215,6 +227,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id'
     | '/api/requests/$id'
     | '/api/text/$continuation'
+    | '/api/conversations/$id/activity'
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/subagents'
@@ -314,6 +327,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTextContinuationRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/conversations/$id/activity': {
+      id: '/api/conversations/$id/activity'
+      path: '/activity'
+      fullPath: '/api/conversations/$id/activity'
+      preLoaderRoute: typeof ApiConversationsIdActivityRouteImport
+      parentRoute: typeof ApiConversationsIdRoute
+    }
     '/api/conversations/$id/branches': {
       id: '/api/conversations/$id/branches'
       path: '/branches'
@@ -353,6 +373,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface ApiConversationsIdRouteChildren {
+  ApiConversationsIdActivityRoute: typeof ApiConversationsIdActivityRoute
   ApiConversationsIdBranchesRoute: typeof ApiConversationsIdBranchesRoute
   ApiConversationsIdFragmentsRoute: typeof ApiConversationsIdFragmentsRoute
   ApiConversationsIdSubagentsRoute: typeof ApiConversationsIdSubagentsRoute
@@ -360,6 +381,7 @@ interface ApiConversationsIdRouteChildren {
 }
 
 const ApiConversationsIdRouteChildren: ApiConversationsIdRouteChildren = {
+  ApiConversationsIdActivityRoute: ApiConversationsIdActivityRoute,
   ApiConversationsIdBranchesRoute: ApiConversationsIdBranchesRoute,
   ApiConversationsIdFragmentsRoute: ApiConversationsIdFragmentsRoute,
   ApiConversationsIdSubagentsRoute: ApiConversationsIdSubagentsRoute,
