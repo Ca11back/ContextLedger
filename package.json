@@ -29,12 +29,12 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
-    "@rsbuild/core": "2.3.3",
+    "@biomejs/biome": "2.6.9",
+    "@rsbuild/core": "2.3.4",
     "@rsbuild/plugin-react": "2.1.1",
     "@tanstack/intent": "0.5.6",
     "@types/bun": "1.4.4",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.1",
     "@types/react-dom": "19.3.0",
     "typescript": "7.0.2"
   },
