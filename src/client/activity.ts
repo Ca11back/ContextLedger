@@ -5,6 +5,22 @@ const DAY_MS = 86_400_000;
 const WINDOW_MONTHS = 3;
 const emptyHours = Array.from({ length: 24 }, () => 0);
 
+export const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+export const hours = Array.from({ length: 24 }, (_, hour) => hour);
+export const heatLevels = ['0', '1–3', '4–7', '8–12', '13+'];
+
+export function hourLabel(hour: number) {
+  return String(hour).padStart(2, '0');
+}
+
+export function heatLevel(value: number) {
+  if (value === 0) return 0;
+  if (value <= 3) return 1;
+  if (value <= 7) return 2;
+  if (value <= 12) return 3;
+  return 4;
+}
+
 function localMonth(at: number) {
   const date = new Date(at);
   return date.getFullYear() * 12 + date.getMonth();
@@ -28,7 +44,7 @@ export function activityWindow(firstAt: number, lastAt: number, page: number) {
 }
 
 /** Use UTC as a coordinate for civil date arithmetic so clock shifts do not move calendar cells. */
-function civilDay(at: number) {
+export function civilDay(at: number) {
   const local = new Date(at);
   return Date.UTC(local.getFullYear(), local.getMonth(), local.getDate());
 }

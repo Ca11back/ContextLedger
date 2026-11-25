@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { customDates, recentDays } from '../src/client/dates';
 import {
   conversationsQuery,
   createDashboardQueryClient,
@@ -90,6 +91,22 @@ test('list parameters carry only the filters each list supports', () => {
   const requests = listParams(search, null, requestFilterKeys);
   expect(requests.has('kind')).toBe(false);
   expect(requests.get('status')).toBe('partial');
+});
+
+test('a clock change at local midnight stays within each selected calendar day', () => {
+  const previousZone = process.env.TZ;
+  process.env.TZ = 'America/Sao_Paulo';
+  try {
+    const from = Date.parse('2018-11-04T03:00:00Z');
+    const to = Date.parse('2018-11-05T02:00:00Z') - 1;
+    const now = new Date('2018-11-04T14:00:00Z');
+    expect(customDates('2018-11-04', '2018-11-04')).toEqual({ from, to });
+    expect(recentDays(1, now)).toEqual({ from, to });
+    expect(recentDays(30, now)).toEqual({ from: Date.parse('2018-10-06T03:00:00Z'), to });
+  } finally {
+    if (previousZone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousZone;
+  }
 });
 
 const turn = (turnIndex: number, extra: Partial<TurnSummary> = {}): TurnSummary => ({

@@ -123,6 +123,9 @@ export interface ConversationActivity {
   days: { date: string; hours: number[] }[];
 }
 
+/** Keep activity dates in the four-digit year range in every supported time zone. */
+export const MAX_ACTIVITY_TIMESTAMP = Date.UTC(9999, 11, 31) - 1;
+
 export interface ConversationActivityTurns {
   turns: Pick<TurnSummary, 'turnIndex' | 'receivedAt'>[];
   cursor: string | null;

@@ -1,138 +1,26 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { type Ref, useId, useState } from 'react';
-import { type ActivityDay, activityCalendar, activityWindow } from '../client/activity';
+import {
+  type ActivityDay,
+  activityCalendar,
+  activityWindow,
+  hourLabel,
+  hours,
+} from '../client/activity';
 import { calendarDate } from '../client/dates';
 import { clock, count } from '../client/format';
 import { conversationActivityQuery, conversationActivityTurnsQuery } from '../client/queries';
 import { type AppSearch, openAt } from '../client/search';
 import type { ConversationRow } from '../conversation-contracts';
+import {
+  ActivityHourBar,
+  ActivityLegend,
+  ActivityMonths,
+  localDayLabel,
+  WeekdayActivity,
+} from './ActivityCharts';
 import { ErrorState, Loading } from './Feedback';
-
-const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
-const hours = Array.from({ length: 24 }, (_, hour) => hour);
-const levels = ['0', '1–3', '4–7', '8–12', '13+'];
-
-function hourLabel(hour: number) {
-  return String(hour).padStart(2, '0');
-}
-
-function localDayLabel(date: string) {
-  const [, month, day] = date.split('-').map(Number);
-  return `${month} 月 ${day} 日`;
-}
-
-function heatLevel(value: number) {
-  if (value === 0) return 0;
-  if (value <= 3) return 1;
-  if (value <= 7) return 2;
-  if (value <= 12) return 3;
-  return 4;
-}
-
-function CalendarMonth({
-  month,
-  days,
-  name,
-  selectedDate,
-  select,
-}: {
-  month: string;
-  days: ActivityDay[];
-  name: string;
-  selectedDate: string;
-  select: (date: string) => void;
-}) {
-  const [year, monthNumber] = month.split('-').map(Number);
-  const first = days[0];
-  const slots = first.weekday + days.length;
-  const weeks = Array.from({ length: Math.ceil(slots / 7) }, (_, week) => week * 7);
-  return (
-    <table className="activity-month">
-      <caption>
-        {year} 年 {monthNumber} 月
-      </caption>
-      <thead>
-        <tr>
-          {weekdays.map((day) => (
-            <th key={day} scope="col">
-              <span className="sr-only">周</span>
-              {day}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {weeks.map((week) => (
-          <tr key={week}>
-            {weekdays.map((weekday, column) => {
-              const day = days[week + column - first.weekday];
-              return (
-                <td key={weekday}>
-                  {day ? (
-                    <label className="activity-date" data-heat={heatLevel(day.total)}>
-                      <input
-                        type="radio"
-                        className="sr-only"
-                        name={name}
-                        checked={day.date === selectedDate}
-                        aria-label={`${day.date} · ${count(day.total)} 轮`}
-                        onChange={() => select(day.date)}
-                      />
-                      <span className="activity-date-tile" aria-hidden="true">
-                        <b>{day.day}</b>
-                        <small>{count(day.total)}</small>
-                      </span>
-                    </label>
-                  ) : null}
-                </td>
-              );
-            })}
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-function WeekdayActivity({ weekdaysByHour, total }: { weekdaysByHour: number[][]; total: number }) {
-  const caption = useId();
-  return (
-    <details className="activity-weekdays">
-      <summary>按星期和小时查看</summary>
-      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll the heatmap. */}
-      <section className="activity-weekday-scroll" tabIndex={0} aria-labelledby={caption}>
-        <table className="activity-weekday-table">
-          <caption id={caption}>本时段共 {count(total)} 轮</caption>
-          <thead>
-            <tr>
-              <th scope="col">星期</th>
-              {hours.map((hour) => (
-                <th key={hour} scope="col" aria-label={`${hourLabel(hour)} 时`}>
-                  {hourLabel(hour)}
-                </th>
-              ))}
-              <th scope="col">合计</th>
-            </tr>
-          </thead>
-          <tbody>
-            {weekdaysByHour.map((row, day) => (
-              <tr key={weekdays[day]}>
-                <th scope="row">周{weekdays[day]}</th>
-                {hours.map((hour) => (
-                  <td key={hour} data-heat={heatLevel(row[hour])}>
-                    {count(row[hour])}
-                  </td>
-                ))}
-                <td>{count(row.reduce((sum, value) => sum + value, 0))}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-    </details>
-  );
-}
 
 type ActivityContext = {
   id: number;
@@ -247,12 +135,7 @@ function HourlyActivity({
                 onChange={() => setHour(index)}
               />
               <span className="activity-hour-plot" aria-hidden="true">
-                <span
-                  className="activity-hour-bar"
-                  style={{ blockSize: `${(value / maxHourly) * 100}%` }}
-                >
-                  <span>{count(value)}</span>
-                </span>
+                <ActivityHourBar value={value} maxHourly={maxHourly} />
               </span>
               <span className="activity-hour-tick" aria-hidden="true">
                 {hourLabel(index)}
@@ -278,7 +161,6 @@ function HourlyActivity({
 }
 
 function ActivityRange({ context }: { context: ActivityContext }) {
-  const name = useId();
   const [date, select] = useState<string>();
   const { id, range } = context;
   const query = useQuery(conversationActivityQuery(id, range));
@@ -298,29 +180,10 @@ function ActivityRange({ context }: { context: ActivityContext }) {
   if (!selected) return null;
   return (
     <>
-      <fieldset className="activity-months">
-        <legend className="sr-only">按日选择轮次，本地时间</legend>
-        {[...months].map(([month, dates]) => (
-          <CalendarMonth
-            key={month}
-            month={month}
-            days={dates}
-            name={name}
-            selectedDate={selected.date}
-            select={select}
-          />
-        ))}
-      </fieldset>
-      <div className="activity-legend small">
-        <span className="muted">每日轮次</span>
-        {levels.map((label, level) => (
-          <span key={label} data-heat={level}>
-            {label}
-          </span>
-        ))}
-      </div>
+      <ActivityMonths months={months} selectedDate={selected.date} select={select} unit="轮" />
+      <ActivityLegend label="每日轮次" />
       <HourlyActivity key={selected.date} day={selected} maxHourly={maxHourly} context={context} />
-      <WeekdayActivity weekdaysByHour={weekdaysByHour} total={total} />
+      <WeekdayActivity weekdaysByHour={weekdaysByHour} total={total} unit="轮" />
     </>
   );
 }

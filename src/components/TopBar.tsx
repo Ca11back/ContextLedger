@@ -173,10 +173,12 @@ export function TopBar({
   search,
   go,
   refresh,
+  activity = false,
 }: {
   search: AppSearch;
   go: Navigate;
   refresh: () => void;
+  activity?: boolean;
 }) {
   const metrics = useQuery(metricsQuery);
   const stats = metrics.data;
@@ -192,23 +194,25 @@ export function TopBar({
         <img src={brandMark} alt="" width={28} height={28} />
         <span>ContextLedger</span>
       </Link>
-      <fieldset className="tabs">
-        <legend className="sr-only">列表</legend>
+      <nav className="tabs" aria-label="管理视图">
         <button
           type="button"
-          aria-pressed={search.tab !== 'requests'}
+          aria-pressed={!activity && search.tab !== 'requests'}
           onClick={() => go({ ...search, tab: undefined, r: undefined })}
         >
           会话
         </button>
         <button
           type="button"
-          aria-pressed={search.tab === 'requests'}
+          aria-pressed={!activity && search.tab === 'requests'}
           onClick={() => go({ ...search, tab: 'requests', kind: undefined })}
         >
           请求
         </button>
-      </fieldset>
+        <Link to="/activity" activeOptions={{ exact: true }}>
+          活动总览
+        </Link>
+      </nav>
       <SearchBox search={search} go={go} />
       <div className="top-status">
         <UploadIndicator />
@@ -219,7 +223,13 @@ export function TopBar({
           </span>
         )}
         {stats?.pressure && <span className="danger small">空间紧张，新记录可能被拒绝</span>}
-        <button type="button" className="icon-button" aria-label="刷新" onClick={refresh}>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={activity ? '刷新活动总览' : '刷新列表'}
+          title={activity ? '刷新活动总览' : '刷新列表'}
+          onClick={refresh}
+        >
           <Icon name="refresh" />
         </button>
       </div>

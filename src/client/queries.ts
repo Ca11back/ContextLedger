@@ -1,4 +1,10 @@
 import { infiniteQueryOptions, QueryClient, queryOptions } from '@tanstack/react-query';
+import type {
+  ActivityOverviewHeatmap,
+  ActivityOverviewKeys,
+  ActivityOverviewUser,
+  ActivityOverviewUsers,
+} from '../activity-overview-contracts';
 import type { Metrics, UploadList } from '../client-contracts';
 import type {
   ConversationActivity,
@@ -93,7 +99,7 @@ export function conversationQuery(id: number) {
   });
 }
 
-type ActivityRange = { from: number; to: number; zone: string };
+export type ActivityRange = { from: number; to: number; zone: string };
 
 function activityParams({ from, to, zone }: ActivityRange) {
   return new URLSearchParams({ from: String(from), to: String(to), zone });
@@ -129,6 +135,58 @@ export function conversationActivityTurnsQuery(
       );
     },
     getNextPageParam: (page) => page.cursor,
+  });
+}
+
+export const activityOverviewQueryKey = ['activity-overview'] as const;
+
+type ActivityUser = Pick<ActivityOverviewUser, 'source' | 'userId'>;
+type ActivityScope = ActivityUser & { tokenId?: string | null };
+
+function overviewParams(
+  range: ActivityRange,
+  view: 'users' | 'keys' | 'heatmap',
+  scope?: ActivityScope,
+) {
+  const params = activityParams(range);
+  params.set('view', view);
+  if (scope) {
+    params.set('source', scope.source);
+    params.set('userId', scope.userId ?? '');
+    if (scope.tokenId !== undefined) params.set('tokenId', scope.tokenId ?? '');
+  }
+  return params;
+}
+
+function overviewPages<T extends { cursor: string | null }>(params: URLSearchParams) {
+  return infiniteQueryOptions({
+    queryKey: [...activityOverviewQueryKey, params.toString()],
+    initialPageParam: null as string | null,
+    queryFn: ({ signal, pageParam }) => {
+      const page = new URLSearchParams(params);
+      if (pageParam) page.set('cursor', pageParam);
+      return readJson<T>(`/api/activity?${page}`, signal);
+    },
+    getNextPageParam: (page) => page.cursor,
+  });
+}
+
+export function activityOverviewUsersQuery(range: ActivityRange) {
+  return overviewPages<ActivityOverviewUsers>(overviewParams(range, 'users'));
+}
+
+export function activityOverviewKeysQuery(range: ActivityRange, user: ActivityUser | undefined) {
+  return {
+    ...overviewPages<ActivityOverviewKeys>(overviewParams(range, 'keys', user)),
+    enabled: user !== undefined,
+  };
+}
+
+export function activityOverviewHeatmapQuery(range: ActivityRange, scope: ActivityScope) {
+  const params = overviewParams(range, 'heatmap', scope);
+  return queryOptions({
+    queryKey: [...activityOverviewQueryKey, params.toString()],
+    queryFn: ({ signal }) => readJson<ActivityOverviewHeatmap>(`/api/activity?${params}`, signal),
   });
 }
 

@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { type Envelope, object, type RecordMeta } from '../contracts';
 import type {
   Completeness,
@@ -16,20 +15,29 @@ import type {
   TurnList,
   TurnSummary,
 } from '../conversation-contracts';
-import { API_RESPONSE_MAX_BYTES, TEXT_CHUNK_CHARS } from '../conversation-contracts';
+import { TEXT_CHUNK_CHARS } from '../conversation-contracts';
+import { activityBucket, activityDays, activityRange, DAY_MS } from './activity-time';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
 import { normalizeEnvelope } from './normalize';
 import type { NormalizedMessage } from './normalize/types';
+import {
+  bad,
+  boundedJson,
+  bytes,
+  CONTENT_BUDGET,
+  decode,
+  encode,
+  integer,
+  numbers,
+  page,
+} from './read-api';
 import { safeEnd, splitsSurrogate } from './record-view';
 import type { Statistics } from './statistics';
 import type { Ledger } from './storage';
 
-const CONTENT_BUDGET = API_RESPONSE_MAX_BYTES - 2048;
-const DAY_MS = 86_400_000;
-const MAX_ACTIVITY_WINDOW = 94 * DAY_MS;
-// Keep derived local dates in the four-digit year range, including positive UTC offsets.
-const MAX_ACTIVITY_TIMESTAMP = Date.UTC(9999, 11, 31) - 1;
+export { boundedJson } from './read-api';
+
 type Args = (string | number | null)[];
 interface RequestDb extends RecordMeta, Statistics {
   protocol: string;
@@ -84,25 +92,8 @@ const conversationSelect = `SELECT c.*, t.subagent_of, t.agent_name, t.subagent_
   (SELECT user_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS user_label,
   (SELECT token_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS token_label
   FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key`;
-function bad(code = 'invalid_filter'): never {
-  throw new LedgerError(400, code);
-}
-function integer(value: string | null, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) {
-  if (value === null) return fallback;
-  if (!/^(0|[1-9]\d*)$/.test(value) || value.length > 16) bad();
-  const result = Number(value);
-  if (!Number.isSafeInteger(result) || result < min || result > max) bad();
-  return result;
-}
 function id(value: string) {
   return integer(value, 0, 1);
-}
-function bytes(value: unknown) {
-  return Buffer.byteLength(JSON.stringify(value));
-}
-export function boundedJson(value: unknown) {
-  if (bytes(value) > API_RESPONSE_MAX_BYTES) throw new LedgerError(413, 'response_too_large');
-  return value;
 }
 function cap(value: string, limit = 128) {
   return value.slice(0, safeEnd(value, limit));
@@ -248,41 +239,6 @@ function statisticsView(row: Statistics) {
     chargeUsd: row.charge_usd,
   };
 }
-// Authenticated opaque tokens contain only positions and scope, never evidence. Their signature
-// survives process restarts and makes changing a record, conversation or UTF-16 offset invalid.
-function signature(store: Ledger, body: string) {
-  return createHmac('sha256', store.config.adminPassword)
-    .update(`cl-page-v1:${body}`)
-    .digest('base64url');
-}
-function encode(store: Ledger, scope: string, position: unknown): string {
-  const body = Buffer.from(JSON.stringify([scope, position])).toString('base64url');
-  return `${body}.${signature(store, body)}`;
-}
-function decode<T>(store: Ledger, token: string, scope: string): T {
-  if (token.length > 2048 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) bad('invalid_cursor');
-  const [body, mac] = token.split('.') as [string, string];
-  const expected = Buffer.from(signature(store, body));
-  const actual = Buffer.from(mac);
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
-    bad('invalid_cursor');
-  let result: unknown;
-  try {
-    result = JSON.parse(Buffer.from(body, 'base64url').toString());
-  } catch {
-    bad('invalid_cursor');
-  }
-  if (!Array.isArray(result) || result.length !== 2 || result[0] !== scope) bad('invalid_cursor');
-  return result[1] as T;
-}
-function numbers(value: unknown, count: number): asserts value is number[] {
-  if (
-    !Array.isArray(value) ||
-    value.length !== count ||
-    value.some((n) => !Number.isSafeInteger(n) || n < 0)
-  )
-    bad('invalid_cursor');
-}
 function filters(params: URLSearchParams, conversation: boolean) {
   const where: string[] = [];
   const args: Args = [];
@@ -344,29 +300,6 @@ function filters(params: URLSearchParams, conversation: boolean) {
   )
     bad();
   return { where, args, scope: JSON.stringify(scope) };
-}
-function page<T, R>(
-  store: Ledger,
-  rows: T[],
-  limit: number,
-  scope: string,
-  project: (item: T) => R,
-  position: (item: T) => unknown,
-) {
-  const accepted: R[] = [];
-  let cursor: string | null = null;
-  for (const row of rows.slice(0, limit)) {
-    const next = project(row);
-    accepted.push(next);
-    if (bytes(accepted) > CONTENT_BUDGET) {
-      accepted.pop();
-      break;
-    }
-    cursor = encode(store, scope, position(row));
-  }
-  if (!accepted.length && rows.length) throw new LedgerError(413, 'response_too_large');
-  if (accepted.length === rows.length) cursor = null;
-  return { rows: accepted, cursor };
 }
 export function conversations(store: Ledger, params: URLSearchParams): ConversationList {
   const { where, args, scope: filter } = filters(params, true);
@@ -605,30 +538,6 @@ export function turns(store: Ledger, conversationId: number, params: URLSearchPa
   return { turns: result.rows, cursor: result.cursor };
 }
 
-function activityClock(zone: string | null) {
-  if (!zone || zone.length > 128) bad();
-  try {
-    return new Intl.DateTimeFormat('en-US', {
-      timeZone: zone,
-      calendar: 'iso8601',
-      numberingSystem: 'latn',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      hourCycle: 'h23',
-    });
-  } catch (error) {
-    if (error instanceof RangeError) bad();
-    throw error;
-  }
-}
-
-function activityBucket(clock: Intl.DateTimeFormat, receivedAt: number) {
-  const parts = Object.fromEntries(clock.formatToParts(receivedAt).map((p) => [p.type, p.value]));
-  return { date: `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, hour: +parts.hour };
-}
-
 interface ActivityTurnDb {
   id: number;
   received_at: number;
@@ -640,11 +549,7 @@ export function conversationActivity(
   conversationId: number,
   params: URLSearchParams,
 ): ConversationActivity | ConversationActivityTurns {
-  const from = integer(params.get('from'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
-  const to = integer(params.get('to'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
-  if (from < 0 || to < from || to - from >= MAX_ACTIVITY_WINDOW) bad();
-  const zone = params.get('zone');
-  const clock = activityClock(zone);
+  const { from, to, zone, clock } = activityRange(params);
   const date = params.get('date');
   const hour = integer(params.get('hour'), -1, 0, 23);
   const cursor = params.get('cursor');
@@ -653,20 +558,10 @@ export function conversationActivity(
 
   if (date === null && hour === -1) {
     if (cursor !== null || params.has('limit')) bad();
-    const counts = new Map<string, number[]>();
     const rows = store.db.query<{ received_at: number }, [number, number, number]>(
       `SELECT received_at FROM requests WHERE ${ownRange}`,
     );
-    for (const row of rows.iterate(conversationId, from, to)) {
-      const bucket = activityBucket(clock, row.received_at);
-      let hours = counts.get(bucket.date);
-      if (!hours) {
-        hours = Array<number>(24).fill(0);
-        counts.set(bucket.date, hours);
-      }
-      hours[bucket.hour]++;
-    }
-    return { days: [...counts.keys()].sort().map((date) => ({ date, hours: counts.get(date)! })) };
+    return activityDays(clock, rows.iterate(conversationId, from, to));
   }
 
   if (date === null || hour === -1 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) bad();

@@ -10,7 +10,9 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ActivityRouteImport } from './routes/activity'
 import { Route as HealthzRouteImport } from './routes/healthz'
+import { Route as ApiActivityRouteImport } from './routes/api.activity'
 import { Route as ApiConversationsRouteImport } from './routes/api.conversations'
 import { Route as ApiIngestRouteImport } from './routes/api.ingest'
 import { Route as ApiLookupRouteImport } from './routes/api.lookup'
@@ -32,9 +34,19 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ActivityRoute = ActivityRouteImport.update({
+  id: '/activity',
+  path: '/activity',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const HealthzRoute = HealthzRouteImport.update({
   id: '/healthz',
   path: '/healthz',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiActivityRoute = ApiActivityRouteImport.update({
+  id: '/api/activity',
+  path: '/api/activity',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiConversationsRoute = ApiConversationsRouteImport.update({
@@ -119,7 +131,9 @@ const ApiRecordsIdViewRoute = ApiRecordsIdViewRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
+  '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
@@ -138,7 +152,9 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
+  '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
@@ -158,7 +174,9 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
+  '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
@@ -179,7 +197,9 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/activity'
     | '/healthz'
+    | '/api/activity'
     | '/api/conversations'
     | '/api/ingest'
     | '/api/lookup'
@@ -198,7 +218,9 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/activity'
     | '/healthz'
+    | '/api/activity'
     | '/api/conversations'
     | '/api/ingest'
     | '/api/lookup'
@@ -217,7 +239,9 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/activity'
     | '/healthz'
+    | '/api/activity'
     | '/api/conversations'
     | '/api/ingest'
     | '/api/lookup'
@@ -237,7 +261,9 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ActivityRoute: typeof ActivityRoute
   HealthzRoute: typeof HealthzRoute
+  ApiActivityRoute: typeof ApiActivityRoute
   ApiConversationsRoute: typeof ApiConversationsRouteWithChildren
   ApiIngestRoute: typeof ApiIngestRoute
   ApiLookupRoute: typeof ApiLookupRoute
@@ -257,11 +283,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/activity': {
+      id: '/activity'
+      path: '/activity'
+      fullPath: '/activity'
+      preLoaderRoute: typeof ActivityRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/healthz': {
       id: '/healthz'
       path: '/healthz'
       fullPath: '/healthz'
       preLoaderRoute: typeof HealthzRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/activity': {
+      id: '/api/activity'
+      path: '/api/activity'
+      fullPath: '/api/activity'
+      preLoaderRoute: typeof ApiActivityRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/conversations': {
@@ -416,7 +456,9 @@ const ApiRequestsRouteWithChildren = ApiRequestsRoute._addFileChildren(
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ActivityRoute: ActivityRoute,
   HealthzRoute: HealthzRoute,
+  ApiActivityRoute: ApiActivityRoute,
   ApiConversationsRoute: ApiConversationsRouteWithChildren,
   ApiIngestRoute: ApiIngestRoute,
   ApiLookupRoute: ApiLookupRoute,
