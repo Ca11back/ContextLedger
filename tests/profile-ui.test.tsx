@@ -866,14 +866,15 @@ test('the request reader shows the missing-source state when its row is gone', a
   }
 });
 
-test('jump controls are buttons that hide when not useful but stay in the tab order', () => {
+test('jump controls stay visible and activity announces a dialog', () => {
   const html = renderToStaticMarkup(
-    <JumpControls showTop={false} showEnd={true} toTop={() => {}} toEnd={() => {}} />,
+    <JumpControls toTop={() => {}} toEnd={() => {}} toActivity={() => {}} />,
   );
   expect(html).toContain(
-    '<button type="button" class="jump-button away" title="从第 1 轮开始阅读">↑ 回到开头</button>',
+    '<button type="button" class="jump-button" title="从第 1 轮开始阅读">↑ 回到开头</button>',
   );
   expect(html).toContain(
     '<button type="button" class="jump-button" title="跳到最新一轮">↓ 最新</button>',
   );
+  expect(html).toContain('aria-haspopup="dialog">会话活动</button>');
 });

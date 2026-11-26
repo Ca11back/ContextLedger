@@ -1,6 +1,17 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
-import { type Ref, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CatchBoundary, Link } from '@tanstack/react-router';
+import {
+  lazy,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { hasActivityCalendar } from '../client/activity';
 import {
   cacheHit,
@@ -22,6 +33,7 @@ import {
   recordViewQuery,
   requestQuery,
 } from '../client/queries';
+import { useSentinel } from '../client/reader-sentinel';
 import {
   earlierRanges,
   earlierStart,
@@ -31,11 +43,9 @@ import {
   useReadingPosition,
 } from '../client/reading';
 import { type AppSearch, openAt, validateAppSearch } from '../client/search';
-import { useSentinel } from '../client/sentinel';
 import { modalOpen } from '../client/shortcuts';
 import { buildTranscript, type TurnView } from '../client/transcript';
-import type { ConversationDetail, RequestRow } from '../conversation-contracts';
-import { ConversationActivity } from './ConversationActivity';
+import type { ConversationDetail, ConversationRow, RequestRow } from '../conversation-contracts';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { LeadingHistory, MessageList } from './Message';
@@ -47,14 +57,20 @@ const resetText = {
   no_prefix: '上下文在这里发生了变化（无法和前面的内容对上）',
 } as const;
 
+const ConversationActivity = lazy(() => import('./ConversationActivity'));
+
 function useFragments(
   id: number,
   startTurn: number | undefined,
   untilTurn?: number,
   mode: 'at' | 'from' = 'at',
-  enabled = true,
+  windowKey?: string,
 ) {
-  const query = useInfiniteQuery({ ...fragmentsQuery(id, startTurn, mode), enabled });
+  const options = fragmentsQuery(id, startTurn, mode);
+  const query = useInfiniteQuery({
+    ...options,
+    queryKey: windowKey === undefined ? options.queryKey : [...options.queryKey, windowKey],
+  });
   const fragments = useMemo(
     () => query.data?.pages.flatMap((page) => page.fragments) ?? [],
     [query.data],
@@ -68,6 +84,10 @@ function useFragments(
     };
   }, [fragments, untilTurn]);
   return { query, turns, lastSeen };
+}
+
+function scrollToTurn(box: HTMLElement, turn: HTMLElement) {
+  box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top;
 }
 
 export function TurnBlock({
@@ -92,8 +112,10 @@ export function TurnBlock({
   const carried = view.messages.filter((message) => message.leadingHistory);
   const own = view.messages.filter((message) => !message.leadingHistory);
   const node = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (anchored) node.current?.scrollIntoView({ block: 'start' });
+  useLayoutEffect(() => {
+    const turn = node.current;
+    const box = turn?.closest<HTMLElement>('.transcript-scroll');
+    if (anchored && turn && box) scrollToTurn(box, turn);
   }, [anchored]);
   const [copied, setCopied] = useState(false);
   // Failed and superseded attempts fold to their head; the next turn usually resends their
@@ -338,17 +360,16 @@ function InheritedBody({
 export function ConversationHeader({
   detail,
   search,
-  activityRef,
+  controls,
 }: {
   detail: ConversationDetail;
   search: AppSearch;
-  activityRef?: Ref<HTMLDetailsElement>;
+  controls?: ReactNode;
 }) {
   const c = detail.conversation;
-  const rate = hitRate(c.cacheReadTokens, c.inputTotalTokens);
-  const totalCost = cost(c.charge, c.chargeUsd);
+  const title = c.title || '（无标题）';
   return (
-    <section className="reader-head">
+    <header className="reader-head conversation-head">
       <Link
         to="/"
         activeOptions={{ exact: true }}
@@ -357,7 +378,35 @@ export function ConversationHeader({
       >
         <Icon name="left" size={14} /> {search.tab === 'requests' ? '请求列表' : '会话列表'}
       </Link>
-      <h1>{c.title || '（无标题）'}</h1>
+      <div className="conversation-heading">
+        <h1 title={title}>{title}</h1>
+        {controls}
+      </div>
+      <div className="conversation-caption">
+        <p className="muted small">
+          {dateTime(c.firstAt)} – {clock(c.lastAt)} · {count(c.ownTurns)} 轮
+        </p>
+        <details className="conversation-metadata">
+          <summary>会话详情</summary>
+          <ConversationMetadata detail={detail} search={search} />
+        </details>
+      </div>
+    </header>
+  );
+}
+
+function ConversationMetadata({
+  detail,
+  search,
+}: {
+  detail: ConversationDetail;
+  search: AppSearch;
+}) {
+  const c = detail.conversation;
+  const rate = hitRate(c.cacheReadTokens, c.inputTotalTokens);
+  const totalCost = cost(c.charge, c.chargeUsd);
+  return (
+    <div className="conversation-metadata-content">
       <p className="facts">
         <span>
           用户 <b>{c.user || '未知'}</b>
@@ -369,9 +418,11 @@ export function ConversationHeader({
           模型 <b>{c.models.join('、') || '未知'}</b>
           {c.moreModels ? ' 等' : ''}
         </span>
-        <span>
-          <b>{c.ownTurns}</b> 轮{c.inheritedTurns ? `（另继承 ${c.inheritedTurns} 轮）` : ''}
-        </span>
+        {c.inheritedTurns > 0 && (
+          <span>
+            继承 <b>{c.inheritedTurns}</b> 轮
+          </span>
+        )}
         <span>
           输入 <b>{count(c.inputTokens)}</b> · 输出 <b>{count(c.outputTokens)}</b> tokens
         </span>
@@ -395,9 +446,6 @@ export function ConversationHeader({
             含联网搜索 <b>{c.searchCount.toLocaleString()}</b> 次
           </span>
         )}
-        <span>
-          {dateTime(c.firstAt)} – {clock(c.lastAt)}
-        </span>
       </p>
       {detail.subagentOf && (
         <p className="banner">
@@ -460,10 +508,7 @@ export function ConversationHeader({
           {detail.subagentCount > detail.subagentsPreview.length && ' 等'}
         </p>
       )}
-      {hasActivityCalendar(c.firstAt, c.lastAt, c.ownTurns) ? (
-        <ConversationActivity conversation={c} search={search} activityRef={activityRef} />
-      ) : null}
-    </section>
+    </div>
   );
 }
 
@@ -521,128 +566,207 @@ function EarlierTurns({
   );
 }
 
-/** Floating "回到开头" / "最新" controls; hidden ones stay visible while keyboard-focused. */
 export function JumpControls({
-  showTop,
-  showEnd,
   toTop,
   toEnd,
   toActivity,
 }: {
-  showTop: boolean;
-  showEnd: boolean;
   toTop: () => void;
   toEnd: () => void;
   toActivity?: () => void;
 }) {
   return (
-    <div className="jump">
-      {toActivity ? (
-        <button
-          type="button"
-          className={`jump-button${showTop ? '' : ' away'}`}
-          onClick={toActivity}
-        >
+    <div className="reader-jumps">
+      {toActivity && (
+        <button type="button" className="jump-button" aria-haspopup="dialog" onClick={toActivity}>
           会话活动
         </button>
-      ) : null}
-      <button
-        type="button"
-        className={`jump-button${showTop ? '' : ' away'}`}
-        title="从第 1 轮开始阅读"
-        onClick={toTop}
-      >
+      )}
+      <button type="button" className="jump-button" title="从第 1 轮开始阅读" onClick={toTop}>
         ↑ 回到开头
       </button>
-      <button
-        type="button"
-        className={`jump-button${showEnd ? '' : ' away'}`}
-        title="跳到最新一轮"
-        onClick={toEnd}
-      >
+      <button type="button" className="jump-button" title="跳到最新一轮" onClick={toEnd}>
         ↓ 最新
       </button>
     </div>
   );
 }
 
+function ActivityDialog({
+  conversation,
+  search,
+  dismiss,
+  selectTurn,
+}: {
+  conversation: ConversationRow;
+  search: AppSearch;
+  dismiss: () => void;
+  selectTurn: (turn: number) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (node && !node.open) node.showModal();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="conversation-activity"
+      aria-labelledby={titleId}
+      onClose={dismiss}
+    >
+      <header className="activity-dialog-head">
+        <h2 id={titleId}>会话活动</h2>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="关闭会话活动"
+          onClick={() => dialog.current?.close()}
+        >
+          <Icon name="close" size={18} />
+        </button>
+      </header>
+      <div className="activity-dialog-body">
+        <CatchBoundary
+          getResetKey={() => ''}
+          errorComponent={({ error }) => (
+            <ErrorState
+              error={error instanceof Error ? error : new Error(String(error))}
+              title="无法显示会话活动"
+            />
+          )}
+        >
+          <Suspense fallback={<Loading label="正在打开会话活动…" />}>
+            <ConversationActivity
+              conversation={conversation}
+              search={search}
+              selectTurn={(turn) => {
+                dialog.current?.close();
+                selectTurn(turn);
+              }}
+            />
+          </Suspense>
+        </CatchBoundary>
+      </div>
+    </dialog>
+  );
+}
+
 export function ConversationReader({ id, search }: { id: number; search: AppSearch }) {
   const detail = useQuery(conversationQuery(id));
-  // The main stream starts at the anchored turn, at the latest turns, or at turn 1; `earlier`
-  // lists the starts of ranges added above it, newest first.
-  const [view, setView] = useState<{ start: ReadingStart; earlier: number[] }>(() => ({
+  const [view, setView] = useState(() => ({
+    routeTurn: search.t,
     start: initialStart(search.t),
-    earlier: [],
+    revision: 0,
   }));
+  const [activityOpen, setActivityOpen] = useState(false);
+  const instance = useId();
+  const restart = (start: ReadingStart) =>
+    setView((current) => ({ routeTurn: search.t, start, revision: current.revision + 1 }));
+  if (view.routeTurn !== search.t) restart(initialStart(search.t));
+
+  if (detail.isPending) return <Loading label="正在打开会话…" />;
+  if (detail.isError)
+    return <ErrorState error={detail.error} retry={() => void detail.refetch()} />;
+  const c = detail.data.conversation;
+  const main = mainStart(view.start, detail.data.lastTurnIndex);
+  // A jump starts a fresh fragment stream at its target, even if a previously cached
+  // stream has already paged through later turns.
+  const windowKey = `${instance}:${view.revision}:${main}`;
+  return (
+    <div className="conversation-reader">
+      <ConversationHeader
+        detail={detail.data}
+        search={search}
+        controls={
+          <JumpControls
+            toTop={() => restart({ kind: 'top' })}
+            toEnd={() => restart({ kind: 'tail' })}
+            toActivity={
+              hasActivityCalendar(c.firstAt, c.lastAt, c.ownTurns)
+                ? () => setActivityOpen(true)
+                : undefined
+            }
+          />
+        }
+      />
+      <ConversationTranscript
+        key={windowKey}
+        windowKey={windowKey}
+        detail={detail.data}
+        start={view.start}
+        main={main}
+        search={search}
+      />
+      {activityOpen && (
+        <ActivityDialog
+          conversation={c}
+          search={search}
+          dismiss={() => setActivityOpen(false)}
+          selectTurn={(turn) => {
+            if (search.t === turn) restart({ kind: 'anchor', turn });
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ConversationTranscript({
+  windowKey,
+  detail,
+  start,
+  main,
+  search,
+}: {
+  windowKey: string;
+  detail: ConversationDetail;
+  start: ReadingStart;
+  main: number;
+  search: AppSearch;
+}) {
+  const id = detail.conversation.id;
+  const anchor = start.kind === 'anchor' ? start.turn : undefined;
+  const followEnd = start.kind === 'tail';
+  const [earlier, setEarlier] = useState<number[]>([]);
   const [done, setDone] = useState<ReadonlySet<number>>(() => new Set());
-  const reset = useCallback((start: ReadingStart) => {
-    setView({ start, earlier: [] });
-    setDone(new Set());
-  }, []);
-  const [anchorT, setAnchorT] = useState(search.t);
-  if (anchorT !== search.t) {
-    setAnchorT(search.t);
-    reset(initialStart(search.t));
-  }
-  const lastTurnIndex = detail.data?.lastTurnIndex ?? null;
-  const main = mainStart(view.start, lastTurnIndex);
-  const anchor = view.start.kind === 'anchor' ? view.start.turn : undefined;
-  // A refreshed detail can move the tail start; earlier ranges were cut against the old one.
-  const [mainSeen, setMainSeen] = useState(main);
-  if (mainSeen !== main) {
-    setMainSeen(main);
-    if (view.earlier.length > 0) reset(view.start);
-  }
-  const { query, turns } = useFragments(
+  const { query, turns, lastSeen } = useFragments(
     id,
     main,
     undefined,
     anchor === undefined ? 'from' : 'at',
-    // The latest turns are known only from the detail.
-    view.start.kind !== 'tail' || detail.data !== undefined,
+    windowKey,
   );
-  const position = useReadingPosition();
-  const { toEnd, toTop, release } = position;
-  const activityRef = useRef<HTMLDetailsElement>(null);
-  const jumpActivity = () => {
-    const activity = activityRef.current;
-    if (!activity) return;
-    release();
-    activity.open = true;
-    activity.scrollIntoView({ block: 'start' });
-    activity.querySelector('summary')?.focus({ preventScroll: true });
-  };
-  // Opening at the latest turns follows the end until the reader scrolls; anchors take over.
-  useEffect(() => {
-    if (view.start.kind === 'tail') toEnd();
-    else if (view.start.kind === 'anchor') release();
-  }, [view.start, toEnd, release]);
+  const { ref: threadRef, scroller, release } = useReadingPosition(followEnd);
   const [raw, setRaw] = useState<{ recordId: number; title: string } | null>(null);
   const openRaw = useCallback((recordId: number, title: string) => setRaw({ recordId, title }), []);
   const closeRaw = useCallback(() => setRaw(null), []);
-  const { hasNextPage, isFetchingNextPage, fetchNextPage } = query;
-  const loadNext = useCallback(() => void fetchNextPage(), [fetchNextPage]);
-  // Callback-ref sentinel: attaches when the node mounts, even if detail resolves after fragments.
-  const sentinel = useSentinel({
-    hasNextPage,
-    isFetching: query.isFetching,
-    failed: query.isFetchNextPageError,
+  const { hasNextPage, isFetching, isFetchingNextPage, isFetchNextPageError, fetchNextPage } =
+    query;
+  const loadNext = useCallback(() => void fetchNextPage({ cancelRefetch: false }), [fetchNextPage]);
+  const canLoadNext = hasNextPage && !isFetching;
+  // Fill only the known latest window. A single response may end inside a large turn.
+  const fillTail =
+    followEnd && canLoadNext && !isFetchNextPageError && lastSeen <= (detail.lastTurnIndex ?? 0);
+  useEffect(() => {
+    if (fillTail) loadNext();
+  }, [fillTail, loadNext]);
+  const bottom = useSentinel({
+    enabled: canLoadNext && !isFetchNextPageError && !fillTail,
     load: loadNext,
-    root: position.scroller,
+    root: scroller,
+    direction: 'down',
   });
-  const lowest = view.earlier.at(-1) ?? main;
+  const lowest = earlier.at(-1) ?? main;
   const atBeginning = lowest <= 1;
-  const earlierBusy = view.earlier.length > 0 && !done.has(lowest);
-  const loadEarlier = useCallback(
-    () =>
-      setView((current) => {
-        const low = current.earlier.at(-1) ?? main;
-        return low <= 1
-          ? current
-          : { ...current, earlier: [...current.earlier, earlierStart(low)] };
-      }),
-    [main],
-  );
+  const earlierBusy = earlier.length > 0 && !done.has(lowest);
+  const canLoadEarlier = query.data !== undefined && !atBeginning && !earlierBusy;
+  const loadEarlier = useCallback(() => {
+    setEarlier((current) =>
+      (current.at(-1) ?? main) === lowest ? [...current, earlierStart(lowest)] : current,
+    );
+  }, [lowest, main]);
   const onDone = useCallback(
     (from: number, value: boolean) =>
       setDone((previous) => {
@@ -654,130 +778,110 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
       }),
     [],
   );
-  // Top sentinel: reaching the top loads the previous EARLIER_STEP turns, one range at a time.
   const top = useSentinel({
-    hasNextPage: query.data !== undefined && !atBeginning,
-    isFetching: earlierBusy,
-    failed: false,
+    enabled: canLoadEarlier,
     load: loadEarlier,
-    root: position.scroller,
+    root: scroller,
+    direction: 'up',
   });
-  const jumpEnd = useCallback(() => {
-    // The end is not loaded (anchored or reading from turn 1): restart at the latest turns.
-    // Already reading the tail: keep earlier ranges; pinning lets the bottom sentinel finish.
-    if (hasNextPage && view.start.kind !== 'tail') reset({ kind: 'tail' });
-    toEnd();
-  }, [hasNextPage, view.start.kind, reset, toEnd]);
-  const jumpTop = useCallback(() => {
-    if (!atBeginning) reset({ kind: 'top' });
-    toTop();
-  }, [atBeginning, reset, toTop]);
-  // [ and ] jump between turns outside text inputs.
+  // [ and ] step between turns, or load at the edge of the current window.
   useEffect(() => {
+    if (!scroller) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key !== '[' && event.key !== ']') return;
-      if (modalOpen()) return;
-      const target = event.target as HTMLElement | null;
       if (
-        target &&
-        (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey
       )
         return;
-      const nodes = [...document.querySelectorAll<HTMLElement>('.reader .turn')];
-      // First turn below the reading line; the current turn is the one before it.
-      const found = nodes.findIndex((node) => node.getBoundingClientRect().top > 80);
+      if (event.key !== '[' && event.key !== ']') return;
+      if (modalOpen() || getComputedStyle(scroller).visibility !== 'visible') return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest('input, textarea, select, [contenteditable]')
+      )
+        return;
+      const nodes = [...scroller.querySelectorAll<HTMLElement>('.turn')];
+      const line = scroller.getBoundingClientRect().top + 4;
+      const found = nodes.findIndex((node) => node.getBoundingClientRect().top > line);
       const index = found === -1 ? nodes.length : found;
-      const next = event.key === ']' ? nodes[Math.min(index, nodes.length - 1)] : nodes[index - 2];
-      next?.scrollIntoView({ block: 'start' });
+      const next = nodes[event.key === ']' ? index : index - 2];
+      release();
+      if (next) scrollToTurn(scroller, next);
+      else if (event.key === '[' && canLoadEarlier) loadEarlier();
+      else if (event.key === ']' && canLoadNext) loadNext();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [scroller, release, canLoadEarlier, loadEarlier, canLoadNext, loadNext]);
   const spursAt = useMemo(() => {
     const map = new Map<number, { id: number; title: string }[]>();
-    for (const branch of detail.data?.branchesPreview ?? [])
+    for (const branch of detail.branchesPreview)
       map.set(branch.atTurn, [...(map.get(branch.atTurn) ?? []), branch]);
     return map;
-  }, [detail.data]);
-  if (detail.isPending) return <Loading label="正在打开会话…" />;
-  if (detail.isError)
-    return <ErrorState error={detail.error} retry={() => void detail.refetch()} />;
+  }, [detail.branchesPreview]);
   // Inherited turns precede turn 1; show them only once the beginning is loaded.
   const beginningLoaded =
-    atBeginning && (view.earlier.length > 0 ? done.has(lowest) : !query.isPending);
+    atBeginning && (earlier.length > 0 ? done.has(lowest) : query.data !== undefined);
   return (
     <>
-      <ConversationHeader detail={detail.data} search={search} activityRef={activityRef} />
-      <div className="thread" ref={position.ref}>
-        {!atBeginning && query.data !== undefined && (
-          <div ref={top.ref} className="sentinel top-sentinel">
-            {top.showManual && (
-              <button type="button" className="ghost earlier" onClick={loadEarlier}>
-                载入前面的轮次（从第 {earlierStart(lowest)} 轮开始）
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: The independent scrollport needs keyboard focus. */}
+      <section className="transcript-scroll" aria-label="会话正文" tabIndex={0}>
+        <div className="thread" ref={threadRef}>
+          {!atBeginning && query.data !== undefined && (
+            <div ref={top} className="sentinel top-sentinel">
+              {canLoadEarlier && (
+                <button type="button" className="ghost earlier" onClick={loadEarlier}>
+                  载入前面的轮次（从第 {earlierStart(lowest)} 轮开始）
+                </button>
+              )}
+            </div>
+          )}
+          {beginningLoaded && <InheritedTurns detail={detail} search={search} openRaw={openRaw} />}
+          {earlierRanges(main, earlier).map((range) => (
+            <EarlierTurns
+              key={range.from}
+              id={id}
+              from={range.from}
+              until={range.until}
+              search={search}
+              openRaw={openRaw}
+              spursAt={spursAt}
+              onDone={onDone}
+            />
+          ))}
+          {query.isPending ? (
+            <Loading label="正在载入对话内容…" />
+          ) : query.isError && !query.data ? (
+            <ErrorState error={query.error} retry={() => void query.refetch()} />
+          ) : turns.length === 0 && earlier.length === 0 ? (
+            <EmptyState title="这段会话没有可显示的内容" />
+          ) : (
+            turns.map((turnView, index) => (
+              <TurnBlock
+                key={turnView.turn.turnIndex}
+                view={turnView}
+                anchored={anchor !== undefined && anchor === turnView.turn.turnIndex}
+                openRaw={openRaw}
+                spurs={spursAt.get(turnView.turn.turnIndex) ?? []}
+                search={search}
+                streamOpen={hasNextPage && index === turns.length - 1}
+              />
+            ))
+          )}
+          <div ref={bottom} className="sentinel">
+            {isFetchingNextPage && <Loading label="正在载入后面的内容…" />}
+            {canLoadNext && (
+              <button type="button" className="link small load-more" onClick={loadNext}>
+                {isFetchNextPageError ? '重试载入后面的内容' : '继续载入'}
               </button>
             )}
+            {!hasNextPage && turns.length > 0 && <p className="end">会话到这里结束。</p>}
           </div>
-        )}
-        {beginningLoaded && (
-          <InheritedTurns detail={detail.data} search={search} openRaw={openRaw} />
-        )}
-        {earlierRanges(main, view.earlier).map((range) => (
-          <EarlierTurns
-            key={range.from}
-            id={id}
-            from={range.from}
-            until={range.until}
-            search={search}
-            openRaw={openRaw}
-            spursAt={spursAt}
-            onDone={onDone}
-          />
-        ))}
-        {query.isPending ? (
-          <Loading label="正在载入对话内容…" />
-        ) : query.isError && !query.data ? (
-          <ErrorState error={query.error} retry={() => void query.refetch()} />
-        ) : turns.length === 0 && view.earlier.length === 0 ? (
-          <EmptyState title="这段会话没有可显示的内容" />
-        ) : (
-          turns.map((turnView, index) => (
-            <TurnBlock
-              key={turnView.turn.turnIndex}
-              view={turnView}
-              anchored={anchor !== undefined && anchor === turnView.turn.turnIndex}
-              openRaw={openRaw}
-              spurs={spursAt.get(turnView.turn.turnIndex) ?? []}
-              search={search}
-              streamOpen={hasNextPage && index === turns.length - 1}
-            />
-          ))
-        )}
-        <div ref={sentinel.ref} className="sentinel">
-          {isFetchingNextPage && <Loading label="正在载入后面的内容…" />}
-          {sentinel.showManual && (
-            <button type="button" className="link small load-more" onClick={loadNext}>
-              继续载入
-            </button>
-          )}
-          {!hasNextPage && turns.length > 0 && <p className="end">会话到这里结束。</p>}
         </div>
-      </div>
-      <JumpControls
-        showTop={!position.atTop || !atBeginning}
-        showEnd={!position.atEnd}
-        toTop={jumpTop}
-        toEnd={jumpEnd}
-        toActivity={
-          hasActivityCalendar(
-            detail.data.conversation.firstAt,
-            detail.data.conversation.lastAt,
-            detail.data.conversation.ownTurns,
-          )
-            ? jumpActivity
-            : undefined
-        }
-      />
+      </section>
       {raw && <RawDrawer recordId={raw.recordId} title={raw.title} close={closeRaw} />}
     </>
   );

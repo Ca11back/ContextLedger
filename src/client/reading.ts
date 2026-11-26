@@ -1,11 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 /** Turns loaded when a conversation opens without an anchor. */
 export const TAIL_TURNS = 5;
 /** Turns added above the window each time the reader reaches the top. */
 export const EARLIER_STEP = 10;
-/** Pixels from the end that still count as "at the latest turn". */
-export const NEAR_END_PX = 160;
 
 /** Where the main fragment stream starts: an anchored turn, the latest turns, or turn 1. */
 export type ReadingStart = { kind: 'anchor'; turn: number } | { kind: 'tail' } | { kind: 'top' };
@@ -46,7 +44,7 @@ export function earlierRanges(main: number, earlier: number[]): { from: number; 
  */
 function findAnchor(thread: Element, scroller: Element) {
   const box = scroller.getBoundingClientRect();
-  // Keep the header in view while earlier turns load beneath it.
+  // There is no turn to preserve when the top edge is outside the transcript.
   if (thread.getBoundingClientRect().top > box.top) return null;
   let spanning: { node: Element; top: number } | null = null;
   for (const child of thread.querySelectorAll(':scope > .turn')) {
@@ -92,34 +90,17 @@ export function upwardScrollKey(event: { key: string; shiftKey: boolean }): bool
  * dragging, programmatic jumps). Layout alone (late fonts, content-visibility sizes, native
  * anchoring) never unpins, even when it briefly leaves a gap before the next resize callback.
  */
-export function useReadingPosition() {
+export function useReadingPosition(followEnd: boolean) {
   const [thread, setThread] = useState<HTMLElement | null>(null);
   const ref = useCallback((element: HTMLElement | null) => setThread(element), []);
-  const pinned = useRef(false);
+  const pinned = useRef(followEnd);
   const anchor = useRef<{ node: Element; top: number } | null>(null);
-  const [place, setPlace] = useState({ atTop: true, atEnd: true });
-  const scroller = useRef<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
 
-  const measure = useCallback(
-    (capture = true) => {
-      const box = scroller.current;
-      if (!box || !thread) return;
-      if (capture) anchor.current = findAnchor(thread, box);
-      const atTop = box.scrollTop <= 4;
-      const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight <= NEAR_END_PX;
-      setPlace((previous) =>
-        previous.atTop === atTop && previous.atEnd === atEnd ? previous : { atTop, atEnd },
-      );
-    },
-    [thread],
-  );
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!thread) return;
-    const box = thread.closest<HTMLElement>('.reader') ?? thread.parentElement;
+    const box = thread.parentElement;
     if (!box) return;
-    scroller.current = box;
     setPane(box);
     let last = { top: box.scrollTop, height: box.scrollHeight };
     const remember = () => {
@@ -134,7 +115,7 @@ export function useReadingPosition() {
       if (pinned.current && box.scrollHeight - box.scrollTop - box.clientHeight > 1)
         box.scrollTop = box.scrollHeight;
       remember();
-      measure(moved);
+      if (moved) anchor.current = findAnchor(thread, box);
     };
     const onResize = () => {
       if (pinned.current) box.scrollTop = box.scrollHeight;
@@ -149,7 +130,7 @@ export function useReadingPosition() {
         }
       }
       remember();
-      measure();
+      anchor.current = findAnchor(thread, box);
     };
     const unpin = () => {
       pinned.current = false;
@@ -162,38 +143,20 @@ export function useReadingPosition() {
     };
     box.addEventListener('scroll', onScroll, { passive: true });
     box.addEventListener('wheel', onWheel, { passive: true });
-    // The scrollbar, the thread and the jump controls all live in the pane; "最新" re-pins on click.
     box.addEventListener('pointerdown', unpin);
-    window.addEventListener('keydown', onKey);
+    box.addEventListener('keydown', onKey);
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(onResize);
     observer?.observe(thread);
-    measure();
+    observer?.observe(box);
+    onResize();
     return () => {
       box.removeEventListener('scroll', onScroll);
       box.removeEventListener('wheel', onWheel);
       box.removeEventListener('pointerdown', unpin);
-      window.removeEventListener('keydown', onKey);
+      box.removeEventListener('keydown', onKey);
       observer?.disconnect();
-      scroller.current = null;
-      setPane(null);
     };
-  }, [thread, measure]);
-
-  /** Scroll to the end and stay there while the latest turns are still arriving. */
-  const toEnd = useCallback(() => {
-    pinned.current = true;
-    const box = scroller.current;
-    if (box) box.scrollTop = box.scrollHeight;
-    measure();
-  }, [measure]);
-
-  /** Scroll to the very top (conversation header) and stop following the end. */
-  const toTop = useCallback(() => {
-    pinned.current = false;
-    const box = scroller.current;
-    if (box) box.scrollTop = 0;
-    measure();
-  }, [measure]);
+  }, [thread]);
 
   /** Stop following the end without moving (an anchored turn takes over). */
   const release = useCallback(() => {
@@ -201,5 +164,5 @@ export function useReadingPosition() {
     anchor.current = null;
   }, []);
 
-  return { ref, scroller: pane, atTop: place.atTop, atEnd: place.atEnd, toEnd, toTop, release };
+  return { ref, scroller: pane, release };
 }

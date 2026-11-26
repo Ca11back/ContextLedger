@@ -426,27 +426,106 @@ fieldset {
   max-width: 760px;
   overflow-wrap: anywhere;
 }
-.conversation-activity {
-  /* Keep the visually hidden date and hour inputs inside the reader scroll pane. */
-  position: relative;
-  min-inline-size: 0;
-  max-inline-size: 850px;
-  margin-block-start: 3px;
-  border: 1px solid var(--rule);
-  border-radius: 8px;
+.conversation-reader {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  block-size: 100%;
 }
-.conversation-activity summary {
-  padding: 7px 12px;
+.conversation-head {
+  gap: 5px;
+  padding-block: 12px 10px;
+}
+.conversation-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.conversation-heading h1 {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conversation-caption {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px 14px;
+}
+.conversation-metadata summary {
   cursor: pointer;
   color: var(--lineage-ink);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+}
+.conversation-metadata-content {
+  position: absolute;
+  z-index: 1;
+  inset: calc(100% + 7px) 0 auto;
+  display: grid;
+  gap: 8px;
+  max-block-size: 32dvh;
+  overflow: auto;
+  padding: 12px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+  box-shadow: 0 6px 20px #181c3324;
+}
+.transcript-scroll {
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+dialog.conversation-activity {
+  inline-size: min(1000px, calc(100% - 32px));
+  max-inline-size: none;
+  max-block-size: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  border-radius: 13px;
+  background: var(--sheet);
+  color: var(--ink);
+  box-shadow: 0 16px 54px #181c3340;
+}
+dialog.conversation-activity[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+dialog.conversation-activity:modal {
+  overscroll-behavior: contain;
+}
+dialog.conversation-activity::backdrop {
+  background: #181c3355;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.activity-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--rule);
+}
+.activity-dialog-head h2 {
+  font-size: 16px;
+}
+.activity-dialog-body {
+  /* The calendar uses visually hidden controls positioned relative to this scrollport. */
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 .activity-content {
   min-inline-size: 0;
   display: grid;
   gap: 10px;
-  padding: 2px 11px 10px;
+  padding: 10px 16px 14px;
 }
 .activity-toolbar,
 .activity-pages,
@@ -867,46 +946,29 @@ label.activity-hour:hover .activity-hour-plot {
   color: var(--muted);
 }
 .thread {
-  padding: 8px 48px 120px;
+  padding: 8px 48px 32px;
   max-width: 900px;
 }
 .earlier {
   margin: 16px 0 0 44px;
 }
-/* Floating jump controls: sticky at the bottom edge of the reader pane, zero height so they
-   take no room in the flow (the thread already has bottom padding for them). */
-.jump {
-  position: sticky;
-  bottom: 18px;
-  height: 0;
-  max-width: 900px;
-  padding-right: 48px;
+.reader-jumps {
   display: flex;
-  justify-content: flex-end;
-  align-items: flex-end;
-  gap: 8px;
-  pointer-events: none;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .jump-button {
-  pointer-events: auto;
   border: 1px solid var(--rule);
   border-radius: 999px;
-  padding: 4px 12px;
+  padding: 4px 10px;
   background: var(--sheet);
   color: var(--muted);
   font-size: 12px;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 10%, transparent);
-  transition: opacity 0.15s ease;
+  white-space: nowrap;
 }
 .jump-button:hover {
   color: var(--lineage);
   border-color: var(--lineage);
-}
-/* Hidden when not useful, but still in the tab order: a keyboard-focused control shows.
-   (visibility: hidden would also remove it from focus, so only opacity and pointer events.) */
-.jump-button.away:not(:focus-visible) {
-  opacity: 0;
-  pointer-events: none;
 }
 .inherited,
 .carried-bar {
@@ -1275,6 +1337,13 @@ dialog.drawer::backdrop {
   }
   .reader-head h1 {
     font-size: 18px;
+  }
+  .conversation-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .conversation-heading h1 {
+    max-inline-size: 100%;
   }
   .raw-link {
     margin-left: 0;

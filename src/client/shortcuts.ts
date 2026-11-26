@@ -1,4 +1,4 @@
-/** True while a modal dialog (the raw-data drawer) owns the keyboard; global shortcuts stand down. */
+/** True while a native modal owns the keyboard; reading and global shortcuts stand down. */
 export function modalOpen(): boolean {
-  return document.querySelector('dialog:modal') !== null;
+  return typeof document !== 'undefined' && document.querySelector('dialog:modal') !== null;
 }

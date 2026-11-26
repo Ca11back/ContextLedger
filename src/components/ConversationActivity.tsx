@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { type Ref, useId, useState } from 'react';
+import { useId, useState } from 'react';
 import {
   type ActivityDay,
   activityCalendar,
@@ -26,10 +26,11 @@ type ActivityContext = {
   id: number;
   range: { from: number; to: number; zone: string };
   search: AppSearch;
+  selectTurn: (turn: number) => void;
 };
 
 function HourTurns({
-  context: { id, range, search },
+  context: { id, range, search, selectTurn },
   day,
   hour,
 }: {
@@ -61,18 +62,14 @@ function HourTurns({
                   className="link"
                   onClick={(event) => {
                     if (
-                      search.t === turnIndex &&
+                      !event.defaultPrevented &&
                       event.button === 0 &&
                       !event.altKey &&
                       !event.ctrlKey &&
                       !event.metaKey &&
                       !event.shiftKey
-                    ) {
-                      event.currentTarget
-                        .closest('.reader')
-                        ?.querySelector('.turn.anchored')
-                        ?.scrollIntoView({ block: 'start' });
-                    }
+                    )
+                      selectTurn(turnIndex);
                   }}
                 >
                   <time className="mono" dateTime={new Date(receivedAt).toISOString()}>
@@ -188,16 +185,15 @@ function ActivityRange({ context }: { context: ActivityContext }) {
   );
 }
 
-export function ConversationActivity({
+export default function ConversationActivity({
   conversation: { id, firstAt, lastAt },
   search,
-  activityRef,
+  selectTurn,
 }: {
   conversation: ConversationRow;
   search: AppSearch;
-  activityRef?: Ref<HTMLDetailsElement>;
+  selectTurn: (turn: number) => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [page, setPage] = useState(0);
   const { from, to, page: current, lastPage } = activityWindow(firstAt, lastAt, page);
   const rangeLabel =
@@ -205,51 +201,41 @@ export function ConversationActivity({
       ? calendarDate(from)
       : `${calendarDate(from)} – ${calendarDate(to)}`;
   return (
-    <details
-      className="conversation-activity"
-      ref={activityRef}
-      onToggle={(event) => {
-        if (event.target === event.currentTarget) setOpen(event.currentTarget.open);
-      }}
-    >
-      <summary>会话活动</summary>
-      {open ? (
-        <div className="activity-content">
-          <div className="activity-toolbar">
-            <p className="activity-range small muted" aria-live="polite">
-              {rangeLabel} · 本地时间
-            </p>
-            {lastPage ? (
-              <div className="activity-pages">
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={current >= lastPage}
-                  onClick={() => setPage(current + 1)}
-                >
-                  较早
-                </button>
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={current === 0}
-                  onClick={() => setPage(current - 1)}
-                >
-                  较新
-                </button>
-              </div>
-            ) : null}
+    <div className="activity-content">
+      <div className="activity-toolbar">
+        <p className="activity-range small muted" aria-live="polite">
+          {rangeLabel} · 本地时间
+        </p>
+        {lastPage ? (
+          <div className="activity-pages">
+            <button
+              type="button"
+              className="ghost small"
+              disabled={current >= lastPage}
+              onClick={() => setPage(current + 1)}
+            >
+              较早
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={current === 0}
+              onClick={() => setPage(current - 1)}
+            >
+              较新
+            </button>
           </div>
-          <ActivityRange
-            key={current}
-            context={{
-              id,
-              search,
-              range: { from, to, zone: Intl.DateTimeFormat().resolvedOptions().timeZone },
-            }}
-          />
-        </div>
-      ) : null}
-    </details>
+        ) : null}
+      </div>
+      <ActivityRange
+        key={current}
+        context={{
+          id,
+          search,
+          selectTurn,
+          range: { from, to, zone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+        }}
+      />
+    </div>
   );
 }
