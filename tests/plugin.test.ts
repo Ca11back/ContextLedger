@@ -130,23 +130,86 @@ test('public plugin finitebudget leaves explicitpartial, fits allPOSTs and prior
   expect(calls.length).toBe(4);
   expect(sent[0]).toContain('UNIQUE_RESPONSE_');
 });
-test('public plugin rejects failure/invalidack and percallbudget before fetch', () => {
+test('plugin reports a bounded failure code while preserving the original exception', () => {
+  const mediaType = 'application/vnd.contextledger.report-failure+json';
+  const diagnostics: unknown[] = [],
+    debug: string[] = [],
+    uploads: string[] = [];
+  const secret = 'synthetic-private-body';
+  let reply: () => unknown = () => ({ status: 507 });
   const sandbox: any = {
     TextEncoder,
     ctx: { config: { url: 'http://local', source: 'synthetic', token: 'synthetic' } },
-    record: { request: { body: 'fits' } },
-    utils: { uuid: () => crypto.randomUUID(), sha256: hash, fetch: () => ({ status: 507 }) },
+    record: { request: { body: secret } },
+    console: { log: (value: string) => debug.push(value) },
+    utils: {
+      uuid: () => crypto.randomUUID(),
+      sha256: hash,
+      fetch: (request: { headers: Record<string, string>; body: string }) => {
+        if (request.headers['Content-Type'] === mediaType) {
+          diagnostics.push(JSON.parse(request.body));
+          throw new Error('diagnostic unavailable');
+        }
+        uploads.push(request.body);
+        return reply();
+      },
+    },
   };
   expect(() => runInNewContext(code, sandbox)).toThrow('contextledger_upload_failed');
-  sandbox.utils.fetch = () => ({ status: 200, body: { state: 'complete' } });
+  reply = () => ({ status: 200, body: { state: 'complete' } });
   expect(() => runInNewContext(code, sandbox)).toThrow('contextledger_invalid_ack');
+  reply = () => {
+    throw new Error(secret);
+  };
+  expect(() => runInNewContext(code, sandbox)).toThrow(secret);
   let nested: any = {};
   sandbox.record = nested;
   for (let i = 0; i < 100; i++) nested = nested.next = {};
-  sandbox.utils.fetch = () => {
-    throw new Error('unexpected-fetch');
-  };
   expect(() => runInNewContext(code, sandbox)).toThrow('contextledger_profile_budget');
+  expect(uploads).toHaveLength(3);
+  expect(diagnostics).toEqual([
+    { phase: 'upload', code: 'http_status', status: 507 },
+    { phase: 'ack', code: 'invalid_ack' },
+    { phase: 'upload', code: 'fetch_failed' },
+    { phase: 'prepare', code: 'profile_budget' },
+  ]);
+  expect(debug).toEqual(
+    diagnostics.map((entry) => `contextledger_report_failed ${JSON.stringify(entry)}`),
+  );
+  expect(JSON.stringify(diagnostics)).not.toContain(secret);
+});
+
+test('a failure on the fourth upload uses only the gateway debug diagnostic', () => {
+  let manifest: { upload_id: string };
+  let calls = 0;
+  const debug: string[] = [];
+  const sandbox = {
+    TextEncoder,
+    ctx: { config: { url: 'http://local', source: 'synthetic', token: 'synthetic' } },
+    record: { request: { body: 'fixture '.repeat(2048) } },
+    console: { log: (value: string) => debug.push(value) },
+    utils: {
+      uuid: () => crypto.randomUUID(),
+      sha256: hash,
+      fetch: ({ body }: { body: string }) => {
+        if (++calls === 1) manifest = JSON.parse(body);
+        if (calls === 4) return { status: 200, body: 'invalid json' };
+        return {
+          status: 202,
+          body: {
+            state: 'partial',
+            wire_version: 2,
+            upload_id: manifest.upload_id,
+            missing_count: 1,
+            missing: [0],
+          },
+        };
+      },
+    },
+  };
+  expect(() => runInNewContext(code, sandbox)).toThrow();
+  expect(calls).toBe(4);
+  expect(debug).toEqual(['contextledger_report_failed {"phase":"ack","code":"invalid_ack"}']);
 });
 
 test('embedding reporting returns before reading evidence, preparing or sending transfer', () => {

@@ -26,22 +26,29 @@ interface ObjectRow {
   compressed: Uint8Array;
   refcount: number;
 }
-export interface Metrics {
+interface StorageSpace {
   allocated: number;
   db: number;
   wal: number;
   shm: number;
   live: number;
   reusable: number;
-  logical: number;
+}
+export interface StorageSummary {
+  allocated: number;
   records: number;
-  objects: number;
   max: number;
   pressure: string | null;
 }
+export interface Metrics extends StorageSpace, StorageSummary {
+  logical: number;
+  objects: number;
+}
+const autoCheckpointPages = 128;
 export class Ledger {
   readonly db: Database;
   readonly conversations: ConversationIndex;
+  private readonly pageSize: number;
   private maintenanceRunning = false;
   private owner = crypto.randomUUID();
   private pressure: string | null = null;
@@ -59,7 +66,7 @@ export class Ledger {
       if (vacuum?.auto_vacuum !== 2)
         throw new Error('Database requires auto_vacuum=INCREMENTAL; migrate offline');
       this.db.exec(
-        'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; PRAGMA wal_autocheckpoint=128; PRAGMA journal_size_limit=1048576',
+        `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; PRAGMA wal_autocheckpoint=${autoCheckpointPages}; PRAGMA journal_size_limit=1048576`,
       );
       const journal = this.db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
       if (config.database !== ':memory:' && journal?.journal_mode !== 'wal')
@@ -96,6 +103,7 @@ export class Ledger {
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
       this.conversations = new ConversationIndex(this.db);
+      this.pageSize = this.db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
     } catch (error) {
       this.db.close();
       throw error;
@@ -104,12 +112,11 @@ export class Ledger {
   private transaction<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate();
   }
-  metrics(): Metrics {
-    const scalar = (sql: string) =>
-      Number(Object.values(this.db.query(sql).get() as Record<string, number>)[0]);
-    const page = scalar('PRAGMA page_size'),
-      pages = scalar('PRAGMA page_count'),
-      free = scalar('PRAGMA freelist_count');
+  private storageSpace(): StorageSpace {
+    const pages = this.db.query<{ page_count: number }, []>('PRAGMA page_count').get()!.page_count;
+    const free = this.db
+      .query<{ freelist_count: number }, []>('PRAGMA freelist_count')
+      .get()!.freelist_count;
     const size = (suffix: string) => {
       try {
         return statSync(this.config.database + suffix).size;
@@ -117,7 +124,7 @@ export class Ledger {
         return 0;
       }
     };
-    const db = this.config.database === ':memory:' ? pages * page : size(''),
+    const db = this.config.database === ':memory:' ? pages * this.pageSize : size(''),
       wal = size('-wal'),
       shm = size('-shm');
     return {
@@ -125,8 +132,26 @@ export class Ledger {
       db,
       wal,
       shm,
-      live: (pages - free) * page,
-      reusable: free * page,
+      live: (pages - free) * this.pageSize,
+      reusable: free * this.pageSize,
+    };
+  }
+  private storageCounters() {
+    return {
+      records: this.db.query<{ count: number }, []>('SELECT count(*) AS count FROM requests').get()!
+        .count,
+      max: this.config.maxStorageBytes,
+      pressure: this.pressure,
+    };
+  }
+  storageSummary(): StorageSummary {
+    return { allocated: this.storageSpace().allocated, ...this.storageCounters() };
+  }
+  metrics(): Metrics {
+    const scalar = (sql: string) =>
+      Number(Object.values(this.db.query(sql).get() as Record<string, number>)[0]);
+    return {
+      ...this.storageSpace(),
       logical:
         scalar(
           "SELECT coalesce(sum(length(payload)+length(usage_json)+length(cost_json)+length(CAST(coalesce(response_id,'') AS BLOB))+length(CAST(coalesce(user_id,'') AS BLOB))+length(CAST(coalesce(token_id,'') AS BLOB))+length(CAST(protocol AS BLOB))+length(CAST(last_user_text AS BLOB))+length(CAST(announced_output AS BLOB))+length(CAST(coalesce(previous_response_id,'') AS BLOB))+2048),0) FROM requests",
@@ -146,11 +171,36 @@ export class Ledger {
         ) +
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+512),0) FROM tool_output_parts') +
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links'),
-      records: scalar('SELECT count(*) FROM requests'),
+      ...this.storageCounters(),
       objects: scalar('SELECT count(*) FROM objects'),
-      max: this.config.maxStorageBytes,
-      pressure: this.pressure,
     };
+  }
+  checkAdmission(cost: number) {
+    const space = this.storageSpace();
+    // Reusable pages can fund DB growth; WAL still needs separately reserved physical space.
+    const projected =
+      space.allocated + Math.max(0, cost - space.reusable) + cost * 2 + this.config.reserveBytes;
+    if (this.pressure || projected > this.config.maxStorageBytes)
+      throw new LedgerError(507, 'storage_pressure');
+  }
+  async prepareAdmission(cost: number, now = Date.now()) {
+    if (this.maintenanceRunning) return;
+    const incoming = cost * 3;
+    const space = this.storageSpace();
+    const cutoff = this.expirationCutoff(now);
+    if (
+      this.pressure ||
+      space.allocated + incoming + this.config.reserveBytes > this.config.maxStorageBytes * 0.9 ||
+      (cutoff !== null &&
+        this.db.query('SELECT 1 FROM requests WHERE received_at<? LIMIT 1').get(cutoff))
+    ) {
+      await this.maintain(incoming, now);
+    } else if (
+      space.wal >= Math.min(autoCheckpointPages * this.pageSize, this.config.reserveBytes) &&
+      !this.checkpoint()
+    ) {
+      this.pressure = 'wal_checkpoint_blocked';
+    }
   }
   async ingest(bytes: Uint8Array, options: InsertOptions = {}) {
     if (this.pending >= 4) throw new LedgerError(503, 'ingestion_busy');
@@ -246,7 +296,7 @@ export class Ledger {
       );
     if (cost * 3 + this.config.reserveBytes > this.config.maxStorageBytes * 0.8)
       throw new LedgerError(507, 'record_exceeds_storage_budget');
-    await this.maintain(cost * 3);
+    await this.prepareAdmission(cost);
     // Check shared bytes before taking the write lock. This synchronous snapshot
     // is revalidated in the commit; complete prepared bytes cover GC removals.
     const verified = new Map<string, ObjectRow>();
@@ -311,15 +361,7 @@ export class Ledger {
           currentObjects.set(item.hash, current);
         } else commitCost += item.compressed.length + 256;
       }
-      const m = this.metrics();
-      // Reusable pages can fund DB growth; WAL still needs separately reserved physical space.
-      const projected =
-        m.allocated +
-        Math.max(0, commitCost - m.reusable) +
-        commitCost * 2 +
-        this.config.reserveBytes;
-      if (this.pressure || projected > this.config.maxStorageBytes)
-        throw new LedgerError(507, 'storage_pressure');
+      this.checkAdmission(commitCost);
       for (const item of prepared.objects.values()) {
         // Prepared objects are complete regardless of concurrent GC; never depend on earlier presence checks.
         const current = currentObjects.get(item.hash);
@@ -466,17 +508,20 @@ export class Ledger {
         : new Set<string>();
     for (const ref of refs) {
       const changed = this.db
-        .query('UPDATE objects SET refcount=refcount-1 WHERE hash=? AND refcount>0')
-        .run(ref);
-      if (changed.changes !== 1) throw new LedgerError(500, 'refcount_integrity_error');
+        .query<{ refcount: number }, [string]>(
+          'UPDATE objects SET refcount=refcount-1 WHERE hash=? AND refcount>0 RETURNING refcount',
+        )
+        .get(ref);
+      if (!changed) throw new LedgerError(500, 'refcount_integrity_error');
+      if (changed.refcount === 0)
+        this.db
+          .query(
+            'DELETE FROM objects WHERE hash=? AND NOT EXISTS(SELECT 1 FROM pending_pins WHERE hash=objects.hash)',
+          )
+          .run(ref);
     }
     this.conversations.remove(id);
     this.db.query('DELETE FROM requests WHERE id=?').run(id);
-    this.db
-      .query(
-        'DELETE FROM objects WHERE refcount=0 AND NOT EXISTS(SELECT 1 FROM pending_pins WHERE pending_pins.hash=objects.hash)',
-      )
-      .run();
   }
   private checkpoint(): boolean {
     // A reader can prevent WAL reset even after all frames were copied. Inspect
@@ -490,6 +535,9 @@ export class Ledger {
     } finally {
       this.db.exec('PRAGMA busy_timeout=2000');
     }
+  }
+  private expirationCutoff(now: number) {
+    return this.config.maxAgeDays ? now - this.config.maxAgeDays * 86_400_000 : null;
   }
   async maintain(incoming = 0, now = Date.now()) {
     if (this.maintenanceRunning) return;
@@ -515,12 +563,15 @@ export class Ledger {
         this.pressure = 'wal_checkpoint_blocked';
         return;
       }
-      this.db.exec('PRAGMA incremental_vacuum(64)');
-      if (!this.checkpoint()) {
-        this.pressure = 'wal_checkpoint_blocked';
-        return;
+      let previous = this.storageSpace();
+      if (previous.reusable) {
+        this.db.exec('PRAGMA incremental_vacuum(64)');
+        if (!this.checkpoint()) {
+          this.pressure = 'wal_checkpoint_blocked';
+          return;
+        }
+        previous = this.storageSpace();
       }
-      let previous = this.metrics();
       // A pinned WAL must not cause root deletion in pursuit of unavailable reclamation.
       if (previous.wal > this.config.reserveBytes) {
         this.pressure = 'wal_checkpoint_blocked';
@@ -529,14 +580,13 @@ export class Ledger {
       const triggered =
         previous.allocated + incoming + this.config.reserveBytes >
         this.config.maxStorageBytes * 0.9;
-      const pageSize = (this.db.query('PRAGMA page_size').get() as { page_size: number }).page_size;
+      const cutoff = this.expirationCutoff(now);
       let stalled = 0;
       for (let batch = 0; batch < 8; batch++) {
-        const m = this.metrics();
         const pressure =
           triggered &&
-          m.allocated + incoming + this.config.reserveBytes > this.config.maxStorageBytes * 0.8;
-        const cutoff = this.config.maxAgeDays ? now - this.config.maxAgeDays * 86_400_000 : null;
+          previous.allocated + incoming + this.config.reserveBytes >
+            this.config.maxStorageBytes * 0.8;
         const ids = this.db
           .query<{ id: number }, (number | null)[]>(
             `SELECT id FROM requests ${pressure ? '' : 'WHERE received_at<?'} ORDER BY received_at,id LIMIT 8`,
@@ -561,7 +611,7 @@ export class Ledger {
           this.pressure = 'wal_checkpoint_blocked';
           break;
         }
-        const after = this.metrics();
+        const after = this.storageSpace();
         if (after.wal > this.config.reserveBytes) {
           this.pressure = 'wal_checkpoint_blocked';
           break;
@@ -573,16 +623,16 @@ export class Ledger {
           previous.live - after.live,
           after.reusable - previous.reusable,
         );
-        if (progress < pageSize) stalled++;
+        if (progress < this.pageSize) stalled++;
         else stalled = 0;
-        previous = after;
         if (stalled >= 3) {
           this.pressure = 'maintenance_no_progress';
           break;
         }
         await Bun.sleep(0);
+        previous = this.storageSpace();
       }
-      const final = this.metrics();
+      const final = this.storageSpace();
       if (final.allocated + incoming + this.config.reserveBytes > this.config.maxStorageBytes)
         this.pressure ??= 'maintenance_work_limit';
     } finally {

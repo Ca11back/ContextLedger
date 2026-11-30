@@ -17,6 +17,7 @@ import type {
 } from '../conversation-contracts';
 import { TEXT_CHUNK_CHARS } from '../conversation-contracts';
 import { activityBucket, activityDays, activityRange, DAY_MS } from './activity-time';
+import { hash } from './codec';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
 import { normalizeEnvelope } from './normalize';
@@ -292,6 +293,14 @@ function filters(params: URLSearchParams, conversation: boolean) {
       else where.push(`r.${column}=?`);
       args.push(value);
     }
+  }
+  const title = params.get('title');
+  if (title !== null) {
+    if (!conversation || title.length > 512 || !title.trim()) bad();
+    // Literal substring match. SQLite lower() folds ASCII and leaves other scripts as written.
+    where.push('instr(lower(c.title),lower(?))>0');
+    args.push(title.trim());
+    scope.push('title', hash(title.trim()));
   }
   if (
     params.has('from') &&
@@ -842,7 +851,7 @@ export function conversationHttp(
   endpoint: ConversationEndpoint,
   target?: string,
 ): Response {
-  return adminHttp(request, store, () => {
+  return adminHttp(request, store, endpoint, () => {
     const params = new URL(request.url).searchParams;
     let result: unknown;
     switch (endpoint) {

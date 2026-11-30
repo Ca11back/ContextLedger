@@ -5,7 +5,7 @@ import type {
   ActivityOverviewUser,
   ActivityOverviewUsers,
 } from '../activity-overview-contracts';
-import type { Metrics, UploadList } from '../client-contracts';
+import type { StorageSummary, UploadList } from '../client-contracts';
 import type {
   ConversationActivity,
   ConversationActivityTurns,
@@ -54,33 +54,27 @@ export function createDashboardQueryClient() {
   });
 }
 
-export function conversationsQuery(search: AppSearch) {
+export function conversationsQuery(search: AppSearch, cursor?: string) {
   const key = listParams(search, null, conversationFilterKeys).toString();
-  return infiniteQueryOptions({
-    queryKey: ['conversations', key],
-    initialPageParam: null as string | null,
-    maxPages: 6,
-    queryFn: ({ signal, pageParam }) =>
+  return queryOptions({
+    queryKey: ['conversations', key, cursor ?? null],
+    queryFn: ({ signal }) =>
       readJson<ConversationList>(
-        `/api/conversations?${listParams(search, pageParam, conversationFilterKeys)}`,
+        `/api/conversations?${listParams(search, cursor, conversationFilterKeys)}`,
         signal,
       ),
-    getNextPageParam: (page) => page.cursor,
   });
 }
 
-export function requestsQuery(search: AppSearch) {
+export function requestsQuery(search: AppSearch, cursor?: string) {
   const key = listParams(search, null, requestFilterKeys).toString();
-  return infiniteQueryOptions({
-    queryKey: ['requests', key],
-    initialPageParam: null as string | null,
-    maxPages: 6,
-    queryFn: ({ signal, pageParam }) =>
+  return queryOptions({
+    queryKey: ['requests', key, cursor ?? null],
+    queryFn: ({ signal }) =>
       readJson<RequestList>(
-        `/api/requests?${listParams(search, pageParam, requestFilterKeys)}`,
+        `/api/requests?${listParams(search, cursor, requestFilterKeys)}`,
         signal,
       ),
-    getNextPageParam: (page) => page.cursor,
   });
 }
 
@@ -234,7 +228,7 @@ export function lookupQuery(q: string) {
 
 export const metricsQuery = queryOptions({
   queryKey: ['metrics'],
-  queryFn: ({ signal }) => readJson<Metrics>('/api/metrics', signal),
+  queryFn: ({ signal }) => readJson<StorageSummary>('/api/metrics?view=summary', signal),
 });
 
 export const uploadsQuery = queryOptions({

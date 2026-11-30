@@ -712,6 +712,36 @@ test('lists preserve zero versus null, filters, activity overlap, opaque scope a
   error(() => requests(store, new URLSearchParams({ cursor: page.cursor! })), 400);
 });
 
+test('title search matches literal metadata and binds the query to a bounded page cursor', async () => {
+  const store = fixture();
+  const add = (title: string) => insert(store, envelope([{ role: 'user', content: title }]));
+  const a = await add('Alpha 100%_ 简介');
+  const b = await add('ALPHA 100%_ 运维');
+  const c = await add('Alpha 100XY 运维');
+  store.restore = () => {
+    throw new Error('title search must not restore evidence');
+  };
+  const params = new URLSearchParams({ title: ' alpha 100%_ ', limit: '1' });
+  const first = conversations(store, params);
+  bounded(first);
+  expect(first.rows.map((row) => row.id)).toEqual([b.conversation]);
+  expect(first.cursor).toBeString();
+  params.set('title', 'alpha 100%_');
+  params.set('cursor', first.cursor!);
+  const second = conversations(store, params);
+  bounded(second);
+  expect(second.rows.map((row) => row.id)).toEqual([a.conversation]);
+  expect(second.cursor).toBeNull();
+  params.set('title', '运维');
+  error(() => conversations(store, params), 400);
+  expect(
+    conversations(store, new URLSearchParams({ title: '运维' })).rows.map((row) => row.id),
+  ).toEqual([c.conversation, b.conversation]);
+  for (const title of ['', '  ', 'x'.repeat(513)])
+    error(() => conversations(store, new URLSearchParams({ title })), 400);
+  error(() => requests(store, new URLSearchParams({ title: 'Alpha' })), 400);
+});
+
 test('lookup is exact, returns multiple candidates newest first, including non-conversation requests', async () => {
   const store = fixture();
   const a = await insert(store);

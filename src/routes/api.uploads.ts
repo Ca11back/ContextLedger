@@ -5,7 +5,8 @@ import { ledger, transport } from '../server/runtime';
 export const Route = createFileRoute('/api/uploads')({
   server: {
     handlers: {
-      GET: ({ request }) => adminHttp(request, ledger(), () => boundedUploads(transport().list())),
+      GET: ({ request }) =>
+        adminHttp(request, ledger(), 'uploads', () => boundedUploads(transport().list())),
     },
   },
 });

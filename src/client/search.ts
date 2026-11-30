@@ -3,30 +3,27 @@
 // than classic `zod`; `z.catch(...)` is the mini form of `.catch()`.
 import * as z from 'zod/mini';
 
-export const filterKeys = ['user', 'token', 'model', 'status', 'kind', 'from', 'to'] as const;
-export type FilterKey = (typeof filterKeys)[number];
-export const statusValues = ['error', 'partial', 'media'] as const;
+const statusValues = ['error', 'partial', 'media'] as const;
 export const kindValues = ['main', 'subagent'] as const;
 
 /** URL values arrive as strings or (JSON-parsed) numbers; compare them as written. */
 const written = z.pipe(z.union([z.string(), z.number()]), z.transform(String));
 
-/** Positive safe integer written with at most 15 digits (string or number in the URL). */
-const positive = z.catch(
-  z.optional(
-    z.pipe(
-      z.pipe(written, z.string().check(z.regex(/^\d{1,15}$/))),
-      z.pipe(z.transform(Number), z.int().check(z.positive())),
-    ),
-  ),
-  undefined,
+/** Safe integer written with at most 15 digits (string or number in the URL). */
+const unsigned = z.pipe(
+  z.pipe(written, z.string().check(z.regex(/^\d{1,15}$/))),
+  z.pipe(z.transform(Number), z.int()),
 );
+const positive = z.catch(z.optional(z.pipe(unsigned, z.int().check(z.positive()))), undefined);
+const timestamp = z.catch(z.optional(unsigned), undefined);
 
 /** Free-text filter: a string of 1–256 characters. */
 const text = z.catch(z.optional(z.string().check(z.minLength(1), z.maxLength(256))), undefined);
 
 const fields = z.object({
   tab: z.catch(z.optional(z.literal('requests')), undefined),
+  /** Show the list over a selected reader on narrow screens. */
+  pane: z.catch(z.optional(z.literal('list')), undefined),
   /** Open conversation. */
   c: positive,
   /** Anchored turn inside the open conversation. */
@@ -36,10 +33,14 @@ const fields = z.object({
   user: text,
   token: text,
   model: text,
+  title: z.catch(
+    z.optional(z.pipe(written, z.string().check(z.trim(), z.minLength(1), z.maxLength(512)))),
+    undefined,
+  ),
   status: z.catch(z.optional(z.enum(statusValues)), undefined),
   kind: z.catch(z.optional(z.enum(kindValues)), undefined),
-  from: positive,
-  to: positive,
+  from: timestamp,
+  to: timestamp,
   /** Conversation list order; absent = most recent first. Not a filter. */
   sort: z.catch(z.optional(z.literal('cost')), undefined),
 });
@@ -62,6 +63,8 @@ export const appSearchSchema = z.pipe(
       delete result.to;
     }
     if (result.c === undefined) delete result.t;
+    if (result.c === undefined && result.r === undefined) delete result.pane;
+    if (result.tab !== 'requests' && result.status !== 'media') delete result.status;
     return result;
   }),
 );
@@ -78,11 +81,14 @@ export function openAt(search: AppSearch, c: number, t?: number): AppSearch {
 }
 
 export function hasFilters(search: AppSearch): boolean {
-  return filterKeys.some((key) => search[key] !== undefined);
+  return (search.tab === 'requests' ? requestFilterKeys : conversationFilterKeys).some(
+    (key) => key !== 'sort' && search[key] !== undefined,
+  );
 }
 
-/** Keys a list endpoint accepts: filters plus (conversations only) the sort order. */
-export type ListKey = FilterKey | 'sort';
+export const requestFilterKeys = ['user', 'token', 'model', 'status', 'from', 'to'] as const;
+export const conversationFilterKeys = [...requestFilterKeys, 'kind', 'title', 'sort'] as const;
+type ListKey = (typeof conversationFilterKeys)[number];
 
 export function listParams(
   search: AppSearch,
@@ -92,11 +98,9 @@ export function listParams(
   const params = new URLSearchParams();
   for (const key of keys) {
     const value = search[key];
+    if (key === 'status' && keys === conversationFilterKeys && value !== 'media') continue;
     if (value !== undefined) params.set(key, String(value));
   }
   if (cursor) params.set('cursor', cursor);
   return params;
 }
-
-export const conversationFilterKeys = [...filterKeys, 'sort'] as const;
-export const requestFilterKeys = ['user', 'token', 'model', 'status', 'from', 'to'] as const;

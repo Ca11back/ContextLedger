@@ -10,7 +10,7 @@ new-api 的日志只记谁调了哪个模型、用了多少 token，不记聊了
 插件只负责发送。你需要先部署好 ContextLedger 服务，并且 new-api 能访问到它，比如放在同一个 Docker 网络里。部署步骤见[部署说明](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md)。
 
 - 在 new-api v1.0.0-rc.51 上测试过。
-- 需要 ContextLedger 服务 0.3.0 或更新版本。
+- 安装此版本前先将 ContextLedger 服务更新至 0.3.1，以接收 `report_failed` 诊断事件。
 - 它不是渠道类型，不需要任何厂商账号或 API Key。
 
 ## 隐私

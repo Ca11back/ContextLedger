@@ -5,7 +5,8 @@ import {
   type ErrorComponentProps,
   useRouter,
 } from '@tanstack/react-router';
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
+import { conversationsQuery, requestsQuery } from '../client/queries';
 import { type AppSearch, appSearchSchema, validateAppSearch } from '../client/search';
 import { CaughtError, EmptyState } from '../components/Feedback';
 import { ConversationList, RequestList } from '../components/Lists';
@@ -48,24 +49,28 @@ function App() {
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
   const client = useQueryClient();
+  const [listVersion, setListVersion] = useState(0);
   const go = useCallback(
     (next: AppSearch) => void navigate({ search: validateAppSearch({ ...next }) }),
     [navigate],
   );
   const refresh = () => {
-    for (const key of ['conversations', 'requests', 'metrics', 'uploads', 'conversation'])
-      void client.invalidateQueries({ queryKey: [key] });
-    void client.resetQueries({ queryKey: ['fragments'] });
+    for (const key of ['conversations', 'requests'])
+      void client.invalidateQueries({ queryKey: [key], refetchType: 'none' });
+    for (const key of ['metrics', 'uploads']) void client.invalidateQueries({ queryKey: [key] });
+    setListVersion((version) => version + 1);
   };
-  const reading = search.c !== undefined || search.r !== undefined;
+  const reading = search.pane !== 'list' && (search.c !== undefined || search.r !== undefined);
+  const listKey = (search.tab === 'requests' ? requestsQuery : conversationsQuery)(search)
+    .queryKey[1];
   return (
     <div className={`app${reading ? ' reading' : ''}`}>
       <TopBar search={search} go={go} refresh={refresh} />
       <div className="main">
         {search.tab === 'requests' ? (
-          <RequestList search={search} go={go} />
+          <RequestList key={`${listVersion}:${listKey}`} search={search} go={go} />
         ) : (
-          <ConversationList search={search} go={go} />
+          <ConversationList key={`${listVersion}:${listKey}`} search={search} go={go} />
         )}
         <main className="reader">
           <CatchBoundary getResetKey={() => `${search.c}:${search.r}`} errorComponent={ReaderError}>

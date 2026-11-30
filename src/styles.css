@@ -195,6 +195,7 @@ fieldset {
 .search {
   position: relative;
   flex: 1;
+  min-width: 0;
   max-width: 560px;
 }
 .search-field {
@@ -226,6 +227,12 @@ fieldset {
   border-radius: 4px;
   padding: 0 5px;
 }
+.search-submit {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-right: -6px;
+}
 .search-panel {
   position: absolute;
   z-index: 20;
@@ -239,6 +246,7 @@ fieldset {
   box-shadow: 0 10px 30px #181c3324;
   display: grid;
   gap: 8px;
+  overflow-wrap: anywhere;
 }
 .option {
   width: 100%;
@@ -311,17 +319,19 @@ fieldset {
   border-right: 1px solid var(--rule);
   overflow: auto;
 }
-.filters {
+.list-controls {
   position: sticky;
   top: 0;
   z-index: 2;
+  background: var(--sheet);
+  border-bottom: 1px solid var(--rule);
+}
+.filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 12px 16px;
-  background: var(--sheet);
-  border-bottom: 1px solid var(--rule);
 }
 .chip {
   border: 1px solid var(--rule);
@@ -329,6 +339,10 @@ fieldset {
   padding: 1px 10px;
   font-size: 12px;
   color: var(--muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chip.on {
   border-color: var(--ink);
@@ -340,6 +354,48 @@ fieldset {
   padding-right: 8px;
   margin-right: 2px;
   border-right: 1px solid var(--rule);
+}
+.date-filter[open],
+.metadata-filter[open] {
+  flex-basis: 100%;
+}
+.date-filter summary,
+.metadata-filter summary,
+.turn-details summary {
+  cursor: pointer;
+  width: fit-content;
+}
+:where(.date-filter[open], .metadata-filter[open]) .chip {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+.date-fields,
+.metadata-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px 10px;
+  padding: 6px 0;
+}
+.date-fields label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.date-fields input {
+  padding: 2px 6px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+}
+.list-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 0 16px 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .cost {
   font-variant-numeric: tabular-nums;
@@ -447,32 +503,14 @@ fieldset {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.conversation-caption {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 6px 14px;
-}
-.conversation-metadata summary {
-  cursor: pointer;
-  color: var(--lineage-ink);
-  font-size: 12px;
-}
 .conversation-metadata-content {
-  position: absolute;
-  z-index: 1;
-  inset: calc(100% + 7px) 0 auto;
+  min-inline-size: 0;
   display: grid;
-  gap: 8px;
-  max-block-size: 32dvh;
-  overflow: auto;
-  padding: 12px;
+  gap: 5px;
   overflow-wrap: anywhere;
-  border: 1px solid var(--rule);
-  border-radius: 8px;
-  background: var(--sheet);
-  box-shadow: 0 6px 20px #181c3324;
+}
+.conversation-metadata-content .facts {
+  row-gap: 4px;
 }
 .transcript-scroll {
   min-inline-size: 0;
@@ -583,7 +621,7 @@ dialog.conversation-activity::backdrop {
 .activity-date-tile {
   display: grid;
   place-content: center;
-  min-block-size: 34px;
+  min-block-size: var(--activity-date-height, 34px);
   border: 1px solid transparent;
   border-radius: 4px;
   background: var(--activity-heat);
@@ -656,7 +694,7 @@ label.activity-hour {
   display: flex;
   justify-content: center;
   align-items: end;
-  block-size: 80px;
+  block-size: var(--activity-plot-height, 80px);
   padding-block-start: 15px;
   border-block-end: 1px solid var(--rule);
 }
@@ -1301,6 +1339,9 @@ dialog.drawer::backdrop {
 
 /* ---------- narrow screens: two screens with back ---------- */
 @media (max-width: 900px) {
+  .app {
+    height: 100dvh;
+  }
   .topbar {
     flex-wrap: wrap;
     gap: 10px;
@@ -1311,21 +1352,25 @@ dialog.drawer::backdrop {
     display: none;
   }
   .search {
-    order: 3;
-    flex-basis: 100%;
+    flex-basis: min(230px, 100%);
     max-width: none;
   }
   .main {
     grid-template-columns: minmax(0, 1fr);
   }
+  .list,
   .reader {
-    display: none;
+    grid-area: 1 / 1;
+  }
+  /* Keep both scroll containers laid out when the other pane is shown. */
+  .reader {
+    visibility: hidden;
   }
   .app.reading .list {
-    display: none;
+    visibility: hidden;
   }
   .app.reading .reader {
-    display: block;
+    visibility: visible;
   }
   .back {
     display: inline-flex;
@@ -1355,7 +1400,7 @@ dialog.drawer::backdrop {
     margin-left: 0;
   }
   .uploads-panel {
-    width: min(360px, 90vw);
+    width: min(320px, 79vw);
   }
 }
 @media (prefers-reduced-motion: reduce) {

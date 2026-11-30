@@ -231,10 +231,10 @@ export class Transport {
     // Reject impossible staging work before retention can remove any evidence.
     // Recheck inside the commit in case reachability changed while yielding.
     this.checkStaging(refs, bytes.length);
-    await this.store.maintain(cost * 3, this.clock());
+    await this.store.prepareAdmission(cost, this.clock());
     this.transaction(() => {
       this.checkStaging(refs, bytes.length);
-      this.admit(cost);
+      this.store.checkAdmission(cost);
       const now = this.clock();
       this.store.db
         .query(
@@ -262,7 +262,7 @@ export class Transport {
     const active = this.store.db
       .query<{ n: number }, []>("SELECT count(*) n FROM uploads WHERE state='partial'")
       .get()!.n;
-    if (active >= 16) fail(507, 'staging_limit');
+    if (active >= 16) throw new LedgerError(507, 'staging_limit', 'active_upload_count');
     const lengths = this.store.db
       .query<{ hash: string; length: number }, []>(
         'SELECT hash,length FROM pending_pins GROUP BY hash',
@@ -286,7 +286,7 @@ export class Transport {
     const reservation =
       [...unique.values()].reduce((n, len) => n + len, 0) + manifests + manifestBytes;
     if (reservation > Math.min(64 * 1024 * 1024, Math.floor(this.store.config.maxStorageBytes / 4)))
-      fail(507, 'staging_limit');
+      throw new LedgerError(507, 'staging_limit', 'reserved_bytes');
   }
   private rehydrate(
     recordId: number,
@@ -315,15 +315,6 @@ export class Transport {
         recordId,
         hint,
       );
-  }
-  private admit(cost: number) {
-    const m = this.store.metrics();
-    if (
-      m.pressure ||
-      m.allocated + Math.max(0, cost - m.reusable) + cost * 2 + this.store.config.reserveBytes >
-        m.max
-    )
-      fail(507, 'storage_pressure');
   }
   private async objects(data: Record<string, unknown>) {
     if (
@@ -418,7 +409,7 @@ export class Transport {
       (chunk) => !this.store.db.query('SELECT 1 FROM objects WHERE hash=?').get(chunk.hash),
     );
     const cost = absent.reduce((n, chunk) => n + chunk.compressed.length + 256, 0) + 4096;
-    await this.store.maintain(cost * 3, this.clock());
+    await this.store.prepareAdmission(cost, this.clock());
     // Verify immutable existing objects outside the write transaction.
     for (const chunk of chunks.values()) {
       const old = this.store.db
@@ -432,7 +423,7 @@ export class Transport {
     }
     this.transaction(() => {
       if ((this.get(id)?.expires_at ?? 0) <= this.clock()) fail(410, 'upload_expired');
-      this.admit(cost);
+      this.store.checkAdmission(cost);
       let progress = 0;
       for (const chunk of chunks.values()) {
         const result = this.store.db
@@ -527,8 +518,7 @@ export class Transport {
               "UPDATE uploads SET state='failed',reason='assembly_integrity_failed',manifest=NULL,updated_at=? WHERE upload_id=? AND state='partial'",
             )
             .run(this.clock(), id);
-          this.store.db.query('DELETE FROM pending_pins WHERE upload_id=?').run(id);
-          this.collect();
+          this.releasePins(id);
         });
       throw error;
     }
@@ -586,7 +576,15 @@ export class Transport {
         }),
     };
   }
-  private collect() {
+  private releasePins(id: string) {
+    this.store.db
+      .query(
+        'DELETE FROM objects WHERE hash IN(SELECT hash FROM pending_pins WHERE upload_id=?) AND refcount=0 AND NOT EXISTS(SELECT 1 FROM pending_pins p WHERE p.hash=objects.hash AND p.upload_id<>?)',
+      )
+      .run(id, id);
+    this.store.db.query('DELETE FROM pending_pins WHERE upload_id=?').run(id);
+  }
+  private sweepOrphans() {
     this.store.db
       .query(
         'DELETE FROM objects WHERE refcount=0 AND NOT EXISTS(SELECT 1 FROM pending_pins p WHERE p.hash=objects.hash)',
@@ -600,7 +598,7 @@ export class Transport {
       )
       .run(this.clock() - 86400000);
   }
-  private async expire() {
+  private async expire(sweepOrphans = false) {
     this.transaction(() => {
       const now = this.clock();
       const ids = this.store.db
@@ -614,15 +612,15 @@ export class Transport {
             "UPDATE uploads SET state='expired',reason='ttl_expired',manifest=NULL,updated_at=? WHERE upload_id=?",
           )
           .run(now, row.upload_id);
-        this.store.db.query('DELETE FROM pending_pins WHERE upload_id=?').run(row.upload_id);
+        this.releasePins(row.upload_id);
       }
-      this.collect();
+      if (sweepOrphans) this.sweepOrphans();
       this.trimTerminal();
     });
   }
   async maintain() {
     const operation = this.queue.then(async () => {
-      await this.expire();
+      await this.expire(true);
       const id = this.ready();
       if (id) await this.finalize(id, id);
     });

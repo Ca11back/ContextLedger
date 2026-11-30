@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { customDates, recentDays } from '../src/client/dates';
+import { calendarDate, customDates, recentDays } from '../src/client/dates';
 import {
   conversationsQuery,
   createDashboardQueryClient,
@@ -83,14 +83,45 @@ test('URL search schema applies each field fallback on its own', () => {
 });
 
 test('list parameters carry only the filters each list supports', () => {
-  const search = validateAppSearch({ c: '1', user: 'u', kind: 'main', status: 'partial' });
+  const search = validateAppSearch({
+    tab: 'requests',
+    c: '1',
+    pane: 'list',
+    user: 'u',
+    kind: 'main',
+    status: 'partial',
+    title: ' 测试 100% ',
+  });
   const conversations = listParams(search, 'cur', conversationFilterKeys);
   expect(conversations.get('kind')).toBe('main');
   expect(conversations.get('cursor')).toBe('cur');
   expect(conversations.has('c')).toBe(false);
+  expect(conversations.has('pane')).toBe(false);
+  expect(conversations.has('status')).toBe(false);
+  expect(conversations.get('title')).toBe('测试 100%');
   const requests = listParams(search, null, requestFilterKeys);
   expect(requests.has('kind')).toBe(false);
   expect(requests.get('status')).toBe('partial');
+  expect(requests.has('title')).toBe(false);
+  expect(validateAppSearch({ pane: 'list', status: 'error' })).toEqual({});
+  expect(validateAppSearch({ c: 1, pane: 'list', title: 123 })).toEqual({
+    c: 1,
+    pane: 'list',
+    title: '123',
+  });
+});
+
+test('date presets use local calendar days and custom ranges include the entire final day', () => {
+  const now = new Date(2026, 0, 3, 12);
+  const today = recentDays(1, now);
+  const week = recentDays(7, now);
+  expect(calendarDate(today.from)).toBe('2026-01-03');
+  expect(calendarDate(week.from)).toBe('2025-12-28');
+  expect(week.to).toBe(new Date(2026, 0, 4).getTime() - 1);
+  expect(customDates('2025-12-28', '2026-01-03')).toEqual(week);
+  expect(customDates('', '2026-01-03')).toEqual({ to: week.to, from: undefined });
+  expect(customDates('2026-01-03', '2026-01-01')).toBeNull();
+  expect(customDates('2026-02-29', '')).toBeNull();
 });
 
 test('a clock change at local midnight stays within each selected calendar day', () => {
@@ -240,9 +271,11 @@ test('list requests carry sort=cost only to the conversation endpoint', async ()
   const client = createDashboardQueryClient();
   try {
     const sorted = validateAppSearch({ sort: 'cost', user: 'u' });
-    await client.fetchInfiniteQuery(conversationsQuery(sorted));
-    await client.fetchInfiniteQuery(requestsQuery(sorted));
-    await client.fetchInfiniteQuery(conversationsQuery(validateAppSearch({ user: 'u' })));
+    await client.fetchQuery(conversationsQuery(sorted));
+    await client.fetchQuery(requestsQuery(sorted));
+    await client.fetchQuery(conversationsQuery(sorted, 'older'));
+    await client.fetchQuery(conversationsQuery(sorted));
+    await client.fetchQuery(conversationsQuery(validateAppSearch({ user: 'u' })));
   } finally {
     globalThis.fetch = original;
     client.clear();
@@ -250,6 +283,7 @@ test('list requests carry sort=cost only to the conversation endpoint', async ()
   expect(urls).toEqual([
     '/api/conversations?user=u&sort=cost',
     '/api/requests?user=u',
+    '/api/conversations?user=u&sort=cost&cursor=older',
     '/api/conversations?user=u',
   ]);
   // Distinct sort orders never share a cache entry.

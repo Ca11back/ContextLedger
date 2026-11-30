@@ -194,7 +194,7 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 
 ## 附录：从源码构建
 
-需要 [Bun](https://bun.sh) 1.4.4。
+需要 [Bun](https://bun.sh) 1.4.5。
 
 ```sh
 bun install --frozen-lockfile

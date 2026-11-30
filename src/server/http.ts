@@ -1,5 +1,11 @@
 import { privateHeaders, requireAdmin, requireIngest } from './auth';
-import { ingestDiagnostic } from './diagnostics';
+import {
+  type DiagnosticEndpoint,
+  type FailurePhase,
+  ingestDiagnostic,
+  reportFailureContentType,
+  reportFailureDiagnostic,
+} from './diagnostics';
 import { failure, LedgerError } from './errors';
 import type { Ledger } from './storage';
 import { SUPPORTED_WIRE_VERSIONS, Transport } from './transport';
@@ -38,15 +44,30 @@ export async function ingestHttp(
 ) {
   const started = performance.now();
   let receivedBytes = 0;
+  let phase: FailurePhase = 'authorization';
   try {
     requireIngest(request, store.config);
-    if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json'))
-      throw new LedgerError(415, 'json_required');
-    const result = await receiver.receive(
-      await readBounded(request, store.config.maxBodyBytes, (size) => {
-        receivedBytes = size;
-      }),
-    );
+    const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
+    phase = 'read';
+    if (contentType.split(';', 1)[0]?.trim() === reportFailureContentType) {
+      const bytes = await readBounded(request, Math.min(256, store.config.maxBodyBytes));
+      let diagnostic: unknown;
+      try {
+        diagnostic = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        throw new LedgerError(400, 'invalid_report_diagnostic');
+      }
+      if (!reportFailureDiagnostic(diagnostic))
+        throw new LedgerError(400, 'invalid_report_diagnostic');
+      return privateHeaders(new Response(null, { status: 204 }));
+    }
+    if (!contentType.startsWith('application/json')) throw new LedgerError(415, 'json_required');
+    const bytes = await readBounded(request, store.config.maxBodyBytes, (size) => {
+      receivedBytes = size;
+    });
+    phase = 'receive';
+    const result = await receiver.receive(bytes);
+    phase = 'response';
     const status = result.state === 'complete' ? 200 : 202;
     ingestDiagnostic(
       status,
@@ -63,22 +84,33 @@ export async function ingestHttp(
             { error: ledgerError.code, supported: SUPPORTED_WIRE_VERSIONS },
             { status: ledgerError.status },
           )
-        : failure(error),
+        : failure(error, { endpoint: 'ingest', phase, started }),
     );
     ingestDiagnostic(
       response.status,
       ledgerError?.code ?? 'internal_error',
       receivedBytes,
       performance.now() - started,
+      ledgerError?.reason,
     );
     return response;
   }
 }
-export function adminHttp(request: Request, store: Ledger, action: () => unknown) {
+export function adminHttp(
+  request: Request,
+  store: Ledger,
+  endpoint: DiagnosticEndpoint,
+  action: () => unknown,
+) {
+  const started = performance.now();
+  let phase: FailurePhase = 'authorization';
   try {
     requireAdmin(request, store.config);
-    return privateHeaders(Response.json(action()));
+    phase = 'read';
+    const result = action();
+    phase = 'response';
+    return privateHeaders(Response.json(result));
   } catch (error) {
-    return privateHeaders(failure(error));
+    return privateHeaders(failure(error, { endpoint, phase, started }));
   }
 }

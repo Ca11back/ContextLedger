@@ -232,6 +232,34 @@ test('pending pins protect zero-root content until expiry, restart state resumes
   ).toBe('expired');
   await expect(restarted.receive(encode(t.manifestBody))).rejects.toThrow('upload_expired');
 });
+test('wire expiry collects only objects that lose their last pin', async () => {
+  const { store, wire, advance } = setup();
+  const shared = { content: 'shared'.repeat(2000) };
+  const first = transfer(
+    env([shared, { content: 'first'.repeat(2000) }, { content: 'missing'.repeat(2000) }]),
+  );
+  const second = transfer(env([shared, { content: 'second'.repeat(2000) }]));
+  const sharedIndex = first.objects.findIndex((object) =>
+    second.objects.some((other) => other.hash === object.hash),
+  );
+  const uniqueIndex = first.objects.findIndex(
+    (object) => !second.objects.some((other) => other.hash === object.hash),
+  );
+  expect(sharedIndex).toBeGreaterThanOrEqual(0);
+  expect(uniqueIndex).toBeGreaterThanOrEqual(0);
+  await wire.receive(encode(first.manifestBody));
+  expect((await wire.receive(encode(objectBody(first, [sharedIndex, uniqueIndex])))).state).toBe(
+    'partial',
+  );
+  advance(2 * 60_000);
+  await wire.receive(encode(second.manifestBody));
+  advance(14 * 60_000);
+  expect((await wire.receive(encode(second.manifestBody))).state).toBe('partial');
+  const exists = store.db.query('SELECT 1 FROM objects WHERE hash=?');
+  expect(exists.get(first.objects[sharedIndex]!.hash)).toBeTruthy();
+  expect(exists.get(first.objects[uniqueIndex]!.hash)).toBeNull();
+  expect(() => wire.state(first.manifest.upload_id)).toThrow('upload_expired');
+});
 test('6-8MiB shared cold history converges across new IDs and own-response priority completes oldpartial', async () => {
   const s = setup();
   const random = (n: number, seed: number) => {
@@ -521,9 +549,9 @@ test('expiry during asynchronous final preparation cannot commit after TTL', asy
   const s = setup();
   const t = transfer(env([{ content: 'expire-during-final'.repeat(500) }]));
   await s.wire.receive(encode(t.manifestBody));
-  const original = s.store.maintain.bind(s.store);
+  const original = s.store.prepareAdmission.bind(s.store);
   let calls = 0;
-  s.store.maintain = async (...args: Parameters<Ledger['maintain']>) => {
+  s.store.prepareAdmission = async (...args: Parameters<Ledger['prepareAdmission']>) => {
     calls++;
     if (calls === 2) s.advance(16 * 60_000);
     return original(...args);
@@ -543,6 +571,34 @@ test('expiry during asynchronous final preparation cannot commit after TTL', asy
   expect(s.wire.list().uploads[0]!.state).toBe('expired');
   expect(s.store.metrics().objects).toBe(0);
   expect(s.store.integrity().mismatches).toBe(0);
+});
+test('healthy wire writes bypass administrative aggregates and retention work', async () => {
+  const { store, wire } = setup();
+  await store.maintain();
+  const orphan = Buffer.from('synthetic unpinned object');
+  store.db
+    .query('INSERT INTO objects(hash,length,compressed,refcount) VALUES(?,?,?,0)')
+    .run(hash(orphan), orphan.length, Bun.zstdCompressSync(orphan));
+  const exists = store.db.query('SELECT 1 FROM objects WHERE hash=?');
+  const metrics = spyOn(store, 'metrics');
+  const maintain = spyOn(store, 'maintain');
+  const pending = transfer(env([{ content: 'shared'.repeat(500) }]));
+  try {
+    const done = await finish(wire, pending);
+    expect(done.calls).toBeGreaterThan(1);
+    expect(done.state.state).toBe('complete');
+    expect(store.restore(done.state.record_id)).toEqual(encode(pending.serialized));
+    expect(metrics).not.toHaveBeenCalled();
+    expect(maintain).not.toHaveBeenCalled();
+    expect(exists.get(hash(orphan))).toBeTruthy();
+    await wire.maintain();
+    expect(exists.get(hash(orphan))).toBeNull();
+    await store.maintain();
+    expect(metrics).not.toHaveBeenCalled();
+  } finally {
+    metrics.mockRestore();
+    maintain.mockRestore();
+  }
 });
 test('retained root preserves exactwire identity after terminalTTL and newest100receipt pruning', async () => {
   const s = setup();

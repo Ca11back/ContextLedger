@@ -1,37 +1,112 @@
-import { useInfiniteQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { calendarDate, customDates, recentDays } from '../client/dates';
 import {
   cost,
   count,
-  incompleteLabel,
   partialChargeNote,
+  requestIssue,
   searchOperationsSummary,
   shortId,
   when,
 } from '../client/format';
 import { conversationsQuery, requestsQuery } from '../client/queries';
 import { type AppSearch, hasFilters, validateAppSearch } from '../client/search';
-import { useSentinel } from '../client/sentinel';
 import { modalOpen } from '../client/shortcuts';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 
 type Navigate = (next: AppSearch) => void;
 
-const statusLabels = { error: '有报错', partial: '回复不完整', media: '含图片' } as const;
 const kindLabels = { main: '主对话', subagent: '子代理' } as const;
-
-function startOfToday() {
-  const date = new Date();
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
-}
+const fieldLabels = { user: '用户', token: '令牌', model: '模型' } as const;
+const filterFields = ['user', 'token', 'model'] as const;
 
 function Chip({ on, label, onClick }: { on: boolean; label: string; onClick: () => void }) {
   return (
-    <button type="button" className={`chip${on ? ' on' : ''}`} aria-pressed={on} onClick={onClick}>
+    <button
+      type="button"
+      title={label}
+      className={`chip${on ? ' on' : ''}`}
+      aria-pressed={on}
+      onClick={onClick}
+    >
       {label}
     </button>
+  );
+}
+
+function DateFilters({ search, go }: { search: AppSearch; go: Navigate }) {
+  const id = useId();
+  const [invalid, setInvalid] = useState(false);
+  const rangeSet = search.from !== undefined || search.to !== undefined;
+  const from = calendarDate(search.from);
+  const to = calendarDate(search.to);
+  return (
+    <>
+      {([1, 7] as const).map((days) => {
+        const range = recentDays(days);
+        const on = search.from === range.from && search.to === range.to;
+        return (
+          <Chip
+            key={days}
+            label={days === 1 ? '今天' : '最近 7 天'}
+            on={on}
+            onClick={() =>
+              go({ ...search, ...(on ? { from: undefined, to: undefined } : recentDays(days)) })
+            }
+          />
+        );
+      })}
+      <details className="date-filter">
+        <summary id={`${id}-label`} className="chip">
+          自定义日期
+        </summary>
+        <form
+          method="get"
+          action="/"
+          aria-labelledby={`${id}-label`}
+          className="date-fields"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const fields = new FormData(form);
+            const range = customDates(String(fields.get('start')), String(fields.get('end')));
+            if (!range) {
+              setInvalid(true);
+              return;
+            }
+            setInvalid(false);
+            form.closest('details')?.removeAttribute('open');
+            go({ ...search, ...range });
+          }}
+        >
+          <div>
+            <label htmlFor={`${id}-start`}>开始日期</label>
+            <input id={`${id}-start`} type="date" name="start" defaultValue={from} />
+          </div>
+          <div>
+            <label htmlFor={`${id}-end`}>结束日期</label>
+            <input id={`${id}-end`} type="date" name="end" defaultValue={to} />
+          </div>
+          <button className="ghost small" type="submit">
+            应用
+          </button>
+          {invalid && (
+            <p className="danger small" role="alert">
+              请输入有效日期，结束日期须等于或晚于开始日期。
+            </p>
+          )}
+        </form>
+      </details>
+      {rangeSet && (
+        <Chip
+          on
+          label={`${from || '不限开始'} 至 ${to || '不限结束'} ×`}
+          onClick={() => go({ ...search, from: undefined, to: undefined })}
+        />
+      )}
+    </>
   );
 }
 
@@ -44,97 +119,152 @@ function FilterBar({
   go: Navigate;
   conversations: boolean;
 }) {
-  const today = startOfToday();
-  const isToday = search.from === today && search.to === undefined;
+  const title = conversations ? search.title : undefined;
   return (
-    <fieldset className="filters">
-      <legend className="sr-only">筛选</legend>
-      {conversations && (
-        <fieldset className="sort">
-          <legend className="sr-only">排序</legend>
+    <search aria-label="筛选列表">
+      <fieldset className="filters">
+        <legend className="sr-only">筛选</legend>
+        {conversations && (
+          <fieldset className="sort">
+            <legend className="sr-only">排序</legend>
+            <Chip
+              on={search.sort === undefined}
+              label="最近"
+              onClick={() => go({ ...search, sort: undefined })}
+            />
+            <Chip
+              on={search.sort === 'cost'}
+              label="Quota 从高到低"
+              onClick={() => go({ ...search, sort: 'cost' })}
+            />
+          </fieldset>
+        )}
+        <DateFilters search={search} go={go} />
+        {conversations &&
+          (['main', 'subagent'] as const).map((kind) => (
+            <Chip
+              key={kind}
+              on={search.kind === kind}
+              label={kindLabels[kind]}
+              onClick={() => go({ ...search, kind: search.kind === kind ? undefined : kind })}
+            />
+          ))}
+        {!conversations && (
           <Chip
-            on={search.sort === undefined}
-            label="最近"
-            onClick={() => go({ ...search, sort: undefined })}
+            on={search.status === 'error'}
+            label="请求失败"
+            onClick={() =>
+              go({ ...search, status: search.status === 'error' ? undefined : 'error' })
+            }
           />
-          <Chip
-            on={search.sort === 'cost'}
-            label="费用"
-            onClick={() => go({ ...search, sort: 'cost' })}
-          />
-        </fieldset>
-      )}
-      <Chip
-        on={isToday}
-        label="今天"
-        onClick={() => go({ ...search, from: isToday ? undefined : today, to: undefined })}
-      />
-      {conversations &&
-        (['main', 'subagent'] as const).map((kind) => (
-          <Chip
-            key={kind}
-            on={search.kind === kind}
-            label={kindLabels[kind]}
-            onClick={() => go({ ...search, kind: search.kind === kind ? undefined : kind })}
-          />
-        ))}
-      {(['error', 'partial', 'media'] as const).map((status) => (
+        )}
+        {!conversations && search.status === 'partial' && (
+          <Chip on label="回复不完整 ×" onClick={() => go({ ...search, status: undefined })} />
+        )}
         <Chip
-          key={status}
-          on={search.status === status}
-          label={statusLabels[status]}
-          onClick={() => go({ ...search, status: search.status === status ? undefined : status })}
+          on={search.status === 'media'}
+          label="含图片"
+          onClick={() => go({ ...search, status: search.status === 'media' ? undefined : 'media' })}
         />
-      ))}
-      {(['user', 'token', 'model'] as const).map((key) =>
-        search[key] ? (
-          <Chip
-            key={key}
-            on
-            label={`${{ user: '用户', token: '令牌', model: '模型' }[key]}：${search[key]} ×`}
-            onClick={() => go({ ...search, [key]: undefined })}
-          />
-        ) : null,
-      )}
-      {hasFilters(search) && (
-        <button
-          type="button"
-          className="link small"
-          onClick={() =>
-            go({ tab: search.tab, c: search.c, t: search.t, r: search.r, sort: search.sort })
-          }
-        >
-          清除筛选
-        </button>
-      )}
-    </fieldset>
+        {title && (
+          <Chip on label={`标题：${title} ×`} onClick={() => go({ ...search, title: undefined })} />
+        )}
+        {title && title.length <= 256 && (
+          <details className="metadata-filter">
+            <summary className="chip">改按其他字段</summary>
+            <div className="metadata-options">
+              {filterFields.map((key) => (
+                <button
+                  type="button"
+                  key={key}
+                  className="link small"
+                  onClick={() => go({ ...search, title: undefined, [key]: title })}
+                >
+                  {fieldLabels[key]}
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
+        {filterFields.map((key) =>
+          search[key] ? (
+            <Chip
+              key={key}
+              on
+              label={`${fieldLabels[key]}：${search[key]} ×`}
+              onClick={() => go({ ...search, [key]: undefined })}
+            />
+          ) : null,
+        )}
+        {hasFilters(search) && (
+          <button
+            type="button"
+            className="link small"
+            onClick={() =>
+              go({
+                tab: search.tab,
+                pane: search.pane,
+                c: search.c,
+                t: search.t,
+                r: search.r,
+                sort: search.sort,
+              })
+            }
+          >
+            清除筛选
+          </button>
+        )}
+      </fieldset>
+    </search>
   );
 }
 
-/** Loads the next page when the callback-ref sentinel is on screen (see useSentinel). */
-function useAutoLoad(query: {
-  hasNextPage: boolean;
-  isFetching: boolean;
-  isFetchNextPageError: boolean;
-  fetchNextPage: () => Promise<unknown>;
-}) {
-  const { fetchNextPage } = query;
-  const load = useCallback(() => void fetchNextPage(), [fetchNextPage]);
-  const sentinel = useSentinel({
-    hasNextPage: query.hasNextPage,
-    isFetching: query.isFetching,
-    failed: query.isFetchNextPageError,
-    load,
-  });
-  return { ...sentinel, load };
+function useListPage() {
+  const [cursors, setCursors] = useState<string[]>([]);
+  const ref = useRef<HTMLElement>(null);
+  const open = (next: string[]) => {
+    setCursors(next);
+    ref.current?.scrollTo({ top: 0 });
+  };
+  return { cursors, cursor: cursors.at(-1), ref, open };
 }
 
-function ManualLoad({ sentinel }: { sentinel: ReturnType<typeof useAutoLoad> }) {
-  if (!sentinel.showManual) return null;
+function ListPager({
+  page,
+  next,
+}: {
+  page: ReturnType<typeof useListPage>;
+  next: string | null | undefined;
+}) {
+  if (!next && !page.cursors.length) return null;
   return (
-    <button type="button" className="link small load-more" onClick={sentinel.load}>
-      继续载入
-    </button>
+    <div className="list-pager">
+      <span role="status">第 {page.cursors.length + 1} 页</span>
+      <button
+        type="button"
+        className="link"
+        disabled={!page.cursors.length}
+        onClick={() => page.open([])}
+      >
+        第一页
+      </button>
+      <button
+        type="button"
+        className="link"
+        disabled={!page.cursors.length}
+        onClick={() => page.open(page.cursors.slice(0, -1))}
+      >
+        上一页
+      </button>
+      <button
+        type="button"
+        className="link"
+        disabled={!next}
+        onClick={() => next && page.open([...page.cursors, next])}
+      >
+        下一页
+      </button>
+    </div>
   );
 }
 
@@ -164,20 +294,23 @@ function useRowKeys(ids: number[], current: number | undefined, open: (id: numbe
 }
 
 export function ConversationList({ search, go }: { search: AppSearch; go: Navigate }) {
-  const query = useInfiniteQuery(conversationsQuery(search));
-  const rows = query.data?.pages.flatMap((page) => page.rows) ?? [];
+  const page = useListPage();
+  const query = useQuery(conversationsQuery(search, page.cursor));
+  const rows = query.data?.rows ?? [];
   const target = (id: number) =>
-    validateAppSearch({ ...search, c: id, t: undefined, r: undefined });
+    validateAppSearch({ ...search, pane: undefined, c: id, t: undefined, r: undefined });
   const open = (id: number) => go(target(id));
-  const sentinel = useAutoLoad(query);
   useRowKeys(
     rows.map((row) => row.id),
     search.c,
     open,
   );
   return (
-    <nav className="list" aria-label="会话列表">
-      <FilterBar search={search} go={go} conversations />
+    <nav ref={page.ref} className="list" aria-label="会话列表">
+      <div className="list-controls">
+        <FilterBar search={search} go={go} conversations />
+        <ListPager page={page} next={query.data?.cursor} />
+      </div>
       {query.isPending ? (
         <Loading label="正在读取会话…" />
       ) : query.isError && !query.data ? (
@@ -230,46 +363,48 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
                   {row.subagentCount > 0 && (
                     <span className="tag lineage">{row.subagentCount} 个子代理</span>
                   )}
-                  {row.hasError && <span className="tag danger">有报错</span>}
-                  {!row.hasError && row.hasPartial && <span className="tag warn">回复不完整</span>}
+                  {row.hasError && <span className="tag danger">最近一轮请求失败</span>}
                 </span>
               </Link>
             </li>
           ))}
         </ul>
       )}
-      <div ref={sentinel.ref} className="sentinel">
-        {query.isFetchingNextPage && <Loading label="正在读取更早的会话…" />}
-        <ManualLoad sentinel={sentinel} />
-      </div>
     </nav>
   );
 }
 
-const completenessLabel = { complete: '完整', partial: '回复不完整', error: '报错' } as const;
-
 export function RequestList({ search, go }: { search: AppSearch; go: Navigate }) {
-  const query = useInfiniteQuery(requestsQuery(search));
-  const rows = query.data?.pages.flatMap((page) => page.rows) ?? [];
+  const page = useListPage();
+  const query = useQuery(requestsQuery(search, page.cursor));
+  const rows = query.data?.rows ?? [];
   const target = (row: (typeof rows)[number]) =>
     validateAppSearch(
       row.conversationId !== null
-        ? { ...search, c: row.conversationId, t: row.turnIndex ?? undefined, r: row.recordId }
-        : { ...search, c: undefined, t: undefined, r: row.recordId },
+        ? {
+            ...search,
+            pane: undefined,
+            c: row.conversationId,
+            t: row.turnIndex ?? undefined,
+            r: row.recordId,
+          }
+        : { ...search, pane: undefined, c: undefined, t: undefined, r: row.recordId },
     );
   const open = (recordId: number) => {
     const row = rows.find((candidate) => candidate.recordId === recordId);
     if (row) go(target(row));
   };
-  const sentinel = useAutoLoad(query);
   useRowKeys(
     rows.map((row) => row.recordId),
     search.r,
     open,
   );
   return (
-    <nav className="list" aria-label="请求列表">
-      <FilterBar search={search} go={go} conversations={false} />
+    <nav ref={page.ref} className="list" aria-label="请求列表">
+      <div className="list-controls">
+        <FilterBar search={search} go={go} conversations={false} />
+        <ListPager page={page} next={query.data?.cursor} />
+      </div>
       {query.isPending ? (
         <Loading label="正在读取请求…" />
       ) : query.isError && !query.data ? (
@@ -311,13 +446,11 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
                       {cost(row.charge, row.chargeUsd)}
                     </span>
                   )}
-                  <span
-                    className={`tag ${row.completeness === 'error' ? 'danger' : row.completeness === 'partial' ? 'warn' : 'quiet'}`}
-                  >
-                    {row.completeness === 'partial'
-                      ? incompleteLabel(row.incompleteReason)
-                      : completenessLabel[row.completeness]}
-                  </span>
+                  {row.completeness !== 'complete' && (
+                    <span className={`tag ${row.completeness === 'error' ? 'danger' : 'warn'}`}>
+                      {requestIssue(row.completeness, row.incompleteReason)}
+                    </span>
+                  )}
                   {row.search && row.search.resultCount !== null && (
                     <span>{row.search.resultCount.toLocaleString()} 条结果</span>
                   )}
@@ -335,10 +468,6 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
           ))}
         </ul>
       )}
-      <div ref={sentinel.ref} className="sentinel">
-        {query.isFetchingNextPage && <Loading label="正在读取更早的请求…" />}
-        <ManualLoad sentinel={sentinel} />
-      </div>
     </nav>
   );
 }

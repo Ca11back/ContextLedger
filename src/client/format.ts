@@ -1,3 +1,5 @@
+import type { Completeness, IncompleteReason } from '../conversation-contracts';
+
 export function bytes(n: number) {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
@@ -11,6 +13,11 @@ export function dateTime(n: number) {
 
 export function clock(n: number) {
   return new Date(n).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+export function dateTimeRange(start: number, end: number) {
+  const sameDay = new Date(start).toDateString() === new Date(end).toDateString();
+  return `${dateTime(start)} – ${sameDay ? clock(end) : dateTime(end)}`;
 }
 
 /** Short relative label for list rows: time today, otherwise month/day time. */
@@ -112,10 +119,12 @@ export function firstLines(text: string, lines: number) {
   return text;
 }
 
-/** Label for a partial reply; the reason is known only when the capture tells it apart. */
-export function incompleteLabel(reason: 'truncated' | 'no_terminal' | null | undefined) {
-  if (reason === 'truncated') return '回复被截断';
-  if (reason === 'no_terminal') return '回复未正常结束';
+/** Only state a cause when the received evidence establishes it. */
+export function requestIssue(completeness: Completeness, reason: IncompleteReason) {
+  if (completeness === 'complete') return null;
+  if (completeness === 'error') return '请求失败';
+  if (reason === 'truncated') return '回复超出网关记录上限';
+  if (reason === 'no_terminal') return '未记录到回复结束';
   return '回复不完整';
 }
 

@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends each finished request to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.0',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.1',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -245,33 +245,89 @@ export function partitionEnvelope(envelope) {
   return { envelope, serialized, manifest, manifestBody, objects, refs };
 }
 export function createTransfer(ctx, record, uploadId) { return partitionEnvelope(createEnvelope(ctx,record,uploadId)); }
+function objectBatch(transfer, missing) {
+  const prefix = JSON.stringify({wire_version:2,op:'objects',source:transfer.manifest.source,upload_id:transfer.manifest.upload_id}).slice(0,-1) + ',"objects":[';
+  const elements = [], seen = new Set();
+  let size = utf8Length(prefix) + 2;
+  for (const index of missing) {
+    if (!Number.isInteger(index) || index < 0 || index >= transfer.objects.length || seen.has(index)) throw new Error('contextledger_invalid_ack');
+    seen.add(index);
+    const { hash, data } = transfer.objects[index];
+    const element = JSON.stringify({hash,data}), elementBytes = utf8Length(element);
+    if (elementBytes > 131072) throw new Error('contextledger_object_budget');
+    const next = size + elementBytes + (elements.length ? 1 : 0);
+    if (next > 1048576) break;
+    elements.push(element);
+    size = next;
+  }
+  if (!elements.length) throw new Error('contextledger_object_budget');
+  const body = prefix + elements.join(',') + ']}';
+  if (utf8Length(body) > 1048576) throw new Error('contextledger_object_budget');
+  return body;
+}
+
+function reportFailure(phase, error, status) {
+  if (phase === 'upload') {
+    if (Number.isInteger(status) && status >= 100 && status <= 599) {
+      return { phase, code: 'http_status', status };
+    }
+    return { phase, code: 'fetch_failed' };
+  }
+  switch (error?.message) {
+    case 'contextledger_profile_budget': return { phase: 'prepare', code: 'profile_budget' };
+    case 'contextledger_manifest_budget': return { phase: 'prepare', code: 'manifest_budget' };
+    case 'contextledger_hash_unavailable': return { phase: 'prepare', code: 'hash_unavailable' };
+    case 'contextledger_object_budget': return { phase: 'prepare', code: 'object_budget' };
+    case 'contextledger_invalid_ack': return { phase: 'ack', code: 'invalid_ack' };
+    default:
+      return phase === 'ack' ? { phase, code: 'invalid_ack' } : { phase, code: 'unexpected' };
+  }
+}
+
 export function report(ctx, record) {
   if (ctx.format === 'embedding') return;
-  const transfer = createTransfer(ctx,record,utils.uuid()); let body = transfer.manifestBody;
-  for (let call = 0; call < 4; call++) {
-    const result = utils.fetch({url:ctx.config.url,method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer ' + ctx.config.token},body});
-    if (result.status !== 200 && result.status !== 202) throw new Error('contextledger_upload_failed');
-    const state = typeof result.body === 'string' ? JSON.parse(result.body) : result.body;
-    if (!object(state) || state.wire_version !== 2 || state.upload_id !== transfer.manifest.upload_id) throw new Error('contextledger_invalid_ack');
-    if (state.state === 'complete') {
-      if (result.status !== 200 || state.envelope_hash !== transfer.manifest.envelope_hash || state.missing_count !== 0) throw new Error('contextledger_invalid_ack');
-      return;
+  const send = (contentType, body) => utils.fetch({
+    url: ctx.config.url,
+    method: 'POST',
+    headers: { 'Content-Type': contentType, Authorization: 'Bearer ' + ctx.config.token },
+    body,
+  });
+  let phase = 'prepare', attempts = 0, rejectedStatus;
+  try {
+    const transfer = createTransfer(ctx, record, utils.uuid());
+    let body = transfer.manifestBody;
+    while (attempts < 4) {
+      phase = 'upload';
+      attempts++;
+      const result = send('application/json', body);
+      if (result.status !== 200 && result.status !== 202) {
+        rejectedStatus = result.status;
+        throw new Error('contextledger_upload_failed');
+      }
+      phase = 'ack';
+      const state = typeof result.body === 'string' ? JSON.parse(result.body) : result.body;
+      if (!object(state) || state.wire_version !== 2 || state.upload_id !== transfer.manifest.upload_id) throw new Error('contextledger_invalid_ack');
+      if (state.state === 'complete') {
+        if (result.status !== 200 || state.envelope_hash !== transfer.manifest.envelope_hash || state.missing_count !== 0) throw new Error('contextledger_invalid_ack');
+        return;
+      }
+      if (result.status !== 202 || state.state !== 'partial' || !Array.isArray(state.missing) || state.missing.length === 0 || !Number.isInteger(state.missing_count) || state.missing_count < state.missing.length) throw new Error('contextledger_invalid_ack');
+      if (attempts === 4) return; // The collector retains the explicit partial state.
+      phase = 'prepare';
+      body = objectBatch(transfer, state.missing);
     }
-    if (result.status !== 202 || state.state !== 'partial' || !Array.isArray(state.missing) || state.missing.length === 0 || !Number.isInteger(state.missing_count) || state.missing_count < state.missing.length) throw new Error('contextledger_invalid_ack');
-    if (call === 3) return; // Explicit server partial remains visible; never claim complete.
-    const prefix = JSON.stringify({wire_version:2,op:'objects',source:transfer.manifest.source,upload_id:transfer.manifest.upload_id}).slice(0,-1) + ',"objects":[';
-    const elements = []; let size = utf8Length(prefix) + 2; const seen = new Set();
-    for (const index of state.missing) {
-      if (!Number.isInteger(index) || index < 0 || index >= transfer.objects.length || seen.has(index)) throw new Error('contextledger_invalid_ack');
-      seen.add(index); const item = transfer.objects[index];
-      const element = JSON.stringify({hash:item.hash,data:item.data}), elementBytes = utf8Length(element);
-      if (elementBytes > 131072) throw new Error('contextledger_object_budget');
-      const next = size + elementBytes + (elements.length ? 1 : 0);
-      if (next > 1048576) break;
-      elements.push(element); size = next;
+  } catch (error) {
+    const diagnostic = JSON.stringify(reportFailure(phase, error, rejectedStatus));
+    if (typeof console === 'object' && typeof console.log === 'function') {
+      console.log('contextledger_report_failed ' + diagnostic);
     }
-    if (!elements.length) throw new Error('contextledger_object_budget');
-    body = prefix + elements.join(',') + ']}';
-    if (utf8Length(body) > 1048576) throw new Error('contextledger_object_budget');
+    if (attempts < 4) {
+      try {
+        send('application/vnd.contextledger.report-failure+json', diagnostic);
+      } catch {
+        // The diagnostic is best-effort. The gateway still sees the original failure.
+      }
+    }
+    throw error;
   }
 }

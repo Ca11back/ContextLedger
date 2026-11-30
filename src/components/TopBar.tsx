@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import brandMark from '../assets/brand/contextledger-mark-128.png';
 import { bytes, dateTime } from '../client/format';
 import { lookupQuery, metricsQuery, uploadsQuery } from '../client/queries';
@@ -20,12 +20,25 @@ function isTyping(target: EventTarget | null) {
 
 function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
   const input = useRef<HTMLInputElement>(null);
+  const id = useId();
   const [draft, setDraft] = useState('');
   const [submitted, setSubmitted] = useState('');
-  const lookup = useQuery({ ...lookupQuery(submitted), enabled: submitted.length > 0 });
+  const lookup = useQuery({
+    ...lookupQuery(submitted),
+    enabled: submitted.length > 0,
+    staleTime: 0,
+  });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === '/' && !event.isComposing && !isTyping(event.target) && !modalOpen()) {
+      if (
+        event.key === '/' &&
+        !event.isComposing &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isTyping(event.target) &&
+        !modalOpen()
+      ) {
         event.preventDefault();
         input.current?.focus();
       }
@@ -40,59 +53,91 @@ function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
       go({
         ...search,
         tab: undefined,
+        pane: undefined,
         c: candidate.conversationId,
         t: candidate.turnIndex ?? undefined,
         r: undefined,
       });
-    else go({ ...search, tab: 'requests', c: undefined, t: undefined, r: candidate.recordId });
+    else
+      go({
+        ...search,
+        tab: 'requests',
+        pane: undefined,
+        c: undefined,
+        t: undefined,
+        r: candidate.recordId,
+      });
   };
-  const latestOpen = useRef(openCandidate);
-  latestOpen.current = openCandidate;
+  const handleResult = useEffectEvent((value: string, candidates: LookupCandidate[]) => {
+    if (candidates.length === 1 && candidates[0]) openCandidate(candidates[0]);
+    else if (candidates.length === 0) {
+      setSubmitted('');
+      setDraft('');
+      go({ ...search, tab: undefined, pane: 'list', title: value });
+    }
+  });
   const result = lookup.data;
+  const settled = lookup.isSuccess && !lookup.isFetching;
   useEffect(() => {
-    const only = result?.candidates;
-    if (only?.length === 1 && only[0]) latestOpen.current(only[0]);
-  }, [result]);
-  const candidates = lookup.data?.candidates ?? [];
-  const value = submitted;
-  const showPanel = value && (lookup.isFetching || lookup.isError || candidates.length !== 1);
+    if (submitted && settled && result) handleResult(submitted, result.candidates);
+  }, [settled, result, submitted]);
+  const candidates = result?.candidates ?? [];
+  const showPanel = submitted && (lookup.isFetching || lookup.isError || candidates.length > 1);
   return (
-    <div className="search">
+    <search className="search" aria-label="搜索会话和请求">
       <form
         className="search-field"
+        method="get"
+        action="/"
+        aria-labelledby={id}
         onSubmit={(event) => {
           event.preventDefault();
-          setSubmitted(draft.trim());
+          const value = draft.trim();
+          if (value && value === submitted) void lookup.refetch();
+          else setSubmitted(value);
         }}
       >
-        <Icon name="search" size={15} />
+        <label id={id} htmlFor={`${id}-query`} className="sr-only">
+          会话标题或请求编号
+        </label>
         <input
           ref={input}
+          id={`${id}-query`}
+          name="title"
+          type="search"
           value={draft}
           onChange={(event) => {
             setDraft(event.target.value);
-            if (!event.target.value) setSubmitted('');
+            setSubmitted('');
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') {
+            if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
               setDraft('');
               setSubmitted('');
               event.currentTarget.blur();
             }
           }}
-          placeholder="粘贴请求编号，或输入用户、令牌、模型"
-          aria-label="按请求编号查找，或按用户、令牌、模型筛选"
+          placeholder="搜索会话标题或粘贴请求编号"
+          maxLength={512}
+          enterKeyHint="search"
           spellCheck={false}
           autoComplete="off"
         />
         <kbd title="按 / 键聚焦搜索">/</kbd>
+        <button type="submit" className="search-submit icon-button" aria-label="搜索">
+          <Icon name="search" size={15} />
+        </button>
       </form>
       {showPanel && (
         <section className="search-panel" aria-label="查找结果">
           {lookup.isFetching ? (
-            <p className="muted">正在查找请求编号…</p>
+            <p className="muted" role="status">
+              正在搜索…
+            </p>
           ) : lookup.isError ? (
-            <p className="danger">{lookup.error.message}</p>
+            <p className="danger" role="alert">
+              {lookup.error.message}
+            </p>
           ) : candidates.length > 1 ? (
             <>
               <p className="muted">这个请求编号对应 {candidates.length} 条记录，选一条打开：</p>
@@ -111,34 +156,10 @@ function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
                 ))}
               </ul>
             </>
-          ) : (
-            <>
-              <p className="muted">
-                没有找到请求编号「{value}
-                」。它可能还没上传完，或已被容量清理删除。也可以按下面的条件筛选：
-              </p>
-              <ul>
-                {(['user', 'token', 'model'] as const).map((key) => (
-                  <li key={key}>
-                    <button
-                      type="button"
-                      className="option"
-                      onClick={() => {
-                        setSubmitted('');
-                        setDraft('');
-                        go({ ...search, [key]: value });
-                      }}
-                    >
-                      {{ user: '用户', token: '令牌', model: '模型' }[key]}是「{value}」
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
+          ) : null}
         </section>
       )}
-    </div>
+    </search>
   );
 }
 
@@ -198,14 +219,14 @@ export function TopBar({
         <button
           type="button"
           aria-pressed={!activity && search.tab !== 'requests'}
-          onClick={() => go({ ...search, tab: undefined, r: undefined })}
+          onClick={() => go({ ...search, tab: undefined, pane: 'list' })}
         >
           会话
         </button>
         <button
           type="button"
           aria-pressed={!activity && search.tab === 'requests'}
-          onClick={() => go({ ...search, tab: 'requests', kind: undefined })}
+          onClick={() => go({ ...search, tab: 'requests', pane: 'list' })}
         >
           请求
         </button>
@@ -227,7 +248,7 @@ export function TopBar({
           type="button"
           className="icon-button"
           aria-label={activity ? '刷新活动总览' : '刷新列表'}
-          title={activity ? '刷新活动总览' : '刷新列表'}
+          title={activity ? '刷新活动总览' : '刷新列表并回到第一页'}
           onClick={refresh}
         >
           <Icon name="refresh" />

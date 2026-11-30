@@ -9,6 +9,7 @@ export function openSearchRequest(search: AppSearch, recordId: number): AppSearc
   return validateAppSearch({
     ...search,
     tab: 'requests',
+    pane: undefined,
     c: undefined,
     t: undefined,
     r: recordId,

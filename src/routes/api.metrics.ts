@@ -7,7 +7,10 @@ export const Route = createFileRoute('/api/metrics')({
     handlers: {
       GET: ({ request }) => {
         const store = ledger();
-        return adminHttp(request, store, () => boundedJson(store.metrics()));
+        return adminHttp(request, store, 'metrics', () => {
+          const view = new URL(request.url).searchParams.get('view');
+          return boundedJson(view === 'summary' ? store.storageSummary() : store.metrics());
+        });
       },
     },
   },

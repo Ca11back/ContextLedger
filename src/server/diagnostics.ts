@@ -1,4 +1,71 @@
+import { SQLiteError } from 'bun:sqlite';
+
 // Only fixed codes and bounded numbers cross the diagnostic logging boundary.
+const endpointNames = [
+  'server',
+  'ingest',
+  'conversations',
+  'detail',
+  'branches',
+  'subagents',
+  'turns',
+  'activity',
+  'activity_overview',
+  'fragments',
+  'text',
+  'requests',
+  'request',
+  'lookup',
+  'record_view',
+  'metrics',
+  'uploads',
+  'upload_maintenance',
+  'storage_maintenance',
+] as const;
+export type DiagnosticEndpoint = (typeof endpointNames)[number];
+export type StagingLimitReason = 'active_upload_count' | 'reserved_bytes';
+export type FailurePhase = 'authorization' | 'read' | 'receive' | 'response' | 'maintenance';
+export const reportFailureContentType = 'application/vnd.contextledger.report-failure+json';
+const reportFailurePhases = {
+  profile_budget: 'prepare',
+  manifest_budget: 'prepare',
+  hash_unavailable: 'prepare',
+  object_budget: 'prepare',
+  unexpected: 'prepare',
+  fetch_failed: 'upload',
+  http_status: 'upload',
+  invalid_ack: 'ack',
+} as const;
+export interface FailureContext {
+  endpoint: DiagnosticEndpoint;
+  phase: FailurePhase;
+  started: number;
+}
+
+function errorCategory(error: unknown) {
+  if (error instanceof SQLiteError) {
+    // SQLite's extended result codes retain the primary code in the low byte.
+    switch (error.errno & 0xff) {
+      case 5:
+      case 6:
+        return 'sqlite_busy';
+      case 10:
+      case 13:
+        return 'sqlite_io';
+      case 11:
+      case 26:
+        return 'sqlite_integrity';
+      case 19:
+        return 'sqlite_constraint';
+      default:
+        return 'sqlite_other';
+    }
+  }
+  if (error instanceof RangeError) return 'range_error';
+  if (error instanceof SyntaxError) return 'syntax_error';
+  if (error instanceof TypeError) return 'type_error';
+  return 'unexpected';
+}
 const statuses: Record<string, number | number[]> = {
   stored: 200,
   duplicate: 200,
@@ -7,6 +74,7 @@ const statuses: Record<string, number | number[]> = {
   json_required: 415,
   empty_body: 400,
   invalid_envelope: 400,
+  invalid_report_diagnostic: 400,
   body_too_large: 413,
   upload_id_conflict: 409,
   ingestion_busy: 503,
@@ -40,11 +108,33 @@ const statuses: Record<string, number | number[]> = {
 };
 const bounded = (value: number, max: number) =>
   Number.isFinite(value) && value >= 0 ? Math.min(max, Math.floor(value)) : 0;
+const phases: readonly FailurePhase[] = [
+  'authorization',
+  'read',
+  'receive',
+  'response',
+  'maintenance',
+];
+
+export function failureDiagnostic(error: unknown, context?: FailureContext, ledger = false) {
+  console.error(
+    JSON.stringify({
+      event: context?.phase === 'maintenance' ? 'maintenance_failed' : 'ledger_error',
+      code: ledger ? 'ledger_failure' : 'internal_error',
+      endpoint: context && endpointNames.includes(context.endpoint) ? context.endpoint : 'server',
+      phase: context && phases.includes(context.phase) ? context.phase : 'response',
+      category: ledger ? 'ledger' : errorCategory(error),
+      duration_ms: bounded(context ? performance.now() - context.started : 0, 86_400_000),
+    }),
+  );
+}
+
 export function ingestDiagnostic(
   status: number,
   code: string,
   receivedBytes: number,
   durationMs: number,
+  reason?: StagingLimitReason,
 ) {
   const allowed = Object.hasOwn(statuses, code) ? statuses[code] : undefined;
   const safeCode =
@@ -57,8 +147,36 @@ export function ingestDiagnostic(
       event: 'ingest_outcome',
       status: safeCode === 'internal_error' ? 500 : status,
       code: safeCode,
+      ...(safeCode === 'staging_limit' &&
+      (reason === 'active_upload_count' || reason === 'reserved_bytes')
+        ? { reason }
+        : {}),
       received_bytes: bounded(receivedBytes, 1024 * 1024 * 1024),
       duration_ms: bounded(durationMs, 86_400_000),
     }),
   );
+}
+
+export function reportFailureDiagnostic(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { phase, code, status } = value as Record<string, unknown>;
+  if (typeof code !== 'string' || !Object.hasOwn(reportFailurePhases, code)) return false;
+  if (phase !== reportFailurePhases[code as keyof typeof reportFailurePhases]) return false;
+  const hasStatus = code === 'http_status';
+  if (Object.keys(value).length !== (hasStatus ? 3 : 2)) return false;
+  if (
+    hasStatus &&
+    (typeof status !== 'number' ||
+      !Number.isInteger(status) ||
+      status < 100 ||
+      status > 599 ||
+      status === 200 ||
+      status === 202)
+  ) {
+    return false;
+  }
+  console.warn(
+    JSON.stringify({ event: 'report_failed', phase, code, ...(hasStatus && { status }) }),
+  );
+  return true;
 }

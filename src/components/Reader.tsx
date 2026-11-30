@@ -19,10 +19,11 @@ import {
   cost,
   count,
   dateTime,
+  dateTimeRange,
   duration,
   hitRate,
-  incompleteLabel,
   partialChargeNote,
+  requestIssue,
   searchOperationsSummary,
   shortId,
   tokens,
@@ -45,7 +46,12 @@ import {
 import { type AppSearch, openAt, validateAppSearch } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
 import { buildTranscript, type TurnView } from '../client/transcript';
-import type { ConversationDetail, ConversationRow, RequestRow } from '../conversation-contracts';
+import type {
+  ConversationDetail,
+  ConversationRow,
+  RequestRow,
+  TurnSummary,
+} from '../conversation-contracts';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { LeadingHistory, MessageList } from './Message';
@@ -56,6 +62,9 @@ const resetText = {
   window_changed: '上下文在这里发生了变化（客户端换了上下文窗口，常见于压缩）',
   no_prefix: '上下文在这里发生了变化（无法和前面的内容对上）',
 } as const;
+
+// Limit the initial read even when folded history takes up several fragment pages.
+const FIRST_SCREEN_PAGE_LIMIT = 6;
 
 const ConversationActivity = lazy(() => import('./ConversationActivity'));
 
@@ -90,6 +99,80 @@ function scrollToTurn(box: HTMLElement, turn: HTMLElement) {
   box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top;
 }
 
+function TurnDetails({ turn }: { turn: TurnSummary }) {
+  const [copied, setCopied] = useState(false);
+  const turnCost = cost(turn.charge, turn.chargeUsd);
+  const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
+  return (
+    <details className="turn-details">
+      <summary>请求详情</summary>
+      <dl className="turn-meta">
+        {turn.requestId && (
+          <>
+            <dt>请求编号</dt>
+            <dd>
+              <span className="mono">{turn.requestId}</span>{' '}
+              <button
+                type="button"
+                className="link small"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(turn.requestId)
+                    .then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                {copied ? '已复制' : '复制'}
+              </button>
+            </dd>
+          </>
+        )}
+        {turn.model && (
+          <>
+            <dt>模型</dt>
+            <dd>{turn.model}</dd>
+          </>
+        )}
+        <dt>收录时间</dt>
+        <dd>{dateTime(turn.receivedAt)}</dd>
+        <dt>输入 / 输出</dt>
+        <dd>{tokens(turn.inputTokens, turn.outputTokens)}</dd>
+        <dt>耗时</dt>
+        <dd>{duration(turn.durationMs)}</dd>
+        {turnCost && (
+          <>
+            <dt>网关计费</dt>
+            <dd>
+              <span className="cost" title="网关计费，非上游成本">
+                {turnCost}
+              </span>
+            </dd>
+          </>
+        )}
+        {turnCache && (
+          <>
+            <dt>输入缓存</dt>
+            <dd>
+              {turnCache}
+              {turn.cacheWriteTokens != null && ` · 写入 ${count(turn.cacheWriteTokens)} tokens`}
+              {turn.inputTotalTokens != null && ` · 总输入 ${count(turn.inputTotalTokens)} tokens`}
+            </dd>
+          </>
+        )}
+        {turn.stopReason && (
+          <>
+            <dt>停止原因</dt>
+            <dd>{turn.stopReason}</dd>
+          </>
+        )}
+      </dl>
+    </details>
+  );
+}
+
 export function TurnBlock({
   view,
   anchored,
@@ -117,18 +200,12 @@ export function TurnBlock({
     const box = turn?.closest<HTMLElement>('.transcript-scroll');
     if (anchored && turn && box) scrollToTurn(box, turn);
   }, [anchored]);
-  const [copied, setCopied] = useState(false);
   // Failed and superseded attempts fold to their head; the next turn usually resends their
   // content. null = default (expanded only when this turn is the search hit).
   const foldable = turn.completeness === 'error' || turn.superseded === true;
   const [toggled, setToggled] = useState<boolean | null>(null);
   const expanded = !foldable || (toggled ?? anchored);
-  const errorReason =
-    turn.durationMs !== null && turn.durationMs >= 60_000
-      ? `报错（${Math.round(turn.durationMs / 60_000)} 分钟后中断）`
-      : '报错（请求失败）';
-  const turnCost = cost(turn.charge, turn.chargeUsd);
-  const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
+  const issue = requestIssue(turn.completeness, turn.incompleteReason);
   return (
     <>
       {view.reset && (
@@ -150,40 +227,12 @@ export function TurnBlock({
             <strong className="turn-label">第 {turn.turnIndex} 轮</strong>
             {anchored && <span className="found">已定位</span>}
             <span>{clock(turn.receivedAt)}</span>
-            <button
-              type="button"
-              className="request-id mono"
-              title={`${turn.requestId}（点击复制）`}
-              onClick={() => {
-                void navigator.clipboard?.writeText(turn.requestId).then(() => {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                });
-              }}
-            >
-              {copied ? '已复制' : shortId(turn.requestId || '无请求编号')}
-            </button>
-            <span>{tokens(turn.inputTokens, turn.outputTokens)}</span>
-            <span>{duration(turn.durationMs)}</span>
-            {turnCost && (
-              <span title="网关计费，非上游成本" className="cost">
-                {turnCost}
-              </span>
-            )}
-            {turnCache && (
-              <span
-                title={`缓存写入 ${count(turn.cacheWriteTokens ?? null)} · 总输入 ${count(turn.inputTotalTokens ?? null)} tokens`}
-              >
-                {turnCache}
-              </span>
-            )}
-            {turn.model && <span>{turn.model}</span>}
-            {turn.stopReason && <span title="模型给出的停止原因">停止原因 {turn.stopReason}</span>}
             {turn.retryOf ? <span className="tag quiet">重试第 {turn.retryOf} 轮</span> : null}
-            {turn.completeness === 'partial' && (
-              <span className="tag warn">{incompleteLabel(turn.incompleteReason)}</span>
+            {issue && (
+              <span className={`tag ${turn.completeness === 'error' ? 'danger' : 'warn'}`}>
+                {issue}
+              </span>
             )}
-            {turn.completeness === 'error' && <span className="tag danger">{errorReason}</span>}
             {turn.superseded && !expanded && <span className="tag quiet">已被下一轮重试取代</span>}
             {foldable && (
               <button
@@ -203,12 +252,13 @@ export function TurnBlock({
             >
               原始数据
             </button>
+            <TurnDetails turn={turn} />
           </div>
           {expanded && (
             <div className="turn-content" id={`turn-${turn.turnIndex}-content`}>
               {turn.parentOutputIncomplete && (
                 <p className="note">
-                  上一轮的回复没有完整采集。如果客户端在这次请求里带上了它收到的回复，会出现在下面开头，可能和上一轮重复。
+                  上一轮的回复记录不完整。如果客户端在这次请求里带上了收到的回复，可以在下方开头看到，可能和上一轮重复。
                 </p>
               )}
               {carried.length > 0 && (
@@ -225,7 +275,7 @@ export function TurnBlock({
                   {turn.completeness === 'error'
                     ? '这次请求失败，'
                     : turn.completeness === 'partial'
-                      ? '这次回复没有完整采集，'
+                      ? '这次回复记录不完整，'
                       : ''}
                   客户端在后面用同样的内容重试了。
                 </p>
@@ -233,12 +283,12 @@ export function TurnBlock({
                 <>
                   {turn.completeness === 'partial' && (
                     <p className="note">
-                      回复没有完整采集。如果客户端在后续请求里带上了它收到的回复，会出现在下一轮开头。
+                      这里只显示已记录的回复。如果客户端在后续请求里带上了收到的回复，可以在后续轮次开头查看。
                     </p>
                   )}
                   {turn.completeness === 'error' &&
                     own.every((message) => message.side === 'input') && (
-                      <p className="note">这次请求报错，没有收到回复内容。详情见原始数据。</p>
+                      <p className="note">这次请求失败，记录里没有回复内容。详情见原始数据。</p>
                     )}
                 </>
               )}
@@ -373,7 +423,7 @@ export function ConversationHeader({
       <Link
         to="/"
         activeOptions={{ exact: true }}
-        search={validateAppSearch({ ...search, c: undefined, t: undefined, r: undefined })}
+        search={validateAppSearch({ ...search, pane: 'list' })}
         className="link back"
       >
         <Icon name="left" size={14} /> {search.tab === 'requests' ? '请求列表' : '会话列表'}
@@ -382,15 +432,7 @@ export function ConversationHeader({
         <h1 title={title}>{title}</h1>
         {controls}
       </div>
-      <div className="conversation-caption">
-        <p className="muted small">
-          {dateTime(c.firstAt)} – {clock(c.lastAt)} · {count(c.ownTurns)} 轮
-        </p>
-        <details className="conversation-metadata">
-          <summary>会话详情</summary>
-          <ConversationMetadata detail={detail} search={search} />
-        </details>
-      </div>
+      <ConversationMetadata detail={detail} search={search} />
     </header>
   );
 }
@@ -446,6 +488,9 @@ function ConversationMetadata({
             含联网搜索 <b>{c.searchCount.toLocaleString()}</b> 次
           </span>
         )}
+        <span className="muted">
+          {dateTimeRange(c.firstAt, c.lastAt)} · {count(c.ownTurns)} 轮
+        </span>
       </p>
       {detail.subagentOf && (
         <p className="banner">
@@ -752,6 +797,33 @@ function ConversationTranscript({
   useEffect(() => {
     if (fillTail) loadNext();
   }, [fillTail, loadNext]);
+  const endOfContent = useRef<HTMLDivElement>(null);
+  const firstScreenFilled = useRef(false);
+  const pageCount = query.data?.pages.length ?? 0;
+  useEffect(() => {
+    const end = endOfContent.current;
+    if (
+      start.kind !== 'top' ||
+      firstScreenFilled.current ||
+      !scroller?.clientHeight ||
+      !end ||
+      !canLoadNext ||
+      isFetchNextPageError
+    )
+      return;
+
+    // The marker precedes pagination controls and bottom padding, which do not fill the screen.
+    if (
+      pageCount >= FIRST_SCREEN_PAGE_LIMIT ||
+      end.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop >=
+        scroller.clientHeight ||
+      modalOpen()
+    ) {
+      firstScreenFilled.current = true;
+      return;
+    }
+    loadNext();
+  }, [start.kind, scroller, canLoadNext, isFetchNextPageError, pageCount, loadNext]);
   const bottom = useSentinel({
     enabled: canLoadNext && !isFetchNextPageError && !fillTail,
     load: loadNext,
@@ -871,6 +943,7 @@ function ConversationTranscript({
               />
             ))
           )}
+          <div ref={endOfContent} />
           <div ref={bottom} className="sentinel">
             {isFetchingNextPage && <Loading label="正在载入后面的内容…" />}
             {canLoadNext && (
@@ -981,6 +1054,7 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
   const meta = root.data?.meta;
   const request = useQuery(requestQuery(recordId));
   const row = request.data;
+  const issue = row ? requestIssue(row.completeness, row.incompleteReason) : null;
   const info = row?.search ?? undefined;
   const title = info ? searchOperationsSummary(info.operations) : null;
   return (
@@ -989,10 +1063,10 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
         <Link
           to="/"
           activeOptions={{ exact: true }}
-          search={validateAppSearch({ ...search, r: undefined })}
+          search={validateAppSearch({ ...search, pane: 'list' })}
           className="link back"
         >
-          <Icon name="left" size={14} /> 请求列表
+          <Icon name="left" size={14} /> {search.tab === 'requests' ? '请求列表' : '会话列表'}
         </Link>
         <h1>{title ?? (meta ? meta.model || '未知模型' : '单条请求')}</h1>
         {meta && (
@@ -1013,10 +1087,11 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
                 {cost(row.charge, row.chargeUsd)}
               </span>
             )}
-            {row?.completeness === 'partial' && (
-              <span className="tag warn">{incompleteLabel(row.incompleteReason)}</span>
+            {issue && (
+              <span className={`tag ${row?.completeness === 'error' ? 'danger' : 'warn'}`}>
+                {issue}
+              </span>
             )}
-            {row?.completeness === 'error' && <span className="tag danger">报错</span>}
           </p>
         )}
         {info ? (

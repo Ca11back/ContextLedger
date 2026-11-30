@@ -155,7 +155,7 @@ function activityOverview(store: Ledger, params: URLSearchParams) {
 }
 
 export function activityOverviewHttp(request: Request, store: Ledger) {
-  return adminHttp(request, store, () =>
+  return adminHttp(request, store, 'activity_overview', () =>
     boundedJson(activityOverview(store, new URL(request.url).searchParams)),
   );
 }

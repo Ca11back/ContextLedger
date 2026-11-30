@@ -1,7 +1,7 @@
 import type { RecordMeta } from './contracts';
 
 // This re-export is erased by TypeScript. Storage never enters the client graph.
-export type { Metrics } from './server/storage';
+export type { StorageSummary } from './server/storage';
 export interface RecordList {
   rows: RecordMeta[];
   cursor: number | null;

@@ -214,7 +214,7 @@ export function recordView(store: Ledger, id: number, params: URLSearchParams): 
 }
 
 export function recordViewHttp(request: Request, store: Ledger, id: string): Response {
-  return adminHttp(request, store, () => {
+  return adminHttp(request, store, 'record_view', () => {
     if (!/^[1-9]\d*$/.test(id)) invalid('invalid_id');
     return recordView(store, Number(id), new URL(request.url).searchParams);
   });

@@ -7,6 +7,7 @@ const start = createStartHandler(defaultStreamHandler);
 export default {
   initialize: startMaintenance,
   async fetch(request: Request) {
+    const started = performance.now();
     const path = new URL(request.url).pathname;
     try {
       // Defense in depth for pages and any future direct server functions. API handlers also authorize individually.
@@ -14,7 +15,7 @@ export default {
       startMaintenance();
       return privateHeaders(await start(request));
     } catch (error) {
-      return privateHeaders(failure(error));
+      return privateHeaders(failure(error, { endpoint: 'server', phase: 'response', started }));
     }
   },
 };

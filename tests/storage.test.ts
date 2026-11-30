@@ -177,6 +177,21 @@ test('space rotation is bounded, retains shared history and validates refcounts'
   for (const row of s.list(new URLSearchParams()).rows)
     expect(hash(s.restore(row.id))).toBe(row.body_hash);
 });
+test('storage summary reports quota and request count without scanning stored objects', async () => {
+  const s = store();
+  await s.ingest(encoded(envelope()));
+  const { allocated, records, max, pressure, logical, objects } = s.metrics();
+  expect(logical).toBeGreaterThan(0);
+  expect(objects).toBeGreaterThan(0);
+  expect(records).toBe(1);
+  const queries = spyOn(s.db, 'query');
+  try {
+    expect(s.storageSummary()).toEqual({ allocated, records, max, pressure });
+    expect(queries.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/\b(objects|sum)\b/i);
+  } finally {
+    queries.mockRestore();
+  }
+});
 test('large inadmissible write does not erase old history', async () => {
   const s = store({ maxStorageBytes: 1024 * 1024, reserveBytes: 128 * 1024 });
   const first = await s.ingest(encoded(envelope()));
@@ -211,6 +226,7 @@ test('blocked small WAL stops retention before deleting roots', async () => {
   const s = store({ maxStorageBytes: 4 * 1024 * 1024, reserveBytes: 256 * 1024 });
   await s.ingest(encoded(envelope()));
   await s.ingest(encoded(envelope()));
+  await s.maintain();
   s.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   const reader = new Database(s.config.database, { readonly: true });
   reader.exec('BEGIN');
@@ -287,8 +303,9 @@ test('all HTTP data boundaries authenticate, cap streaming body and separate tok
   ).toBe(401);
   expect((await ingestHttp(request('Bearer ' + s.config.ingestToken), s)).status).toBe(200);
   expect(
-    adminHttp(new Request('http://local/api/records'), s, () => s.list(new URLSearchParams()))
-      .status,
+    adminHttp(new Request('http://local/api/records'), s, 'requests', () =>
+      s.list(new URLSearchParams()),
+    ).status,
   ).toBe(401);
   expect(
     adminHttp(
@@ -296,13 +313,14 @@ test('all HTTP data boundaries authenticate, cap streaming body and separate tok
         headers: { Authorization: 'Bearer ' + s.config.ingestToken },
       }),
       s,
+      'request',
       () => s.detail(1),
     ).status,
   ).toBe(401);
   const auth = new Request('http://local/api/records', {
     headers: { Authorization: 'Basic ' + btoa('admin:' + s.config.adminPassword) },
   });
-  expect(adminHttp(auth, s, () => s.detail(1)).status).toBe(200);
+  expect(adminHttp(auth, s, 'request', () => s.detail(1)).status).toBe(200);
   expect(
     (
       await ingestHttp(
@@ -336,7 +354,7 @@ test('maintenance respects another owner lease then recovers after expiry', asyn
   const s = store({ maxAgeDays: 1 });
   const result = await s.ingest(encoded(envelope()), { receivedAt: Date.now() - 3 * 86400000 });
   s.db
-    .query('UPDATE maintenance_lease SET owner=?,expires=?')
+    .query('INSERT INTO maintenance_lease VALUES(1,?,1,?)')
     .run('other-process', Date.now() + 60_000);
   await s.maintain();
   expect(s.restore(result.id).length).toBeGreaterThan(0);

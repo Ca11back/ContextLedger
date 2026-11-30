@@ -68,7 +68,7 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 ## 本地开发与运行
 
-运行环境需要 [Bun](https://bun.sh) `1.4.4`。
+运行环境需要 [Bun](https://bun.sh) `1.4.5`。
 
 ```sh
 bun install --frozen-lockfile

@@ -155,7 +155,7 @@ test('superseded attempts are dimmed with a retry note and retries are labelled'
   expect(failed).toContain('anchored superseded');
   expect(failed).toContain('这次请求失败，');
   expect(failed).toContain('客户端在后面用同样的内容重试了');
-  expect(failed).not.toContain('这次请求报错，没有收到回复内容');
+  expect(failed).not.toContain('记录里没有回复内容');
   const complete = renderTurn(turn(2, { superseded: true }));
   expect(complete).not.toContain('没有完整采集');
   expect(complete).toContain('客户端在后面用同样的内容重试了');
@@ -296,7 +296,10 @@ test('error turns are one line by default and open expanded when anchored', () =
   const summary = summaryOf({ completeness: 'error', durationMs: 901_600 });
   const folded = renderTurnView(summary, [reply]);
   expect(folded).toContain('turn collapsed');
-  expect(folded).toContain('报错（15 分钟后中断）');
+  expect(folded).toContain('>请求失败</span>');
+  expect(folded).toContain('<details class="turn-details"><summary>请求详情</summary>');
+  expect(folded).toContain('<dt>耗时</dt><dd>901.6 s</dd>');
+  expect(folded).not.toContain('分钟后中断');
   expect(folded).toContain('aria-expanded="false"');
   expect(folded).toContain('>展开<');
   expect(folded).toContain('原始数据');
@@ -307,7 +310,7 @@ test('error turns are one line by default and open expanded when anchored', () =
   expect(anchored).toContain('partial answer');
   expect(anchored).toContain('>收起<');
   const quick = renderTurnView(summaryOf({ completeness: 'error', durationMs: 3_000 }), []);
-  expect(quick).toContain('报错（请求失败）');
+  expect(quick).toContain('>请求失败</span>');
 });
 
 test('superseded turns are folded to their head', () => {
@@ -454,7 +457,7 @@ test('cost and cache formatting never shows unknown values as zero', () => {
   expect(hitRate(null, 10)).toBeNull();
 });
 
-test('turn heads show cost and cache only when known', () => {
+test('turn details show cost and cache only when known', () => {
   const known = renderTurnView(
     summaryOf({
       charge: 12000,
@@ -539,6 +542,23 @@ function renderHeader(conversation: Partial<ConversationRow>) {
   );
 }
 
+test('conversation header shows the end date when the local calendar day changes', () => {
+  const firstAt = new Date(2026, 10, 17, 13, 56, 24).getTime();
+  const sameDay = new Date(2026, 10, 17, 21, 24, 55).getTime();
+  const nextDay = new Date(2026, 10, 18, 11, 24, 55).getTime();
+
+  expect(renderHeader({ firstAt, lastAt: sameDay })).toContain('2026/11/17 13:56:24 – 21:24:55');
+  expect(renderHeader({ firstAt, lastAt: nextDay })).toContain(
+    '2026/11/17 13:56:24 – 2026/11/18 11:24:55',
+  );
+
+  const beforeMidnight = new Date(2026, 11, 31, 23, 59, 59).getTime();
+  const midnight = new Date(2027, 0, 1).getTime();
+  expect(renderHeader({ firstAt: beforeMidnight, lastAt: midnight })).toContain(
+    '2026/12/31 23:59:59 – 2027/1/1 00:00:00',
+  );
+});
+
 test('conversation header totals cost, quota and cache with the gateway note', () => {
   const html = renderHeader({
     charge: 30000,
@@ -576,8 +596,8 @@ test('conversation header totals cost, quota and cache with the gateway note', (
 function renderConversationList(search: AppSearch, rows: ConversationRow[]) {
   const client = createDashboardQueryClient();
   client.setQueryData(conversationsQuery(search).queryKey, {
-    pages: [{ rows, cursor: null }],
-    pageParams: [null],
+    rows,
+    cursor: null,
   });
   try {
     return renderToStaticMarkup(
@@ -600,14 +620,16 @@ test('conversation list rows show both cost units and the sort toggle follows th
   ];
   const recent = renderConversationList({}, rows);
   expect(recent).toContain('aria-pressed="true">最近</button>');
-  expect(recent).toContain('aria-pressed="false">费用</button>');
+  expect(recent).toContain('aria-pressed="false">Quota 从高到低</button>');
+  expect(recent).not.toContain('>请求失败</button>');
+  expect(recent).not.toContain('>回复不完整</button>');
   expect(recent).toContain('title="网关计费，非上游成本">$0.024 · 12,000 quota</span>');
   expect(recent).toContain('title="网关计费，非上游成本；部分轮次费用未知">500 quota</span>');
   expect(recent).not.toContain('至少');
   expect(recent.match(/class="cost"/g)?.length).toBe(2);
   const byCost = renderConversationList({ sort: 'cost' }, rows);
   expect(byCost).toContain('aria-pressed="false">最近</button>');
-  expect(byCost).toContain('aria-pressed="true">费用</button>');
+  expect(byCost).toContain('aria-pressed="true">Quota 从高到低</button>');
 });
 
 const searchOps = [
@@ -655,13 +677,13 @@ test('partial turns name the incomplete reason when it is known', () => {
   );
   expect(
     renderTurnView(summaryOf({ completeness: 'partial', incompleteReason: 'truncated' }), [reply]),
-  ).toContain('>回复被截断</span>');
+  ).toContain('>回复超出网关记录上限</span>');
   const noTerminal = renderTurnView(
     summaryOf({ completeness: 'partial', incompleteReason: 'no_terminal', stopReason: 'length' }),
     [reply],
   );
-  expect(noTerminal).toContain('>回复未正常结束</span>');
-  expect(noTerminal).toContain('停止原因 length');
+  expect(noTerminal).toContain('>未记录到回复结束</span>');
+  expect(noTerminal).toContain('<dt>停止原因</dt><dd>length</dd>');
   expect(noTerminal).not.toContain('>回复不完整</span>');
 });
 
@@ -708,28 +730,23 @@ test('request rows summarise searches and name incomplete reasons', () => {
   const search: AppSearch = { tab: 'requests' };
   const client = createDashboardQueryClient();
   client.setQueryData(requestsQuery(search).queryKey, {
-    pages: [
-      {
-        rows: [
-          searchRow,
-          requestRow({
-            recordId: 50,
-            requestId: 'req-cut',
-            completeness: 'partial',
-            incompleteReason: 'truncated',
-          }),
-          requestRow({
-            recordId: 51,
-            requestId: 'req-gone',
-            completeness: 'partial',
-            incompleteReason: 'no_terminal',
-          }),
-          requestRow({ recordId: 52, requestId: 'req-plain', completeness: 'partial' }),
-        ],
-        cursor: null,
-      },
+    rows: [
+      searchRow,
+      requestRow({
+        recordId: 50,
+        requestId: 'req-cut',
+        completeness: 'partial',
+        incompleteReason: 'truncated',
+      }),
+      requestRow({
+        recordId: 51,
+        requestId: 'req-gone',
+        completeness: 'partial',
+        incompleteReason: 'no_terminal',
+      }),
+      requestRow({ recordId: 52, requestId: 'req-plain', completeness: 'partial' }),
     ],
-    pageParams: [null],
+    cursor: null,
   });
   try {
     const html = renderToStaticMarkup(
@@ -742,9 +759,11 @@ test('request rows summarise searches and name incomplete reasons', () => {
     expect(html).toContain('联网搜索</span> 搜索「&lt;b&gt;bun sqlite&lt;/b&gt; wal」 等 3 项');
     expect(html).toContain('7 条结果');
     expect(html).toContain('会话 #5 第 12 轮使用');
-    expect(html).toContain('>完整</span>');
-    expect(html).toContain('>回复被截断</span>');
-    expect(html).toContain('>回复未正常结束</span>');
+    expect(html).not.toContain('>完整</span>');
+    expect(html).toContain('>请求失败</button>');
+    expect(html).not.toContain('>回复不完整</button>');
+    expect(html).toContain('>回复超出网关记录上限</span>');
+    expect(html).toContain('>未记录到回复结束</span>');
     expect(html).toContain('>回复不完整</span>');
   } finally {
     client.clear();

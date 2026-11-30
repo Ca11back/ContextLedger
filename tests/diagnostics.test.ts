@@ -1,7 +1,8 @@
+import { Database } from 'bun:sqlite';
 import { expect, spyOn, test } from 'bun:test';
-import { ingestDiagnostic } from '../src/server/diagnostics';
+import { ingestDiagnostic, reportFailureContentType } from '../src/server/diagnostics';
 import { LedgerError } from '../src/server/errors';
-import { ingestHttp } from '../src/server/http';
+import { adminHttp, ingestHttp } from '../src/server/http';
 import type { Ledger } from '../src/server/storage';
 import type { Transport } from '../src/server/transport';
 
@@ -33,6 +34,108 @@ test('length validation and cross-upload conflicts retain their actual diagnosti
     );
   } finally {
     log.mockRestore();
+  }
+});
+
+test('admin failures identify the endpoint, phase, and SQLite category without SQL or URL', () => {
+  const log = spyOn(console, 'error').mockImplementation(() => {});
+  const secret = 'synthetic_sql_and_url_secret';
+  const store = { config: { adminUser: 'admin', adminPassword: secret } } as Ledger;
+  const db = new Database(':memory:');
+  try {
+    const request = new Request(`http://local/api/requests?search=${secret}`, {
+      headers: { Authorization: `Basic ${Buffer.from(`admin:${secret}`).toString('base64')}` },
+    });
+    const response = adminHttp(request, store, 'requests', () =>
+      db.exec(`SELECT * FROM ${secret}`),
+    );
+    expect(response.status).toBe(500);
+    const event = String(log.mock.calls[0]?.[0]);
+    expect(event).not.toContain(secret);
+    expect(JSON.parse(event)).toMatchObject({
+      event: 'ledger_error',
+      code: 'internal_error',
+      endpoint: 'requests',
+      phase: 'read',
+      category: 'sqlite_other',
+    });
+  } finally {
+    db.close();
+    log.mockRestore();
+  }
+});
+
+test('staging reasons appear in diagnostics without changing the wire error', async () => {
+  const log = spyOn(console, 'info').mockImplementation(() => {});
+  const store = { config: { ingestToken: 'synthetic-token', maxBodyBytes: 1024 } } as Ledger;
+  const receiver = {
+    receive: async () => {
+      throw new LedgerError(507, 'staging_limit', 'active_upload_count');
+    },
+  } as unknown as Transport;
+  try {
+    const response = await ingestHttp(
+      new Request('http://local/api/ingest', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer synthetic-token', 'Content-Type': 'application/json' },
+        body: '{}',
+      }),
+      store,
+      receiver,
+    );
+    expect(response.status).toBe(507);
+    expect(await response.json()).toEqual({ error: 'staging_limit' });
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      event: 'ingest_outcome',
+      status: 507,
+      code: 'staging_limit',
+      reason: 'active_upload_count',
+    });
+  } finally {
+    log.mockRestore();
+  }
+});
+
+test('report diagnostics require the ingest token and log only validated metadata', async () => {
+  const log = spyOn(console, 'warn').mockImplementation(() => {});
+  const outcome = spyOn(console, 'info').mockImplementation(() => {});
+  const store = { config: { ingestToken: 'synthetic-token', maxBodyBytes: 1024 } } as Ledger;
+  const receive = () => {
+    throw new Error('diagnostics must never reach the transport');
+  };
+  const post = (body: string, token = 'synthetic-token') =>
+    ingestHttp(
+      new Request('http://local/api/ingest', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': reportFailureContentType },
+        body,
+      }),
+      store,
+      { receive } as unknown as Transport,
+    );
+  try {
+    const accepted = JSON.stringify({ phase: 'upload', code: 'http_status', status: 507 });
+    expect((await post(accepted, 'wrong')).status).toBe(401);
+    expect((await post('{"phase":"ack","code":"synthetic-private-data"}')).status).toBe(400);
+    expect((await post('{"phase":"ack","code":"invalid_ack","prompt":"private"}')).status).toBe(
+      400,
+    );
+    expect((await post('{"phase":"ack","code":"http_status","status":507}')).status).toBe(400);
+    expect((await post('{"phase":"upload","code":"http_status","status":202}')).status).toBe(400);
+    expect((await post('{broken')).status).toBe(400);
+    expect((await post(' '.repeat(257))).status).toBe(413);
+    expect(log).not.toHaveBeenCalled();
+
+    expect((await post(accepted)).status).toBe(204);
+    expect((await post('{"phase":"prepare","code":"profile_budget"}')).status).toBe(204);
+    expect(log.mock.calls.map((call) => JSON.parse(String(call[0])))).toEqual([
+      { event: 'report_failed', phase: 'upload', code: 'http_status', status: 507 },
+      { event: 'report_failed', phase: 'prepare', code: 'profile_budget' },
+    ]);
+    expect(JSON.stringify(outcome.mock.calls)).not.toContain('synthetic-private-data');
+  } finally {
+    log.mockRestore();
+    outcome.mockRestore();
   }
 });
 test('ingest success/rejection logs never serialize request content, credentials, headers or exception text', async () => {
