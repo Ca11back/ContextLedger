@@ -25,13 +25,30 @@ test('public plugin negotiates safe envelope with one manifest and onlymissing o
         ],
       },
     },
-    response: { truncated: true, stream: false, body: { text: 'visible' } },
+    response: {
+      status: 200,
+      truncated: true,
+      stream: true,
+      events: [
+        {
+          data: {
+            type: 'response.output_text.delta',
+            delta: 'visible',
+            obfuscation: 'omit-synthetic-stream-padding',
+            logprobs: [],
+          },
+        },
+        {
+          data: { type: 'response.created', response: { input_transformations: [] } },
+        },
+      ],
+    },
   };
   const original = JSON.stringify(record);
   runInNewContext(code, {
     TextEncoder,
     ctx: {
-      format: 'openai',
+      format: 'openai_responses',
       model: 'synthetic',
       config: { url: 'http://local/api/ingest', source: 'synthetic', token: 'synthetic-secret' },
       headers: { authorization: 'must-not-upload' },
@@ -74,6 +91,12 @@ test('public plugin negotiates safe envelope with one manifest and onlymissing o
   expect(envelope.context.headers).toBeUndefined();
   expect(json).not.toContain('synthetic-secret');
   expect(json).not.toContain('omit-synthetic-cipher');
+  expect(calls.join('')).not.toContain('omit-synthetic-stream-padding');
+  expect(envelope.capture.lifecycle_omissions.obfuscation).toBe(1);
+  expect(envelope.report.response.events).toEqual([
+    { data: { type: 'response.output_text.delta', delta: 'visible', logprobs: [] } },
+    { data: { type: 'response.created', response: { input_transformations: [] } } },
+  ]);
   expect(hash(json)).toBe(manifest.envelope_hash);
 });
 test('public plugin finitebudget leaves explicitpartial, fits allPOSTs and prioritizesresponse', () => {
@@ -224,4 +247,158 @@ test('embedding reporting returns before reading evidence, preparing or sending 
     utils: { uuid: fail, sha256: fail, fetch: fail },
   });
   expect(used).toBe(false);
+});
+
+type ReportIdentity = { user?: { id: unknown }; token?: { id: unknown } };
+
+const reportFilterCases: [string, Record<string, unknown>, ReportIdentity, boolean][] = [
+  ['legacy config', {}, {}, true],
+  [
+    'off with saved lists',
+    { reportFilterMode: 'off', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 17 }, token: { id: 208 } },
+    true,
+  ],
+  ['empty allowlist', { reportFilterMode: 'allowlist', reportUserIds: [] }, {}, false],
+  ['empty denylist', { reportFilterMode: 'denylist', reportTokenIds: [] }, {}, true],
+  [
+    'allowlisted user with another key',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 17 }, token: { id: 209 } },
+    true,
+  ],
+  [
+    'allowlisted user without a key',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'] },
+    { user: { id: 17 } },
+    true,
+  ],
+  [
+    'independently allowlisted key owned by another user',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: ['208', '208'] },
+    { user: { id: 18 }, token: { id: 208 } },
+    true,
+  ],
+  [
+    'allowlisted key after removing its owner from the list',
+    { reportFilterMode: 'allowlist', reportTokenIds: ['208'] },
+    { user: { id: 17 }, token: { id: 208 } },
+    true,
+  ],
+  [
+    'unlisted key after removing its owner from the list',
+    { reportFilterMode: 'allowlist', reportTokenIds: ['208'] },
+    { user: { id: 17 }, token: { id: 209 } },
+    false,
+  ],
+  [
+    'allowlist with swapped ID types',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 208 }, token: { id: 17 } },
+    false,
+  ],
+  [
+    'allowlist with IDs found only in the request body',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 0 }, token: { id: 0 } },
+    false,
+  ],
+  [
+    'allowlist with a string ID and an unsafe integer ID',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: ['9007199254740992'] },
+    { user: { id: '17' }, token: { id: 9007199254740992 } },
+    false,
+  ],
+  [
+    'denylisted user with another key',
+    { reportFilterMode: 'denylist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 17 }, token: { id: 209 } },
+    false,
+  ],
+  [
+    'denylisted key owned by another user',
+    { reportFilterMode: 'denylist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 18 }, token: { id: 208 } },
+    false,
+  ],
+  [
+    'denylist with no matching ID',
+    { reportFilterMode: 'denylist', reportUserIds: ['17'], reportTokenIds: ['208'] },
+    { user: { id: 0 } },
+    true,
+  ],
+  ['unknown mode', { reportFilterMode: 'unexpected' }, {}, false],
+  ['malformed denylist shape', { reportFilterMode: 'denylist', reportUserIds: '17' }, {}, false],
+  [
+    'malformed denylist entry',
+    { reportFilterMode: 'denylist', reportTokenIds: ['208', 209] },
+    {},
+    false,
+  ],
+  [
+    'allowlist with a malformed entry after an entry that matches',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17', '0'] },
+    { user: { id: 17 } },
+    false,
+  ],
+  [
+    'allowlist with a malformed second list despite a user match',
+    { reportFilterMode: 'allowlist', reportUserIds: ['17'], reportTokenIds: [' 208'] },
+    { user: { id: 17 } },
+    false,
+  ],
+];
+
+test.each(reportFilterCases)('reporting scope handles %s', (_name, policy, identity, sends) => {
+  const calls = { request: 0, uuid: 0, hash: 0, fetch: 0, log: 0 };
+  runInNewContext(code, {
+    TextEncoder,
+    ctx: {
+      format: 'openai',
+      config: { url: 'http://local', source: 'synthetic', token: 'synthetic', ...policy },
+    },
+    record: {
+      ...identity,
+      get request() {
+        calls.request++;
+        return { body: { user: { id: 17 }, token: { id: 208 } } };
+      },
+    },
+    console: { log: () => calls.log++ },
+    utils: {
+      uuid: () => {
+        calls.uuid++;
+        return crypto.randomUUID();
+      },
+      sha256: (value: string) => {
+        calls.hash++;
+        return hash(value);
+      },
+      fetch: ({ headers, body }: { headers: Record<string, string>; body: string }) => {
+        calls.fetch++;
+        expect(headers['Content-Type']).toBe('application/json');
+        const manifest = JSON.parse(body);
+        expect(manifest.op).toBe('manifest');
+        expect(manifest.wire_version).toBe(2);
+        return {
+          status: 200,
+          body: {
+            wire_version: 2,
+            upload_id: manifest.upload_id,
+            state: 'complete',
+            missing_count: 0,
+            envelope_hash: manifest.envelope_hash,
+          },
+        };
+      },
+    },
+  });
+  if (sends) {
+    expect(calls.uuid).toBe(1);
+    expect(calls.hash).toBeGreaterThan(0);
+    expect(calls.fetch).toBe(1);
+    expect(calls.log).toBe(0);
+  } else {
+    expect(calls).toEqual({ request: 0, uuid: 0, hash: 0, fetch: 0, log: 0 });
+  }
 });

@@ -5,13 +5,13 @@ translations:
 ---
 # ContextLedger
 
-new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of each finished request and reply to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
+new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of eligible finished requests and replies to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
 
 ## Before you install
 
 This plugin only sends data. You need a running ContextLedger service that new-api can reach, for example in the same Docker network. Follow the [deployment guide](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md) first.
 
-- Tested with new-api v1.0.0-rc.51.
+- The reporting scope controls described below are available in new-api v1.0.0-rc.52.
 - Update the ContextLedger service to 0.3.1 before installing this version to receive the `report_failed` diagnostic events.
 - It is not a channel type. It needs no vendor account or API key.
 
@@ -21,7 +21,7 @@ This plugin stores what your users write to the models and what the models answe
 
 - The data goes only to the address you configure. Nothing is sent to the plugin author or any third party.
 - Tell your users that their conversations are recorded, and follow the rules that apply to you.
-- Limit who can sign in to ContextLedger, and use the request filter of the instance to skip groups or models you do not want recorded.
+- Limit who can sign in to ContextLedger. Use the instance scope to select groups and models, then use **Reporting scope** to filter by user or API key.
 
 ## Setup
 
@@ -34,11 +34,29 @@ This plugin stores what your users write to the models and what the models answe
 
 Clients do not change anything. After the next requests pass through the gateway, refresh the ContextLedger page to see them.
 
+### Filter reports by user or API key
+
+In **Request processing**, edit the ContextLedger instance. Under **Settings**, choose a **Reporting scope** and save the instance.
+
+- **No identity filter** is the default. It hides both lists and keeps their saved values for later use.
+- **Only record listed (allowlist)** sends a report when either its user ID or its API token ID matches. With both lists empty, it sends no reports.
+- **Exclude listed (denylist)** skips a report when either ID matches. With both lists empty, it excludes no reports.
+
+Enter one positive decimal ID per line in **User IDs** or **API token IDs**. A user ID covers all of that user's keys. A token ID covers that key alone. Find user IDs in the new-api **Users** table.
+
+For keys already seen by ContextLedger, open **Activity Overview (活动总览)** and set a date range that includes the key's activity. Select the user for the correct gateway source under **用户**, then read the numeric ID in the **Key** list. For other keys, the owner can read the numeric `id` in their authenticated new-api token list (`GET /api/token/`). Enter only the numeric ID and keep the key secret private.
+
+- To record all requests from user `17` and requests from key `208` owned by another user, choose **Only record listed (allowlist)**, enter `17` in **User IDs**, and enter `208` in **API token IDs**.
+- To exclude only key `208`, choose **Exclude listed (denylist)**, leave **User IDs** empty, and enter `208` in **API token IDs**.
+
+The policy applies to future reports evaluated by this instance. Other ContextLedger instances apply their own policies. Existing records follow the collector's retention settings.
+
 ## What it saves
 
 The plugin trims each record so that people can read it:
 
 - Encrypted fields such as `encrypted_content` are dropped. Nobody can read or audit them.
+- Random padding in Responses stream deltas is removed before upload, including when the stream events are kept.
 - For streamed replies, only the final reply is kept when it provably contains everything the stream fragments said.
 - Images are never sent. new-api already replaces them with placeholders like `[media:N]`.
 

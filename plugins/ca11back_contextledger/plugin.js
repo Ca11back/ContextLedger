@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
-// Sends each finished request to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
+// Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.1',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.3',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -12,6 +12,41 @@ export const meta = {
       url: { type: 'string', format: 'url', title: { en: 'Ingestion URL', 'zh-CN': '接收地址' } },
       token: { type: 'string', format: 'password', title: { en: 'Ingestion token', 'zh-CN': '上传令牌' } },
       source: { type: 'string', title: { en: 'Source identity', 'zh-CN': '来源名称' } },
+      reportFilterMode: {
+        type: 'string',
+        title: { en: 'Reporting scope', 'zh-CN': '记录范围' },
+        description: {
+          en: 'An empty allowlist records nothing. An empty denylist excludes nothing.',
+          'zh-CN': '白名单只记录命中的请求，留空则都不记录。黑名单跳过命中的请求，留空则不排除。',
+        },
+        default: 'off',
+        enum: ['off', 'allowlist', 'denylist'],
+        enumTitles: [
+          { en: 'No identity filter', 'zh-CN': '不筛选' },
+          { en: 'Only record listed (allowlist)', 'zh-CN': '仅记录名单（白名单）' },
+          { en: 'Exclude listed (denylist)', 'zh-CN': '排除名单（黑名单）' },
+        ],
+      },
+      reportUserIds: {
+        type: 'array',
+        title: { en: 'User IDs', 'zh-CN': '用户 ID' },
+        description: {
+          en: 'Enter one numeric user ID per line. A matching user ID covers all of that user’s keys.',
+          'zh-CN': '每行一个用户 ID。命中用户时，覆盖该用户的所有 Key。',
+        },
+        items: { type: 'string', title: { en: 'User ID', 'zh-CN': '用户 ID' }, pattern: '^[1-9][0-9]*$' },
+        visibleWhen: { reportFilterMode: ['allowlist', 'denylist'] },
+      },
+      reportTokenIds: {
+        type: 'array',
+        title: { en: 'API token IDs', 'zh-CN': '令牌 ID（Key ID）' },
+        description: {
+          en: 'Enter one numeric token ID per line. Keep API key secrets out of this field. Either a user or a token ID can match.',
+          'zh-CN': '每行一个数字 ID。请勿填写 API Key 密文。用户 ID 或令牌 ID 命中任意一项即可。',
+        },
+        items: { type: 'string', title: { en: 'API token ID', 'zh-CN': '令牌 ID（Key ID）' }, pattern: '^[1-9][0-9]*$' },
+        visibleWhen: { reportFilterMode: ['allowlist', 'denylist'] },
+      },
     }, required: ['url', 'token', 'source'],
   },
 };
@@ -42,6 +77,18 @@ function eventType(event) {
   if (event.event !== undefined && event.event !== event.data.type) return '';
   return typeof event.data.type === 'string' ? event.data.type : '';
 }
+function stripResponsesObfuscation(ctx, report) {
+  const response = report.response;
+  if (ctx.format !== 'openai_responses' || !object(response) || response.stream !== true || !Array.isArray(response.events)) return 0;
+  let removed = 0;
+  for (const event of response.events) {
+    const type = eventType(event);
+    if (!type.startsWith('response.') || !type.endsWith('.delta') || typeof event.data.obfuscation !== 'string') continue;
+    delete event.data.obfuscation;
+    removed++;
+  }
+  return removed;
+}
 function finalEvents(ctx, report, residue, omissions) {
   const response = report.response;
   const events = object(response) && Array.isArray(response.events) ? response.events : [];
@@ -64,8 +111,7 @@ function finalEvents(ctx, report, residue, omissions) {
   function save(index, type, position, value) { residue.push({ event_index: index, event_type: type, position, value }); }
   function extras(index, type, value, allowed, prefix) {
     for (const key of Object.keys(value)) if (allowed.indexOf(key) === -1) {
-      if (key === 'obfuscation' && prefix === 'data') omissions.obfuscation++;
-      else save(index, type, prefix + '.' + key, value[key]);
+      save(index, type, prefix + '.' + key, value[key]);
     }
   }
   function members(index, type, partial, target, prefix, skeleton) {
@@ -174,9 +220,9 @@ function finalEvents(ctx, report, residue, omissions) {
 }
 export function normalizeReport(ctx, record) {
   const stripped = stripEncrypted(record);
-  const residue = [], omissions = { lifecycle: 0, obfuscation: 0 };
+  const residue = [], omissions = { lifecycle: 0, obfuscation: stripResponsesObfuscation(ctx, stripped.report) };
   const response = finalEvents(ctx, stripped.report, residue, omissions);
-  if (response.mode !== 'final_snapshot') { residue.length = 0; omissions.lifecycle = 0; omissions.obfuscation = 0; }
+  if (response.mode !== 'final_snapshot') { residue.length = 0; omissions.lifecycle = 0; }
   return { report: stripped.report, capture: {
     profile: 'readable-v1', original_report_bytes: stripped.originalBytes,
     encrypted_content: { removed_fields: stripped.fields, removed_value_json_bytes: stripped.removedBytes }, response, lifecycle_residue: residue, lifecycle_omissions: omissions,
@@ -284,8 +330,32 @@ function reportFailure(phase, error, status) {
   }
 }
 
+// A null result means the saved list is malformed. Check every entry even after a match.
+function reportIdMatch(ids, id) {
+  if (ids === undefined) return false;
+  if (!Array.isArray(ids)) return null;
+  const idText = Number.isSafeInteger(id) && id > 0 ? String(id) : null;
+  let match = false;
+  for (const entry of ids) {
+    if (typeof entry !== 'string' || !/^[1-9][0-9]*$/.test(entry)) return null;
+    if (entry === idText) match = true;
+  }
+  return match;
+}
+
+function shouldReport(config, record) {
+  const mode = config?.reportFilterMode;
+  if (mode === undefined || mode === 'off') return true;
+  if (mode !== 'allowlist' && mode !== 'denylist') return false;
+  const userMatch = reportIdMatch(config.reportUserIds, record.user?.id);
+  const tokenMatch = reportIdMatch(config.reportTokenIds, record.token?.id);
+  if (userMatch === null || tokenMatch === null) return false;
+  return mode === 'allowlist' ? userMatch || tokenMatch : !userMatch && !tokenMatch;
+}
+
 export function report(ctx, record) {
   if (ctx.format === 'embedding') return;
+  if (!shouldReport(ctx.config, record)) return;
   const send = (contentType, body) => utils.fetch({
     url: ctx.config.url,
     method: 'POST',

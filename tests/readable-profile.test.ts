@@ -273,6 +273,23 @@ test('omitted event byte metadata counts post-strip serialized elements without 
     ),
   );
 });
+test('complete Responses snapshots omit delta padding without storing it in residue', () => {
+  const record = fixture();
+  const delta = record.response.events.find(
+    (value) => value.event === 'response.output_text.delta',
+  );
+  Object.assign(delta!.data, { obfuscation: 'random-transport-padding', logprobs: [] });
+
+  const result = normalize(record);
+  expect(result.capture.response.mode).toBe('final_snapshot');
+  expect(result.capture.lifecycle_omissions.obfuscation).toBe(1);
+  expect(JSON.stringify(result)).not.toContain('random-transport-padding');
+  expect(result.capture.lifecycle_residue).toContainEqual(
+    expect.objectContaining({ position: 'data.logprobs', value: [] }),
+  );
+  expect(normalize(record, 'openai').report.response.events).toContainEqual(delta);
+});
+
 test('unknown events and auxiliary wrapper/data fields remain inspectable', () => {
   const record = fixture();
   record.response.events.splice(1, 0, event('response.future', { future: { text: 'unknown' } }));
