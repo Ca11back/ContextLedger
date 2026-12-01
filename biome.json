@@ -11,6 +11,7 @@
       "package.json",
       "tsconfig.json",
       "biome.json",
+      "!!artifacts",
       "!src/routeTree.gen.ts",
       "!scripts/__pycache__"
     ]
