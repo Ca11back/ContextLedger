@@ -190,7 +190,10 @@ export function InteractionCard({
         if (!unique.has(message.id)) unique.set(message.id, message);
     return [...unique.values()].sort((a, b) => a.turnIndex - b.turnIndex || a.order - b.order);
   }, [pages.data, summary.messages]);
-  const hasReply = messages.some((message) => message.kind !== 'user');
+  // A later user supplement must stay after an earlier recorded answer.
+  const firstReply = messages.findIndex((message) => message.kind !== 'user');
+  const split = firstReply < 0 ? messages.length : firstReply;
+  const moreMessages = summary.messageCursor !== null && (!pages.data || pages.hasNextPage);
   const loadMessages = () => {
     if (!messagePagesOpen) setMessagePagesOpen(true);
     else if (!pages.data) void pages.refetch();
@@ -209,31 +212,27 @@ export function InteractionCard({
           </time>
         </h2>
       </header>
-      <div className="interaction-reading">
-        {messages.map((message) => (
-          <InteractionText key={message.id} message={message} />
-        ))}
-        {summary.messageCursor !== null && (!pages.data || pages.hasNextPage) && (
-          <button
-            type="button"
-            className="link small"
-            disabled={pages.isFetching}
-            onClick={loadMessages}
-          >
-            {pages.isFetching
-              ? '正在载入发言…'
-              : pages.isError
-                ? '重试载入发言'
-                : '载入同一交互的更多发言'}
-          </button>
-        )}
-        {!hasReply && (
-          <p className="interaction-no-reply">
-            未见最终答复
-            {summary.failed && <span className="tag danger">最新请求失败</span>}
-          </p>
-        )}
-      </div>
+      {(split > 0 || moreMessages) && (
+        <div className="interaction-reading">
+          {messages.slice(0, split).map((message) => (
+            <InteractionText key={message.id} message={message} />
+          ))}
+          {moreMessages && (
+            <button
+              type="button"
+              className="link small"
+              disabled={pages.isFetching}
+              onClick={loadMessages}
+            >
+              {pages.isFetching
+                ? '正在载入发言…'
+                : pages.isError
+                  ? '重试载入发言'
+                  : '载入同一交互的更多发言'}
+            </button>
+          )}
+        </div>
+      )}
       <details
         className="interaction-process"
         open={processOpen}
@@ -255,6 +254,17 @@ export function InteractionCard({
           />
         )}
       </details>
+      <div className="interaction-reading">
+        {messages.slice(split).map((message) => (
+          <InteractionText key={message.id} message={message} />
+        ))}
+        {firstReply < 0 && (
+          <p className="interaction-no-reply">
+            未见最终答复
+            {summary.failed && <span className="tag danger">最新请求失败</span>}
+          </p>
+        )}
+      </div>
     </article>
   );
 }

@@ -1444,8 +1444,7 @@ dialog.drawer::backdrop {
   font-size: 13px;
 }
 .interaction-process {
-  border-top: 1px solid var(--rule);
-  border-radius: 0 0 13px 13px;
+  border-block: 1px solid var(--rule);
 }
 .interaction-process > summary {
   display: flex;
@@ -1465,8 +1464,8 @@ dialog.drawer::backdrop {
 .interaction-process[open] > summary {
   background: var(--paper);
 }
-.interaction-process[open] {
-  border-radius: 0;
+.interaction-head + .interaction-process {
+  border-block-start: 0;
 }
 .interaction-process[open] > summary > .icon {
   rotate: 180deg;

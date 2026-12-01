@@ -941,7 +941,8 @@ test('a grouped interaction exposes chronological prompts and the final reply wi
     { ...readingMessage, id: 'prompt', kind: 'user', turnIndex: 1, text: '原样保留' },
   ]);
   expect(html.match(/原样保留/g)).toHaveLength(2);
-  expect(html.lastIndexOf('原样保留')).toBeLessThan(html.indexOf('&lt;b&gt;终稿'));
+  expect(html.lastIndexOf('原样保留')).toBeLessThan(html.indexOf('执行过程'));
+  expect(html.indexOf('执行过程')).toBeLessThan(html.indexOf('&lt;b&gt;终稿'));
   expect(html).toContain('最终答复');
   expect(html).toContain('32 条请求');
   expect(html).not.toContain('未见最终答复');

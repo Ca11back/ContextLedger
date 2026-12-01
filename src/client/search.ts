@@ -3,9 +3,6 @@
 // than classic `zod`; `z.catch(...)` is the mini form of `.catch()`.
 import * as z from 'zod/mini';
 
-const statusValues = ['error', 'media'] as const;
-export const kindValues = ['main', 'subagent'] as const;
-
 /** URL values arrive as strings or (JSON-parsed) numbers; compare them as written. */
 const written = z.pipe(z.union([z.string(), z.number()]), z.transform(String));
 
@@ -35,8 +32,7 @@ const fields = z.object({
     z.optional(z.pipe(written, z.string().check(z.trim(), z.minLength(1), z.maxLength(512)))),
     undefined,
   ),
-  status: z.catch(z.optional(z.enum(statusValues)), undefined),
-  kind: z.catch(z.optional(z.enum(kindValues)), undefined),
+  status: z.catch(z.optional(z.literal('error')), undefined),
   from: timestamp,
   to: timestamp,
   /** Conversation list order; absent = most recent first. Not a filter. */
@@ -61,7 +57,7 @@ export const appSearchSchema = z.pipe(
       delete result.to;
     }
     if (result.c === undefined) delete result.t;
-    if (result.tab !== 'requests' && result.status !== 'media') delete result.status;
+    if (result.tab !== 'requests') delete result.status;
     return result;
   }),
 );
@@ -83,9 +79,10 @@ export function hasFilters(search: AppSearch): boolean {
   );
 }
 
-export const requestFilterKeys = ['user', 'token', 'model', 'status', 'from', 'to'] as const;
-export const conversationFilterKeys = [...requestFilterKeys, 'kind', 'title', 'sort'] as const;
-type ListKey = (typeof conversationFilterKeys)[number];
+const commonFilterKeys = ['user', 'token', 'model', 'from', 'to'] as const;
+export const requestFilterKeys = [...commonFilterKeys, 'status'] as const;
+export const conversationFilterKeys = [...commonFilterKeys, 'title', 'sort'] as const;
+type ListKey = (typeof conversationFilterKeys)[number] | (typeof requestFilterKeys)[number];
 
 export function listParams(
   search: AppSearch,
@@ -95,7 +92,6 @@ export function listParams(
   const params = new URLSearchParams();
   for (const key of keys) {
     const value = search[key];
-    if (key === 'status' && keys === conversationFilterKeys && value !== 'media') continue;
     if (value !== undefined) params.set(key, String(value));
   }
   if (cursor) params.set('cursor', cursor);

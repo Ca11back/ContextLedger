@@ -1231,9 +1231,7 @@ test('declared reset markers, branch metadata and direct subagent lists remain d
   expect(
     relations(store, a.conversation, new URLSearchParams(), 'subagents').rows[0]!.agentName,
   ).toBe('worker');
-  expect(
-    conversations(store, new URLSearchParams({ kind: 'subagent' })).rows.map((r) => r.id),
-  ).toEqual([child.conversation]);
+  error(() => conversations(store, new URLSearchParams({ kind: 'subagent' })), 400);
   expect(collect(store, a.conversation, reset.turn).all[0]).toEqual({
     type: 'reset',
     turnIndex: reset.turn,
@@ -1372,7 +1370,7 @@ test('upload projection preserves all active states while bounding maximal escap
   expect(result.uploads.every((row) => row.hint_verified === false)).toBe(true);
 });
 
-test('status filters expose actual failures and media, and request rows retain nullable charges', async () => {
+test('status filters expose actual failures, and request rows retain nullable charges', async () => {
   const store = fixture();
   const media = envelope([
     {
@@ -1390,13 +1388,10 @@ test('status filters expose actual failures and media, and request rows retain n
   (partial.report.response as Record<string, unknown>).truncated = true;
   const p = await insert(store, partial);
   expect(
-    conversations(store, new URLSearchParams({ status: 'media' })).rows.map((r) => r.id),
-  ).toEqual([m.conversation]);
-  expect(
     conversations(store, new URLSearchParams({ status: 'error' })).rows.map((r) => r.id),
   ).toEqual([e.conversation]);
   expect(requestDetail(store, p.id)).toMatchObject({ failed: false, truncated: true });
-  for (const status of ['complete', 'partial']) {
+  for (const status of ['complete', 'partial', 'media']) {
     error(() => conversations(store, new URLSearchParams({ status })), 400);
     error(() => requests(store, new URLSearchParams({ status })), 400);
   }
@@ -1412,7 +1407,9 @@ test('status filters expose actual failures and media, and request rows retain n
   ).rows;
   expect(errorRows.map((r) => r.recordId)).toEqual([e.id]);
   expect(errorRows[0]!.charge).toBeNull();
-  expect(requests(store, new URLSearchParams({ status: 'media' })).rows[0]!.charge).toBe(0);
+  expect(
+    requests(store, new URLSearchParams()).rows.find((row) => row.recordId === m.id)?.charge,
+  ).toBe(0);
 });
 
 test('turn summaries expose stored protocol stop reasons without restoring evidence', async () => {

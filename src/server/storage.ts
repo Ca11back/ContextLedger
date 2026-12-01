@@ -501,7 +501,6 @@ export class Ledger {
       token: 'token_label',
       outcome: 'outcome',
       truncated: 'truncated',
-      media: 'media',
     };
     for (const [key, column] of Object.entries(allowed))
       if (params.get(key)) {
