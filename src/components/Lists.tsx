@@ -17,6 +17,7 @@ import { EmptyState, ErrorState, Loading } from './Feedback';
 
 type Navigate = (next: AppSearch) => void;
 
+const kindLabels = { main: '主会话', subagent: '子代理' } as const;
 const fieldLabels = { user: '用户', token: '令牌', model: '模型' } as const;
 const filterFields = ['user', 'token', 'model'] as const;
 
@@ -138,6 +139,15 @@ function FilterBar({
           </fieldset>
         )}
         <DateFilters search={search} go={go} />
+        {conversations &&
+          (['main', 'subagent'] as const).map((kind) => (
+            <Chip
+              key={kind}
+              on={search.kind === kind}
+              label={kindLabels[kind]}
+              onClick={() => go({ ...search, kind: search.kind === kind ? undefined : kind })}
+            />
+          ))}
         {!conversations && (
           <Chip
             on={search.status === 'error'}

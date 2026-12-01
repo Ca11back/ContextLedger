@@ -251,14 +251,16 @@ function filters(params: URLSearchParams, conversation: boolean) {
   const where: string[] = [];
   const args: Args = [];
   const scope: string[] = [];
-  if (params.has('kind')) bad();
-  for (const key of ['request', 'user', 'token', 'model', 'status', 'from', 'to']) {
+  for (const key of ['request', 'user', 'token', 'model', 'status', 'kind', 'from', 'to']) {
     const value = params.get(key);
     if (value === null) continue;
     if (value.length === 0 || value.length > 512) bad();
     if (key === 'request' && conversation) bad();
     scope.push(key, value);
-    if (key === 'from' || key === 'to') {
+    if (key === 'kind') {
+      if (!conversation || !['main', 'subagent', 'all'].includes(value)) bad();
+      if (value !== 'all') where.push(`t.subagent_of IS ${value === 'main' ? '' : 'NOT '}NULL`);
+    } else if (key === 'from' || key === 'to') {
       const number = integer(value, 0);
       where.push(
         `${conversation ? (key === 'from' ? 'c.last_at' : 'c.first_at') : 'r.received_at'} ${key === 'from' ? '>=' : '<='} ?`,

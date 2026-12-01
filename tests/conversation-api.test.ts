@@ -1231,7 +1231,12 @@ test('declared reset markers, branch metadata and direct subagent lists remain d
   expect(
     relations(store, a.conversation, new URLSearchParams(), 'subagents').rows[0]!.agentName,
   ).toBe('worker');
-  error(() => conversations(store, new URLSearchParams({ kind: 'subagent' })), 400);
+  expect(
+    conversations(store, new URLSearchParams({ kind: 'subagent' })).rows.map((r) => r.id),
+  ).toEqual([child.conversation]);
+  expect(conversations(store, new URLSearchParams({ kind: 'main' })).rows.map((r) => r.id)).toEqual(
+    [a.conversation],
+  );
   expect(collect(store, a.conversation, reset.turn).all[0]).toEqual({
     type: 'reset',
     turnIndex: reset.turn,

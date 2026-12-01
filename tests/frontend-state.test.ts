@@ -41,10 +41,11 @@ test('URL state keeps conversation, turn and filters and rejects unsafe values',
     t: 7,
     user: 'alice / 中文',
     status: 'error',
+    kind: 'subagent',
     from: 100,
     to: 200,
   });
-  expect(validateAppSearch({ tab: 'requests', status: 'media', kind: 'main' })).toEqual({
+  expect(validateAppSearch({ tab: 'requests', status: 'media' })).toEqual({
     tab: 'requests',
   });
   expect(validateAppSearch({ t: '3' })).toEqual({});
@@ -88,7 +89,7 @@ test('list parameters carry only the filters each list supports', () => {
     title: ' 测试 100% ',
   });
   const conversations = listParams(search, 'cur', conversationFilterKeys);
-  expect(conversations.has('kind')).toBe(false);
+  expect(conversations.get('kind')).toBe('main');
   expect(conversations.get('cursor')).toBe('cur');
   expect(conversations.has('c')).toBe(false);
   expect(conversations.has('status')).toBe(false);

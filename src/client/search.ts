@@ -3,6 +3,8 @@
 // than classic `zod`; `z.catch(...)` is the mini form of `.catch()`.
 import * as z from 'zod/mini';
 
+const kindValues = ['main', 'subagent'] as const;
+
 /** URL values arrive as strings or (JSON-parsed) numbers; compare them as written. */
 const written = z.pipe(z.union([z.string(), z.number()]), z.transform(String));
 
@@ -33,6 +35,7 @@ const fields = z.object({
     undefined,
   ),
   status: z.catch(z.optional(z.literal('error')), undefined),
+  kind: z.catch(z.optional(z.enum(kindValues)), undefined),
   from: timestamp,
   to: timestamp,
   /** Conversation list order; absent = most recent first. Not a filter. */
@@ -81,7 +84,7 @@ export function hasFilters(search: AppSearch): boolean {
 
 const commonFilterKeys = ['user', 'token', 'model', 'from', 'to'] as const;
 export const requestFilterKeys = [...commonFilterKeys, 'status'] as const;
-export const conversationFilterKeys = [...commonFilterKeys, 'title', 'sort'] as const;
+export const conversationFilterKeys = [...commonFilterKeys, 'kind', 'title', 'sort'] as const;
 type ListKey = (typeof conversationFilterKeys)[number] | (typeof requestFilterKeys)[number];
 
 export function listParams(
