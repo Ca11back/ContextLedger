@@ -52,6 +52,8 @@ export interface ConversationRow {
   chargeUsd: number | null;
   hasError: boolean;
   forkedFrom: { id: number; turn: number } | null;
+  /** A Codex-declared fork of another captured thread. */
+  forkedFromThread?: { id: number };
   branchCount: number;
   subagentOf: ConversationRef | null;
   agentName: string | null;
@@ -70,13 +72,20 @@ export interface ConversationDetail {
   conversation: ConversationRow;
   /** Null when the source conversation was removed by retention but the link is known. */
   forkedFrom: { id: number; turn: number; title: string | null; removed: boolean } | null;
-  branchesPreview: { atTurn: number; id: number; title: string }[];
+  forkedFromThread?: { id: number; title: string | null; removed: boolean };
+  branchesPreview: { atTurn: number | null; id: number; title: string }[];
   branchCount: number;
   subagentOf: { id: number; title: string | null; removed: boolean } | null;
   subagentsPreview: (ConversationRef & { agentName: string | null })[];
   subagentCount: number;
   /** Highest existing own turn index; null when the conversation has no retained turn. */
   lastTurnIndex: number | null;
+}
+
+export interface ReadingLocation {
+  recordId: number;
+  conversationId: number | null;
+  turnIndex: number | null;
 }
 
 export interface TurnSummary {
@@ -115,15 +124,32 @@ export interface TurnList {
 export interface InteractionMessage {
   id: string;
   turnIndex: number;
+  /** Gateway start time when every retained step in this interaction supplies it. */
+  stepAt?: number;
   /** Order within the same request, with input before output. */
   order: number;
   kind: 'user' | 'assistant' | 'refusal';
   text: string;
   /** The gateway marked the source output as truncated. */
   truncated: boolean;
+  /** Known model stage, independent of capture completeness. */
+  stage?: boolean;
+  /** The reply has observed text without a complete answer. */
+  partial?: boolean;
+  failed?: boolean;
+  source?: { recordId: number; requestId: string };
+  verifiedBy?: { recordId: number; requestId: string };
   media?: { label: string };
   /** Bounded summary text continues at text.length with GET /api/text/:continuation. */
   continuation: string | null;
+}
+
+export function sortInteractionMessages(messages: InteractionMessage[]) {
+  const startsKnown = messages.every(({ stepAt }) => stepAt !== undefined);
+  return messages.sort(
+    (a, b) =>
+      (startsKnown ? a.stepAt! - b.stepAt! : 0) || a.turnIndex - b.turnIndex || a.order - b.order,
+  );
 }
 
 export interface InteractionSummary {
@@ -173,7 +199,7 @@ export type Fragment =
       turnIndex: number;
       side: 'input' | 'output';
       kind: MessageKind;
-      phase?: 'commentary' | 'final_answer';
+      phase?: 'commentary' | 'partial_answer' | 'final_answer';
       role?: string;
       name?: string;
       callId?: string;

@@ -15,6 +15,11 @@ import {
   sourceUserText,
   string,
 } from './common';
+import {
+  observedResponsesOutput,
+  type ResponseOutputSnapshot,
+  responsesTextPart,
+} from './responses-output';
 import type { AnnouncedOutputItem, NormalizedMessage } from './types';
 
 const controls = new Set(['compaction', 'context', 'additional_tools', 'configuration_update']);
@@ -38,6 +43,11 @@ export function responseItem(value: unknown, completed = true): NormalizedMessag
   if (knownTypes.has(type)) {
     normalized.wireItemType = type;
     normalized.itemIdHash = shellId(item);
+  }
+  if (type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
+    const textParts = item.content.map((part) => responsesTextPart(part, completed));
+    if (textParts.every((part) => part !== null)) normalized.responsesTextParts = textParts;
+    normalized.responsesCompletedStatus = item.status === 'completed';
   }
   return normalized;
 }
@@ -68,7 +78,11 @@ function normalizeResponseItem(value: unknown, completed = true): NormalizedMess
     if (role === 'assistant') {
       if (item.phase !== undefined && item.phase !== null)
         normalized.responsePhase =
-          item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : 'unknown';
+          item.phase === 'commentary' ||
+          item.phase === 'partial_answer' ||
+          item.phase === 'final_answer'
+            ? item.phase
+            : 'unknown';
       normalized.refusal = array(item.content).some(
         (part) => object(part).type === 'refusal' && string(object(part).refusal).trim().length > 0,
       );
@@ -155,14 +169,20 @@ export function responses(
   body: Record<string, unknown>,
   final: Record<string, unknown>,
   events: CapturedEvent[],
+  compaction = false,
 ): AdapterResult {
   let selected = final;
-  let completed = Array.isArray(final.output) && final.status === 'completed';
+  const compacted = compaction && final.object === 'response.compaction';
+  let completed = Array.isArray(final.output) && (final.status === 'completed' || compacted);
+  const snapshots: ResponseOutputSnapshot[] = Array.isArray(final.output)
+    ? [{ output: final.output, complete: completed, rank: 55 }]
+    : [];
   let terminal =
-    final.status === 'completed' || final.status === 'incomplete' || final.status === 'failed';
+    final.status === 'completed' ||
+    final.status === 'incomplete' ||
+    final.status === 'failed' ||
+    compacted;
   let incomplete = final.status === 'incomplete';
-  const recovered = new Map<number, NormalizedMessage>();
-  let nextIndex = 0;
   const announced: AnnouncedOutputItem[] = [];
   const announcedIds = new Set<string>();
   const completedIndexes = new Set<number>();
@@ -170,15 +190,31 @@ export function responses(
   let sawAnnouncement = false;
   let recoveryValid = true;
   for (const event of events) {
+    const snapshot = object(event.data.response);
+    const eventComplete =
+      event.type === 'response.completed' &&
+      (snapshot.status === undefined || snapshot.status === 'completed');
+    if (
+      [
+        'response.created',
+        'response.in_progress',
+        'response.completed',
+        'response.incomplete',
+        'response.failed',
+      ].includes(event.type) &&
+      Array.isArray(snapshot.output)
+    )
+      snapshots.push({
+        output: snapshot.output,
+        complete: eventComplete,
+        rank: eventComplete ? 60 : event.type === 'response.in_progress' ? 20 : 30,
+      });
     if (['response.completed', 'response.incomplete', 'response.failed'].includes(event.type)) {
       terminal = true;
-      const snapshot = object(event.data.response);
       if (event.type === 'response.incomplete') incomplete = true;
       if (Object.keys(snapshot).length) selected = snapshot;
-      if (event.type === 'response.completed')
-        completed =
-          Array.isArray(snapshot.output) &&
-          (snapshot.status === undefined || snapshot.status === 'completed');
+      if (Array.isArray(snapshot.output) && event.type === 'response.completed')
+        completed ||= eventComplete;
     }
     if (event.type === 'response.output_item.added') {
       sawAnnouncement = true;
@@ -208,19 +244,17 @@ export function responses(
       const sourceIndex = event.data.output_index;
       const validIndex =
         typeof sourceIndex === 'number' && Number.isSafeInteger(sourceIndex) && sourceIndex >= 0;
-      const index = validIndex ? sourceIndex : nextIndex++;
+      const index = validIndex ? sourceIndex : -1;
       const item = object(event.data.item);
       const normalized = responseItem(
         item,
         item.status !== 'in_progress' && item.status !== 'incomplete',
       );
-      normalized.outputIndex = index;
       if (!validIndex || completedIndexes.has(index)) {
         recoveryValid = false;
         announcementsValid = false;
       }
       completedIndexes.add(index);
-      recovered.set(index, normalized);
       const announcedItem = announced[index];
       if (
         !validIndex ||
@@ -239,15 +273,15 @@ export function responses(
     }
   }
 
-  const output =
-    Array.isArray(selected.output) && (completed || recovered.size === 0)
-      ? selected.output.map((item) =>
-          responseItem(
-            item,
-            object(item).status !== 'in_progress' && object(item).status !== 'incomplete',
-          ),
-        )
-      : [...recovered].sort(([a], [b]) => a - b).map(([, item]) => item);
+  const observed = observedResponsesOutput(snapshots, events);
+  const conflictedOutput = observed.some((item) => item.conflicted);
+  const output = observed.map(({ item, index, complete, textParts, ambiguous, conflicted }) => {
+    const normalized = responseItem(item, complete);
+    normalized.outputIndex = index;
+    normalized.responsesTextParts = textParts;
+    if (ambiguous || conflicted) normalized.prefixKnown = false;
+    return normalized;
+  });
   // A partial body can retain completed items even when no done event was captured.
   // Bind those known results as well; their announcement must not degrade to id-only proof.
   if (announcementsValid && sawAnnouncement)
@@ -278,6 +312,7 @@ export function responses(
   if (!recoveryValid && !completed && output[0]) output[0].prefixKnown = false;
   const validAnnouncements =
     announcementsValid &&
+    !conflictedOutput &&
     sawAnnouncement &&
     announced.length > 0 &&
     Buffer.byteLength(JSON.stringify(announced)) <= 65_536;
@@ -287,11 +322,17 @@ export function responses(
     terminal,
     incomplete,
     // Invalid recovery positions remain readable but cannot establish a prefix.
-    ...(!completed && (!recoveryValid || (terminal && !incomplete)) ? { invalid: true } : {}),
+    ...((!completed && (!recoveryValid || (terminal && !incomplete))) ||
+    conflictedOutput ||
+    output.some((item) => !item.completed)
+      ? { invalid: true }
+      : {}),
     announcedOutput: validAnnouncements ? announced : [],
     announcementsValid: validAnnouncements,
     responseId:
-      string(selected.id) || events.map((e) => string(object(e.data.response).id)).find(Boolean),
+      string(selected.id) ||
+      string(final.id) ||
+      events.map((e) => string(object(e.data.response).id)).find(Boolean),
     stopReason: string(object(selected.incomplete_details).reason) || undefined,
   };
 }

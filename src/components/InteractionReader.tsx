@@ -14,10 +14,11 @@ import { type ReadingStart, scrollToReaderItem, useReadingPosition } from '../cl
 import { type AppSearch, openAt } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
 import { buildTranscript } from '../client/transcript';
-import type {
-  ConversationDetail,
-  InteractionMessage,
-  InteractionSummary,
+import {
+  type ConversationDetail,
+  type InteractionMessage,
+  type InteractionSummary,
+  sortInteractionMessages,
 } from '../conversation-contracts';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
@@ -34,14 +35,22 @@ const messageLabels = {
   refusal: '拒绝回答',
 };
 
-function InteractionText({ message }: { message: InteractionMessage }) {
+function InteractionText({ message, openRaw }: { message: InteractionMessage; openRaw: OpenRaw }) {
   const client = useQueryClient();
-  const [reading, setReading] = useState<Pick<InteractionMessage, 'text' | 'continuation'> | null>(
-    null,
-  );
+  const [reading, setReading] = useState<{
+    initial: string | null;
+    text: string;
+    continuation: string | null;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const { text, continuation } = reading ?? message;
+  const { text, continuation } = reading?.initial === message.continuation ? reading : message;
+  const { source, verifiedBy } = message;
+  const label = message.stage
+    ? '阶段性答复'
+    : message.partial && message.kind === 'assistant'
+      ? '已收到的答复'
+      : messageLabels[message.kind];
 
   const loadText = async () => {
     if (!continuation || loading) return;
@@ -51,7 +60,11 @@ function InteractionText({ message }: { message: InteractionMessage }) {
       const chunk = await client.fetchQuery(textQuery(continuation));
       if (chunk.offset !== text.length || chunk.continuation === continuation)
         throw new Error('正文位置已变化，请重新打开会话。');
-      setReading({ text: text + chunk.text, continuation: chunk.continuation });
+      setReading({
+        initial: message.continuation,
+        text: text + chunk.text,
+        continuation: chunk.continuation,
+      });
     } catch (error) {
       setError(error instanceof Error ? error.message : '读取失败');
     } finally {
@@ -61,7 +74,7 @@ function InteractionText({ message }: { message: InteractionMessage }) {
 
   return (
     <div className={`interaction-message interaction-message-${message.kind}`}>
-      <h3 className="who">{messageLabels[message.kind]}</h3>
+      <h3 className="who">{label}</h3>
       {message.media && <MaskedMedia label={message.media.label} />}
       {text && <div className="text">{text}</div>}
       {continuation && (
@@ -79,7 +92,41 @@ function InteractionText({ message }: { message: InteractionMessage }) {
           {error}
         </p>
       )}
-      {message.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
+      {verifiedBy ? (
+        <p className="note">正文已由后续请求中的同一条消息核验。</p>
+      ) : message.truncated ? (
+        <p className="note">网关只记录了这次回复的一部分。</p>
+      ) : message.partial ? (
+        <p className="note">仅显示已收到的正文，完整内容未能核验。</p>
+      ) : null}
+      {message.failed && <p className="note">原请求失败。</p>}
+      {source && (
+        <div className="note">
+          <button
+            type="button"
+            className="link small"
+            aria-label={source.requestId ? `查看原请求 ${source.requestId}` : '查看原请求'}
+            onClick={() => openRaw(source.recordId, source.requestId)}
+          >
+            查看原请求
+          </button>
+          {verifiedBy && (
+            <>
+              {' · '}
+              <button
+                type="button"
+                className="link small"
+                aria-label={
+                  verifiedBy.requestId ? `查看补证请求 ${verifiedBy.requestId}` : '查看补证请求'
+                }
+                onClick={() => openRaw(verifiedBy.recordId, verifiedBy.requestId)}
+              >
+                查看补证请求
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -188,7 +235,7 @@ export function InteractionCard({
     for (const page of pages.data?.pages ?? [])
       for (const message of page.messages)
         if (!unique.has(message.id)) unique.set(message.id, message);
-    return [...unique.values()].sort((a, b) => a.turnIndex - b.turnIndex || a.order - b.order);
+    return sortInteractionMessages([...unique.values()]);
   }, [pages.data, summary.messages]);
   // A later user supplement must stay after an earlier recorded answer.
   const firstReply = messages.findIndex((message) => message.kind !== 'user');
@@ -215,7 +262,7 @@ export function InteractionCard({
       {(split > 0 || moreMessages) && (
         <div className="interaction-reading">
           {messages.slice(0, split).map((message) => (
-            <InteractionText key={message.id} message={message} />
+            <InteractionText key={message.id} message={message} openRaw={openRaw} />
           ))}
           {moreMessages && (
             <button
@@ -256,12 +303,17 @@ export function InteractionCard({
       </details>
       <div className="interaction-reading">
         {messages.slice(split).map((message) => (
-          <InteractionText key={message.id} message={message} />
+          <InteractionText key={message.id} message={message} openRaw={openRaw} />
         ))}
         {firstReply < 0 && (
           <p className="interaction-no-reply">
             未见最终答复
             {summary.failed && <span className="tag danger">最新请求失败</span>}
+          </p>
+        )}
+        {firstReply >= 0 && summary.failed && !messages.some((message) => message.failed) && (
+          <p className="interaction-no-reply">
+            <span className="tag danger">最新请求失败</span>
           </p>
         )}
       </div>
@@ -431,8 +483,10 @@ export function InteractionTranscript({
 
   const branches = useMemo(() => {
     const map: Branches = new Map();
-    for (const branch of detail.branchesPreview)
-      map.set(branch.atTurn, [...(map.get(branch.atTurn) ?? []), branch]);
+    for (const branch of detail.branchesPreview) {
+      if (branch.atTurn !== null)
+        map.set(branch.atTurn, [...(map.get(branch.atTurn) ?? []), branch]);
+    }
     return map;
   }, [detail.branchesPreview]);
   const interactions = query.data?.pages.flatMap((page) => page.interactions) ?? [];

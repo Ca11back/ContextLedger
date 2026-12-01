@@ -54,6 +54,8 @@ function ConversationMetadata({
   search: AppSearch;
 }) {
   const c = detail.conversation;
+  const threadFork = detail.forkedFromThread;
+  const declaredBranches = detail.branchesPreview.filter((branch) => branch.atTurn === null);
   const rate = hitRate(c.cacheReadTokens, c.inputTotalTokens);
   const totalCost = cost(c.charge, c.chargeUsd);
   return (
@@ -141,6 +143,48 @@ function ConversationMetadata({
             </Link>{' '}
             的请求步骤 {detail.forkedFrom.turn} 分出。
           </span>
+        </p>
+      )}
+      {threadFork && (
+        <p className="banner">
+          <Icon name="fork" />
+          <span>
+            {threadFork.removed ? (
+              '来源会话已被容量清理删除'
+            ) : (
+              <>
+                从{' '}
+                <Link
+                  to="/"
+                  activeOptions={{ exact: true }}
+                  search={openAt(search, threadFork.id)}
+                  className="link"
+                >
+                  会话 #{threadFork.id}「{threadFork.title ?? '无标题'}」
+                </Link>{' '}
+                分出
+              </>
+            )}
+            （客户端声明）。
+          </span>
+        </p>
+      )}
+      {declaredBranches.length > 0 && (
+        <p className="agents">
+          客户端声明的分支：
+          {declaredBranches.map((branch, index) => (
+            <span key={branch.id}>
+              {index > 0 && '、'}
+              <Link
+                to="/"
+                activeOptions={{ exact: true }}
+                search={openAt(search, branch.id)}
+                className="link"
+              >
+                {branch.title || `会话 #${branch.id}`}
+              </Link>
+            </span>
+          ))}
         </p>
       )}
       {detail.subagentCount > 0 && detail.subagentsPreview.length > 0 && (
@@ -444,11 +488,7 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
             </Link>
           </p>
         ) : (
-          row && (
-            <p className="note">
-              这条请求不是对话格式（例如搜索、图片或音频），不属于任何会话，只能查看原始数据。
-            </p>
-          )
+          row && <p className="note">这条请求未归入会话，可在下方查看原始数据。</p>
         )}
       </section>
       <div className="thread">

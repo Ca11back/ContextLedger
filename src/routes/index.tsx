@@ -1,14 +1,15 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CatchBoundary,
   createFileRoute,
   type ErrorComponentProps,
+  Navigate,
   useRouter,
 } from '@tanstack/react-router';
 import { useCallback, useState } from 'react';
-import { conversationsQuery, requestsQuery } from '../client/queries';
-import { type AppSearch, appSearchSchema, validateAppSearch } from '../client/search';
-import { CaughtError, EmptyState } from '../components/Feedback';
+import { conversationsQuery, readingLocationQuery, requestsQuery } from '../client/queries';
+import { type AppSearch, appSearchSchema, openAt, validateAppSearch } from '../client/search';
+import { CaughtError, EmptyState, Loading } from '../components/Feedback';
 import { ConversationList, RequestList } from '../components/Lists';
 import { ConversationReader, RequestReader } from '../components/Reader';
 import { TopBar } from '../components/TopBar';
@@ -43,6 +44,27 @@ function ReaderError({ error, reset }: ErrorComponentProps) {
       <CaughtError title="阅读区出错了，左侧列表仍可使用" error={error} reset={reset} />
     </div>
   );
+}
+
+function LocatedConversationReader({ id, search }: { id: number; search: AppSearch }) {
+  const location = useQuery(readingLocationQuery(id, search.t));
+  if (location.isPending) return <Loading label="正在定位会话…" />;
+  if (location.data) {
+    const { conversationId, turnIndex, recordId } = location.data;
+    const turn = turnIndex ?? undefined;
+    if (conversationId === null) {
+      return (
+        <Navigate
+          to="/"
+          replace
+          search={{ ...search, tab: 'requests', c: undefined, t: undefined, r: recordId }}
+        />
+      );
+    }
+    if (conversationId !== id || turn !== search.t)
+      return <Navigate to="/" replace search={openAt(search, conversationId, turn)} />;
+  }
+  return <ConversationReader id={id} search={search} />;
 }
 
 function App() {
@@ -80,7 +102,7 @@ function App() {
         <main className="reader">
           <CatchBoundary getResetKey={() => `${search.c}:${search.r}`} errorComponent={ReaderError}>
             {search.c !== undefined ? (
-              <ConversationReader
+              <LocatedConversationReader
                 key={`${search.c}:${readerVersion}`}
                 id={search.c}
                 search={search}

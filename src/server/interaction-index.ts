@@ -1,15 +1,29 @@
 import type { Database } from 'bun:sqlite';
 import type { Envelope } from '../contracts';
+import { hash } from './codec';
 import { LedgerError } from './errors';
 import { normalizeEnvelope, trailingToolResultsStart } from './normalize';
 import type { NormalizedMessage, NormalizedRequest } from './normalize/types';
+import {
+  interactionPreview,
+  protocolAnswerStart,
+  readingPreviewLimit,
+  replyReading,
+} from './reply-reading';
+import {
+  indexReplyReplay,
+  installReplyReplaySchema,
+  removeReplyReplay,
+  replyReplayProjectionCost,
+  replyReplayTables,
+} from './reply-replay';
 
 export const interactionTables = [
   'interaction_groups',
   'interaction_steps',
   'interaction_messages',
+  ...replyReplayTables,
 ];
-const previewLimit = 2048;
 const backfillBatch = 16;
 
 export function installInteractionSchema(db: Database) {
@@ -38,29 +52,7 @@ export function installInteractionSchema(db: Database) {
       DELETE FROM interaction_groups WHERE id=OLD.group_id;
     END;
   `);
-}
-
-type ReadingKind = 'prompt' | 'answer' | 'refusal';
-export interface InteractionPreview {
-  text: string;
-  truncated: boolean;
-  media?: { label: string };
-}
-
-export function interactionText(message: NormalizedMessage): string {
-  return message.kind === 'media' ? '' : message.readerText.join('\n');
-}
-
-function preview(message: NormalizedMessage): InteractionPreview {
-  const text = interactionText(message);
-  const truncated = text.length > previewLimit;
-  const end =
-    truncated && /[\uD800-\uDBFF]/.test(text[previewLimit - 1]!) ? previewLimit - 1 : previewLimit;
-  return {
-    text: text.slice(0, end),
-    truncated,
-    ...(message.media && { media: message.media }),
-  };
+  installReplyReplaySchema(db);
 }
 
 function prompt(message: NormalizedMessage): boolean {
@@ -70,49 +62,6 @@ function prompt(message: NormalizedMessage): boolean {
   );
 }
 
-function replyKind(message: NormalizedMessage, ordinaryAnswer: boolean): ReadingKind | null {
-  if (
-    !message.completed ||
-    message.responsePhase === 'commentary' ||
-    message.responsePhase === 'unknown' ||
-    !message.readerText.some((text) => text.trim().length > 0)
-  )
-    return null;
-  if (message.kind === 'refusal' || (message.kind === 'assistant' && message.refusal))
-    return 'refusal';
-  return message.kind === 'assistant' &&
-    (message.responsePhase === 'final_answer' || ordinaryAnswer)
-    ? 'answer'
-    : null;
-}
-
-function ordinaryAnswerStart(normalized: NormalizedRequest): number {
-  const { output, protocol, stopReason, completeness } = normalized;
-  if (
-    completeness !== 'complete' ||
-    output.some((message) => message.responsePhase !== undefined) ||
-    ['tool_use', 'tool_calls', 'function_call', 'pause_turn'].includes(stopReason ?? '')
-  )
-    return output.length;
-  if (!output.some((message) => message.kind === 'tool_call')) return 0;
-  if (protocol !== 'claude' || stopReason !== 'end_turn') return output.length;
-
-  // Claude can finish server-side calls within the same assistant response.
-  const pending = new Set<string>();
-  let start = 0;
-  for (const message of output) {
-    const { kind, serverToolId } = message;
-    if (kind === 'tool_call') {
-      if (!serverToolId || pending.has(serverToolId)) return output.length;
-      pending.add(serverToolId);
-    } else if (kind === 'tool_result') {
-      if (!serverToolId || !pending.delete(serverToolId)) return output.length;
-      start = message.index + 1;
-    }
-  }
-  return pending.size === 0 ? start : output.length;
-}
-
 /** Reserve pessimistically before the exact anti-replay boundary is known. */
 export function interactionProjectionCost(normalized: NormalizedRequest): number {
   if (!normalized.chat) return 0;
@@ -120,13 +69,13 @@ export function interactionProjectionCost(normalized: NormalizedRequest): number
   const estimate = (message: NormalizedMessage) => {
     const textLength = message.readerText.reduce((sum, text) => sum + text.length + 1, 0);
     // A control character may take six UTF-8 bytes in JSON.
-    bytes += 256 + Math.min(textLength, previewLimit) * 6;
+    bytes += 256 + Math.min(textLength, readingPreviewLimit) * 6;
   };
   for (const message of normalized.input) if (prompt(message)) estimate(message);
-  const answerStart = ordinaryAnswerStart(normalized);
+  const answerStart = protocolAnswerStart(normalized);
   for (const message of normalized.output)
-    if (replyKind(message, message.index >= answerStart)) estimate(message);
-  return bytes;
+    if (replyReading(normalized, message, message.index >= answerStart)) estimate(message);
+  return bytes + replyReplayProjectionCost(normalized);
 }
 
 function latestPromptRun(input: readonly NormalizedMessage[]): number {
@@ -154,7 +103,14 @@ interface InteractionRequest {
 }
 
 export class InteractionIndex {
-  constructor(readonly db: Database) {}
+  constructor(
+    readonly db: Database,
+    readonly restore: (id: number) => Uint8Array,
+  ) {}
+
+  remove(id: number) {
+    removeReplyReplay(this.db, id, this.restore);
+  }
 
   /** Caller owns the root transaction. Use the resolved membership and parent coverage. */
   insert(request: InteractionRequest, normalized: NormalizedRequest) {
@@ -201,22 +157,34 @@ export class InteractionIndex {
     this.db
       .query('INSERT INTO interaction_steps VALUES(?,?,?,?)')
       .run(id, groupId, conversationId, turn);
+    indexReplyReplay(this.db, id, normalized, this.restore);
+    if (normalized.codexCompaction) return;
     const insert = this.db.query('INSERT INTO interaction_messages VALUES(?,?,?,?,?,?)');
-    const write = (message: NormalizedMessage, kind: ReadingKind) =>
+    const write = (message: NormalizedMessage, reading: ReturnType<typeof replyReading>) =>
       insert.run(
         id,
         message.side,
         message.index,
-        kind,
-        JSON.stringify(preview(message)),
-        kind === 'refusal' || message.responsePhase === 'final_answer' ? 1 : 0,
+        reading?.kind ?? 'prompt',
+        JSON.stringify({
+          ...interactionPreview(message),
+          ...(message.side === 'input' &&
+            normalized.identity?.turnKey &&
+            message.itemIdHash &&
+            message.wireItemType === 'message' && {
+              inputKey: hash(message.itemIdHash + message.itemHash),
+            }),
+          ...(reading?.partial && { partial: true }),
+          ...(reading?.stage && { stage: true }),
+        }),
+        reading?.explicit ? 1 : 0,
       );
     for (const message of normalized.input.slice(boundary))
-      if (prompt(message)) write(message, 'prompt');
-    const answerStart = ordinaryAnswerStart(normalized);
+      if (prompt(message)) write(message, null);
+    const answerStart = protocolAnswerStart(normalized);
     for (const message of normalized.output) {
-      const kind = replyKind(message, message.index >= answerStart);
-      if (kind) write(message, kind);
+      const reading = replyReading(normalized, message, message.index >= answerStart);
+      if (reading) write(message, reading);
     }
   }
 }
@@ -263,7 +231,7 @@ export function assertInteractions(db: Database) {
 /** Reuse completed steps on restart. Each batch publishes step and positions together. */
 export function backfillInteractions(db: Database, restore: (id: number) => Uint8Array) {
   installInteractionSchema(db);
-  const index = new InteractionIndex(db);
+  const index = new InteractionIndex(db, restore);
   const decode = new TextDecoder('utf-8', { fatal: true });
   const select = db.query<InteractionRequest, [number, number, number]>(
     `SELECT r.id,r.conversation_id,r.turn_index,r.parent_id,r.parent_coverage,r.retry_of

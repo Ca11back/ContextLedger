@@ -347,6 +347,9 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
                   {row.forkedFrom && (
                     <span className="tag lineage">分自会话 #{row.forkedFrom.id}</span>
                   )}
+                  {row.forkedFromThread && (
+                    <span className="tag lineage">客户端声明分自 #{row.forkedFromThread.id}</span>
+                  )}
                   {row.branchCount > 0 && (
                     <span className="tag lineage">{row.branchCount} 个分支</span>
                   )}

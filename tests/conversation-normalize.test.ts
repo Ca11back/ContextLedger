@@ -129,6 +129,187 @@ test('Responses recovers only done items in source order; deltas alone never sup
   expect(onlyDelta.evidenceChain).toBeNull();
 });
 
+test('Responses reads interleaved, numbered text and refusal events without double counting', () => {
+  const itemId = 'message-partial';
+  const address = { item_id: itemId, output_index: 0 };
+  const delta = (sequence_number: number, delta: string, content_index = 0) =>
+    event('response.output_text.delta', { ...address, sequence_number, content_index, delta });
+  const rawEvents = [
+    event('response.output_item.added', {
+      output_index: 0,
+      sequence_number: 1,
+      item: {
+        ...responseMessage('Initial '),
+        status: 'in_progress',
+        phase: 'partial_answer',
+        id: itemId,
+      },
+    }),
+    delta(4, 'same'),
+    event('response.refusal.delta', {
+      ...address,
+      sequence_number: 5,
+      content_index: 1,
+      delta: 'Refusal text',
+    }),
+    delta(3, 'same'),
+    delta(4, 'same'),
+    event('response.output_text.done', {
+      ...address,
+      sequence_number: 6,
+      content_index: 0,
+      text: 'Initial samesame',
+    }),
+    event('response.content_part.done', {
+      ...address,
+      sequence_number: 7,
+      content_index: 0,
+      part: { type: 'output_text', text: 'Initial samesame' },
+    }),
+    event('response.output_text.delta', {
+      output_index: 0,
+      item_id: 'conflicting-id',
+      content_index: 0,
+      delta: 'different item',
+    }),
+  ];
+  const result = normalize('openai_responses', { input: [user] }, { events: rawEvents });
+  expect(result.output).toHaveLength(1);
+  expect(result.output[0]).toMatchObject({
+    completed: false,
+    responsePhase: 'partial_answer',
+    readerText: ['Initial samesame', 'Refusal text'],
+    refusal: true,
+  });
+  expect(result.output[0]!.responsesTextParts).toBeUndefined();
+  expect(result.evidence).toEqual([]);
+  const withoutDone = normalize('openai_responses', {}, { events: rawEvents.slice(0, 5) });
+  expect(withoutDone.output[0]).toMatchObject({
+    readerText: ['Initial samesame', 'Refusal text'],
+    responsesTextParts: [
+      { kind: 'text', text: 'Initial samesame', complete: false },
+      { kind: 'refusal', text: 'Refusal text', complete: false },
+    ],
+  });
+});
+
+test('Responses preserves actual text from id-only and position-only streams without inventing completion', () => {
+  const response = {
+    events: [
+      event('response.output_text.delta', { content_index: 0, item_id: 'alone', delta: 'From id' }),
+      event('response.output_text.delta', {
+        content_index: 0,
+        output_index: 0,
+        delta: 'From position',
+      }),
+      event('response.output_text.delta', {
+        content_index: 1,
+        item_id: 'alone',
+        delta: 'Later part',
+      }),
+      event('response.output_text.delta', {
+        content_index: 0,
+        delta: 'Not associated with an item',
+      }),
+    ],
+  };
+  const result = normalize('openai_responses', { input: [user] }, response);
+  expect(result.output.map(({ readerText }) => readerText)).toEqual([
+    ['From position'],
+    ['From id', 'Later part'],
+  ]);
+  expect(result.evidenceChain).toBeNull();
+});
+
+test('Responses can combine an in-progress snapshot with a later item terminal and preserve unknown parts', () => {
+  const shell = { ...responseMessage('seen in progress'), status: 'in_progress' };
+  const result = normalize(
+    'openai_responses',
+    { input: [user] },
+    {
+      stream: true,
+      events: [
+        event('response.in_progress', { response: { id: 'response-id', output: [shell] } }),
+        event('response.output_item.done', {
+          output_index: 0,
+          item: {
+            ...responseMessage('seen in progress and completed'),
+            content: [
+              { type: 'output_text', text: 'seen in progress and completed' },
+              { type: 'future_type', description: 'preserve evidence' },
+            ],
+          },
+        }),
+        event('response.completed', { response: { id: 'response-id' } }),
+      ],
+    },
+  );
+  expect(result.output).toHaveLength(1);
+  expect(result.output[0]).toMatchObject({
+    completed: true,
+    readerText: ['seen in progress and completed'],
+    prefixKnown: false,
+  });
+  expect(result.output[0]!.parts[1]!.text).toContain('preserve evidence');
+  expect(result.evidenceChain).toBeNull();
+});
+
+test('conflicting terminal snapshots stay readable but cannot establish a Responses prefix parent', () => {
+  const result = normalize(
+    'openai_responses',
+    { input: [user] },
+    {
+      ...responseFinal([responseMessage('Captured earlier')]),
+      events: [
+        event('response.completed', {
+          response: {
+            status: 'completed',
+            output: [responseMessage('Captured earlier then extended')],
+          },
+        }),
+      ],
+    },
+  );
+  expect(result.output[0]!.readerText).toEqual(['Captured earlier then extended']);
+  expect(result.completeness).toBe('partial');
+  expect(result.evidenceChain).toBeNull();
+});
+
+test('conflicting Responses deltas also disable item-ID continuation evidence', () => {
+  const final = responseMessage('Terminal snapshot');
+  const result = normalize(
+    'openai_responses',
+    {
+      input: [user],
+      client_metadata: {
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: 'conflict', turn_id: 'turn' }),
+      },
+    },
+    {
+      events: [
+        event('response.output_item.added', {
+          output_index: 0,
+          item: { ...final, status: 'in_progress', content: [] },
+        }),
+        event('response.output_text.delta', {
+          output_index: 0,
+          content_index: 0,
+          item_id: final.id,
+          delta: 'Different observed text',
+        }),
+        event('response.completed', {
+          response: { status: 'completed', output: [final] },
+        }),
+      ],
+    },
+  );
+  expect(result.output[0]!.readerText).toEqual(['Terminal snapshot']);
+  expect(result.completeness).toBe('partial');
+  expect(result.evidenceChain).toBeNull();
+  expect(result.announcementsValid).toBe(false);
+  expect(result.announcedOutput).toEqual([]);
+});
+
 test('unknown, context and empty reasoning cannot supply partial evidence', () => {
   const result = normalize(
     'openai_responses',
@@ -1041,7 +1222,10 @@ test('added-only 42 shape announces full ordered ids without inventing completed
   const bodyBefore = JSON.stringify(events);
   const parent = declaredPartial(events);
   expect(parent.announcementsValid).toBe(true);
-  expect(parent.output).toHaveLength(0);
+  expect(parent.output.map(({ kind, completed }) => ({ kind, completed }))).toEqual([
+    { kind: 'reasoning', completed: false },
+    { kind: 'tool_call', completed: false },
+  ]);
   expect(parent.evidenceChain).toBeNull();
   expect(parent.announcedOutput.map((m) => [m.index, m.type, m.completedHash])).toEqual([
     [0, 'reasoning', undefined],

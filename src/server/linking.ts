@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import type { Envelope } from '../contracts';
 import { object } from '../contracts';
+import { isCodexPrewarm } from './codex-prewarm';
 import {
   dropRetiredReadingColumns,
   InteractionIndex,
@@ -9,6 +10,7 @@ import {
 } from './interaction-index';
 import { normalizeEnvelope } from './normalize';
 import type { AnnouncedOutputItem, NormalizedRequest } from './normalize/types';
+import { purgeConfirmedPrewarms } from './root-deletion';
 import {
   projectSearch,
   type SearchProjection,
@@ -25,7 +27,7 @@ import {
 } from './search-index';
 import { type Statistics, statisticColumns, statistics } from './statistics';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const requestIndexColumns = {
   user_id: 'TEXT',
@@ -56,6 +58,10 @@ export const requestIndexColumns = {
   parent_coverage: 'INTEGER NOT NULL DEFAULT 0',
   client_kind: 'TEXT',
   thread_key: 'TEXT',
+  codex_turn_key: 'TEXT',
+  codex_prewarm: 'INTEGER NOT NULL DEFAULT 0',
+  codex_compaction: 'INTEGER NOT NULL DEFAULT 0',
+  report_started_at: 'INTEGER',
   session_key: 'TEXT',
   parent_thread_key: 'TEXT',
   window_key: 'TEXT',
@@ -105,6 +111,20 @@ CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent_id);
 CREATE INDEX IF NOT EXISTS requests_parent_eligible ON requests(parent_id,continuation_eligible);
 CREATE INDEX IF NOT EXISTS requests_retry ON requests(source,user_id,token_id,protocol,parent_id,thread_key,retry_input_chain,previous_response_id,received_at,id);
 `;
+const forkColumns = {
+  forked_thread_key: 'TEXT',
+  fork_conflict: 'INTEGER NOT NULL DEFAULT 0',
+};
+const readingLocationSchema = `
+CREATE INDEX IF NOT EXISTS threads_fork_origin ON threads(forked_thread_key,thread_key)
+  WHERE forked_thread_key IS NOT NULL AND fork_conflict=0;
+CREATE TABLE IF NOT EXISTS reading_locations (
+  conversation_id INTEGER NOT NULL, turn_index INTEGER NOT NULL,
+  request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+  PRIMARY KEY(conversation_id,turn_index)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS reading_locations_request ON reading_locations(request_id);
+`;
 export function installConversationSchema(db: Database) {
   const existing = new Set(
     (db.query('PRAGMA table_info(requests)').all() as { name: string }[]).map((c) => c.name),
@@ -112,6 +132,16 @@ export function installConversationSchema(db: Database) {
   for (const [column, definition] of Object.entries(requestIndexColumns))
     if (!existing.has(column)) db.exec(`ALTER TABLE requests ADD COLUMN ${column} ${definition}`);
   db.exec(conversationSchema);
+  const threadColumns = new Set(
+    db
+      .query<{ name: string }, []>('PRAGMA table_info(threads)')
+      .all()
+      .map(({ name }) => name),
+  );
+  for (const [column, declaration] of Object.entries(forkColumns))
+    if (!threadColumns.has(column))
+      db.exec(`ALTER TABLE threads ADD COLUMN ${column} ${declaration}`);
+  db.exec(readingLocationSchema);
   const conversationColumns = new Set(
     (db.query('PRAGMA table_info(conversations)').all() as { name: string }[]).map((c) => c.name),
   );
@@ -158,6 +188,8 @@ interface Retry {
   retry_input_chain: string;
   previous_response_id: string | null;
   thread_key: string | null;
+  codex_turn_key: string | null;
+  codex_compaction: number;
 }
 interface Thread {
   thread_key: string;
@@ -185,6 +217,7 @@ export interface IndexMeta {
   rawUsage?: unknown;
   searchProjection?: SearchProjection | null;
   searchEvidence?: SearchToolEvidence;
+  codexPrewarm?: boolean;
 }
 export interface PreparedIndex {
   normalized: NormalizedRequest;
@@ -205,6 +238,33 @@ const parentColumns =
 const numeric = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 const announcementLimit = 65_536;
+/** Shared by live insertion and verified historical normalization. */
+export function projectContinuationEvidence(n: NormalizedRequest) {
+  const announcedJson = n.announcementsValid ? JSON.stringify(n.announcedOutput) : '[]';
+  const announcementsValid =
+    n.announcementsValid &&
+    n.inputEligible &&
+    n.inputCount > 0 &&
+    n.announcedOutput.length > 0 &&
+    n.announcedOutput.length <= 256 &&
+    Buffer.byteLength(announcedJson) <= announcementLimit;
+  return {
+    announcedJson: announcementsValid ? announcedJson : '[]',
+    announcementsValid,
+    continuationEligible: n.previousResponseId
+      ? !n.codexCompaction &&
+        n.completeness !== 'error' &&
+        n.output.some(
+          (m) =>
+            m.completed &&
+            m.evidence &&
+            m.prefixKnown !== false &&
+            (m.kind === 'assistant' || m.kind === 'tool_call') &&
+            m.parts.some((p) => p.text.length > 0),
+        )
+      : n.evidenceChain !== null,
+  };
+}
 function announcementsMatch(parent: Parent, child: NormalizedRequest): number | null {
   if (
     parent.completeness !== 'partial' ||
@@ -258,22 +318,15 @@ export class ConversationIndex {
     const n = normalized;
     let parent: Parent | null = null;
     let parentCoverage = 0;
-    const announcedJson = n.announcementsValid ? JSON.stringify(n.announcedOutput) : '[]';
-    const announcementsValid =
-      n.announcementsValid &&
-      n.inputEligible &&
-      n.inputCount > 0 &&
-      n.announcedOutput.length > 0 &&
-      n.announcedOutput.length <= 256 &&
-      Buffer.byteLength(announcedJson) <= announcementLimit;
-    if (n.chat && n.domain) {
+    const projected = projectContinuationEvidence(n);
+    if (n.chat && n.domain && !meta.codexPrewarm) {
       const domain = [meta.source, n.userId, n.tokenId, n.protocol];
       const scope = n.identity ? ' AND thread_key=?' : '';
       const args = n.identity ? [...domain, n.identity.threadKey] : domain;
       if (n.previousResponseId) {
         const rows = this.db
           .query<Parent, SQLQueryBindings[]>(
-            `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND response_id=? AND completeness!='error' LIMIT 2`,
+            `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND response_id=? AND codex_prewarm=0 AND completeness!='error' LIMIT 2`,
           )
           .all(...args, n.previousResponseId);
         if (rows.length === 1) parent = rows[0];
@@ -294,14 +347,14 @@ export class ConversationIndex {
           const batch = hashes.slice(i, i + 500);
           for (const row of this.db
             .query<Parent, SQLQueryBindings[]>(
-              `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND completeness!='error' AND evidence_chain IN (${batch.map(() => '?').join(',')})`,
+              `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND codex_prewarm=0 AND completeness!='error' AND evidence_chain IN (${batch.map(() => '?').join(',')})`,
             )
             .iterate(...args, ...batch))
             consider(row, row.evidence_count, row.evidence_count);
           if (n.identity) {
             for (const row of this.db
               .query<Parent, SQLQueryBindings[]>(
-                `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND thread_key=? AND completeness='partial' AND announcements_valid=1 AND input_chain IN (${batch.map(() => '?').join(',')})`,
+                `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND thread_key=? AND codex_prewarm=0 AND completeness='partial' AND announcements_valid=1 AND input_chain IN (${batch.map(() => '?').join(',')})`,
               )
               .iterate(...args, ...batch)) {
               const coverage = announcementsMatch(row, n);
@@ -317,14 +370,19 @@ export class ConversationIndex {
     }
     let retry: Retry | null = null;
     // Unanchored undeclared roots must never merge solely on a common prompt.
-    if (n.chat && n.domain && (parent || n.identity || n.previousResponseId)) {
+    if (
+      n.chat &&
+      n.domain &&
+      !meta.codexPrewarm &&
+      (parent || n.identity || n.previousResponseId)
+    ) {
       retry = this.db
         .query<
           Retry,
           SQLQueryBindings[]
-        >(`SELECT id,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key FROM requests
+        >(`SELECT id,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,codex_turn_key,codex_compaction FROM requests
         WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND parent_id IS ? AND thread_key IS ?
-        AND retry_input_chain=? AND previous_response_id IS ? AND conversation_id IS NOT NULL
+        AND retry_input_chain=? AND previous_response_id IS ? AND codex_turn_key IS ? AND codex_compaction=? AND conversation_id IS NOT NULL
         ORDER BY received_at DESC,id DESC LIMIT 1`)
         .get(
           meta.source,
@@ -335,6 +393,8 @@ export class ConversationIndex {
           n.identity?.threadKey ?? null,
           n.retryInputChain,
           n.previousResponseId,
+          n.identity?.turnKey ?? null,
+          n.codexCompaction ? 1 : 0,
         );
     }
     const start = n.previousResponseId ? 0 : parent ? parentCoverage : n.leadingHistoryCount;
@@ -346,19 +406,8 @@ export class ConversationIndex {
       parent,
       retry,
       parentCoverage,
-      announcedJson: announcementsValid ? announcedJson : '[]',
-      announcementsValid,
-      continuationEligible: n.previousResponseId
-        ? n.completeness !== 'error' &&
-          n.output.some(
-            (m) =>
-              m.completed &&
-              m.evidence &&
-              (m.kind === 'assistant' || m.kind === 'tool_call') &&
-              m.parts.some((p) => p.text.length > 0),
-          )
-        : n.evidenceChain !== null,
-      title: title.slice(0, 120),
+      ...projected,
+      title: n.codexCompaction ? '' : title.slice(0, 120),
       inputTokens: numeric(usage.promptTokens),
       outputTokens: numeric(usage.completionTokens),
       charge: numeric(cost.quota),
@@ -409,7 +458,7 @@ export class ConversationIndex {
           },
           [number]
         >(
-          'SELECT id,source,user_id,token_id,protocol,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key FROM requests WHERE id=?',
+          'SELECT id,source,user_id,token_id,protocol,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,codex_turn_key,codex_compaction FROM requests WHERE id=?',
         )
         .get(retry.id);
       if (
@@ -422,6 +471,8 @@ export class ConversationIndex {
         live.thread_key !== (n.identity?.threadKey ?? null) ||
         live.retry_input_chain !== n.retryInputChain ||
         live.previous_response_id !== n.previousResponseId ||
+        live.codex_turn_key !== (n.identity?.turnKey ?? null) ||
+        live.codex_compaction !== (n.codexCompaction ? 1 : 0) ||
         (!parent && !n.identity && !n.previousResponseId)
       )
         retry = null;
@@ -434,14 +485,20 @@ export class ConversationIndex {
           .query<Thread, [string]>('SELECT * FROM threads WHERE thread_key=?')
           .get(n.identity.threadKey)
       : null;
-    if (n.chat) {
-      if (retry) {
+    if (n.chat && !meta.codexPrewarm) {
+      const explicitTurn = Boolean(n.identity?.turnKey);
+      if (explicitTurn && thread) {
+        conversation = this.db
+          .query<Conversation, [number]>('SELECT * FROM conversations WHERE id=?')
+          .get(thread.primary_conversation_id);
+        if (retry?.conversation_id !== conversation?.id) retry = null;
+      } else if (retry && !explicitTurn) {
         conversation = this.db
           .query<Conversation, [number]>('SELECT * FROM conversations WHERE id=?')
           .get(retry.conversation_id);
         if (!conversation) retry = null;
       }
-      if (!conversation && parent) {
+      if (!conversation && parent && !explicitTurn) {
         const branching = !!this.db
           .query('SELECT 1 FROM requests WHERE parent_id=? AND continuation_eligible=1 LIMIT 1')
           .get(parent.id);
@@ -454,11 +511,15 @@ export class ConversationIndex {
         conversation = this.db
           .query<Conversation, [number]>('SELECT * FROM conversations WHERE id=?')
           .get(thread.primary_conversation_id);
-        const previous = this.db
-          .query<{ window_key: string | null }, [number]>(
-            'SELECT window_key FROM requests WHERE conversation_id=? ORDER BY turn_index DESC LIMIT 1',
-          )
-          .get(thread.primary_conversation_id);
+      }
+      if (thread && !parent && !retry) {
+        const previous = conversation
+          ? this.db
+              .query<{ window_key: string | null }, [number]>(
+                'SELECT window_key FROM requests WHERE conversation_id=? ORDER BY turn_index DESC LIMIT 1',
+              )
+              .get(conversation.id)
+          : null;
         reset =
           previous && previous.window_key !== n.identity?.windowKey
             ? 'window_changed'
@@ -487,8 +548,12 @@ export class ConversationIndex {
               identity.subagentKind,
             );
         } else if (
-          thread.session_key !== identity.sessionKey ||
-          thread.parent_thread_key !== identity.parentThreadKey
+          (thread.session_key &&
+            identity.sessionKey &&
+            thread.session_key !== identity.sessionKey) ||
+          (thread.parent_thread_key &&
+            identity.parentThreadKey &&
+            thread.parent_thread_key !== identity.parentThreadKey)
         ) {
           this.detachThread(thread);
           this.db.query('UPDATE threads SET conflict=1 WHERE thread_key=?').run(identity.threadKey);
@@ -498,7 +563,22 @@ export class ConversationIndex {
             )
             .all(identity.threadKey))
             this.detachThread(child);
+        } else if (!thread.conflict) {
+          this.db
+            .query(
+              `UPDATE threads SET session_key=coalesce(session_key,?),parent_thread_key=coalesce(parent_thread_key,?),
+                agent_name=coalesce(agent_name,?),subagent_kind=coalesce(subagent_kind,?) WHERE thread_key=?`,
+            )
+            .run(
+              identity.sessionKey,
+              identity.parentThreadKey,
+              identity.agentName,
+              identity.subagentKind,
+              identity.threadKey,
+            );
         }
+        if (identity.forkedThreadKey)
+          this.observeFork(identity.threadKey, identity.forkedThreadKey);
         this.resolveThread(identity.threadKey);
         // One indexed lookup for previously unknown declared parents; no content re-linking.
         for (const child of this.db
@@ -543,7 +623,7 @@ export class ConversationIndex {
       retry_of: retry?.id ?? null,
       retry_of_turn: retry?.turn_index ?? null,
       superseded: 0,
-      continuation_eligible: prepared.continuationEligible ? 1 : 0,
+      continuation_eligible: !meta.codexPrewarm && prepared.continuationEligible ? 1 : 0,
       last_user_text: n.lastUserText,
       evidence_chain: n.evidenceChain,
       response_id: n.responseId,
@@ -554,6 +634,10 @@ export class ConversationIndex {
       parent_coverage: parent && !n.previousResponseId ? prepared.parentCoverage : 0,
       client_kind: n.identity?.clientKind ?? null,
       thread_key: n.identity?.threadKey ?? null,
+      codex_turn_key: n.identity?.turnKey ?? null,
+      codex_prewarm: meta.codexPrewarm ? 1 : 0,
+      codex_compaction: n.codexCompaction ? 1 : 0,
+      report_started_at: n.identity?.turnKey ? n.startedAt : null,
       session_key: n.identity?.sessionKey ?? null,
       parent_thread_key: n.identity?.parentThreadKey ?? null,
       window_key: n.identity?.windowKey ?? null,
@@ -604,13 +688,14 @@ export class ConversationIndex {
         .query('UPDATE threads SET primary_next_turn=? WHERE primary_conversation_id=?')
         .run(conversation.next_turn + 1, conversation.id);
     }
-    new SearchIndex(this.db).insert(
-      id,
-      n,
-      meta.searchProjection ?? null,
-      meta.searchEvidence ?? { origins: [], parts: [] },
-      parent ? (n.previousResponseId ? 0 : prepared.parentCoverage) : null,
-    );
+    if (!meta.codexPrewarm && !n.codexCompaction)
+      new SearchIndex(this.db).insert(
+        id,
+        n,
+        meta.searchProjection ?? null,
+        meta.searchEvidence ?? { origins: [], parts: [] },
+        parent ? (n.previousResponseId ? 0 : prepared.parentCoverage) : null,
+      );
     return (
       conversation && {
         id,
@@ -622,6 +707,24 @@ export class ConversationIndex {
       }
     );
   }
+  /** A declared fork identifies a thread even when its source turn is unknown. */
+  observeFork(threadKey: string, originKey: string) {
+    const changed = this.db
+      .query(`UPDATE threads SET
+        fork_conflict=thread_key=?2 OR forked_thread_key IS NOT NULL,
+        forked_thread_key=coalesce(forked_thread_key,?2)
+        WHERE thread_key=?1 AND fork_conflict=0 AND forked_thread_key IS NOT ?2`)
+      .run(threadKey, originKey);
+    if (!changed.changes) return;
+    this.db
+      .query(`WITH RECURSIVE ancestors(key) AS (
+        VALUES(?2) UNION
+        SELECT t.forked_thread_key FROM threads t JOIN ancestors a ON a.key=t.thread_key
+        WHERE t.fork_conflict=0 AND t.forked_thread_key IS NOT NULL
+      ) UPDATE threads SET fork_conflict=1 WHERE thread_key IN ancestors
+      AND EXISTS (SELECT 1 FROM ancestors WHERE key=?1)`)
+      .run(threadKey, originKey);
+  }
   private createConversation(
     meta: IndexMeta,
     p: PreparedIndex,
@@ -631,7 +734,12 @@ export class ConversationIndex {
     const inherited = parent
       ? (this.db
           .query<Conversation, [number]>('SELECT * FROM conversations WHERE id=?')
-          .get(parent.conversation_id)?.inherited_turns ?? 0) + parent.turn_index
+          .get(parent.conversation_id)?.inherited_turns ?? 0) +
+        this.db
+          .query<{ n: number }, [number, number]>(
+            'SELECT count(*) AS n FROM requests WHERE conversation_id=? AND turn_index<=?',
+          )
+          .get(parent.conversation_id, parent.turn_index)!.n
       : 0;
     const result = this.db
       .query(
@@ -643,7 +751,9 @@ export class ConversationIndex {
         p.normalized.userId,
         p.normalized.tokenId,
         p.normalized.protocol,
-        parent || p.normalized.previousResponseId ? p.title : p.normalized.title,
+        parent || p.normalized.previousResponseId || p.normalized.codexCompaction
+          ? p.title
+          : p.normalized.title,
         meta.received_at,
         meta.received_at,
         inherited,
@@ -774,6 +884,9 @@ export class ConversationIndex {
           )
           .get(key, key) ||
         this.db
+          .query('SELECT 1 FROM threads WHERE forked_thread_key=? AND fork_conflict=0 LIMIT 1')
+          .get(key) ||
+        this.db
           .query('SELECT 1 FROM conversations WHERE forked_from_conversation=? LIMIT 1')
           .get(thread.primary_conversation_id)
       )
@@ -789,6 +902,7 @@ export class ConversationIndex {
       .query<{ thread_key: string }, []>(`SELECT t.thread_key FROM threads t
       WHERE NOT EXISTS(SELECT 1 FROM conversations c WHERE c.thread_key=t.thread_key)
       AND NOT EXISTS(SELECT 1 FROM threads child WHERE child.parent_thread_key=t.thread_key AND child.thread_key!=t.thread_key AND child.subagent_of IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM threads child WHERE child.forked_thread_key=t.thread_key AND child.fork_conflict=0)
       AND NOT EXISTS(SELECT 1 FROM conversations c WHERE c.forked_from_conversation=t.primary_conversation_id) LIMIT 8`)
       .all();
     for (const row of rows) this.pruneThread(row.thread_key);
@@ -809,6 +923,8 @@ export class ConversationIndex {
           parent_id: number | null;
           retry_input_chain: string | null;
           previous_response_id: string | null;
+          codex_turn_key: string | null;
+          codex_compaction: number;
         },
         [number]
       >('SELECT * FROM requests WHERE id=?')
@@ -818,9 +934,18 @@ export class ConversationIndex {
     // The root is still present here. Explicitly exclude it from end-state/supersession queries.
     this.db
       .query(`UPDATE requests SET superseded=0 WHERE id=(SELECT id FROM requests
-      WHERE conversation_id=? AND parent_id IS ? AND retry_input_chain IS ? AND previous_response_id IS ? AND thread_key IS ? AND id!=?
+      WHERE conversation_id=? AND parent_id IS ? AND retry_input_chain IS ? AND previous_response_id IS ? AND thread_key IS ? AND codex_turn_key IS ? AND codex_compaction=? AND id!=?
       ORDER BY turn_index DESC LIMIT 1)`)
-      .run(cid, row.parent_id, row.retry_input_chain, row.previous_response_id, row.thread_key, id);
+      .run(
+        cid,
+        row.parent_id,
+        row.retry_input_chain,
+        row.previous_response_id,
+        row.thread_key,
+        row.codex_turn_key,
+        row.codex_compaction,
+        id,
+      );
     this.db
       .query(
         `UPDATE conversations SET own_turns=own_turns-1,input_tokens=input_tokens-?,output_tokens=output_tokens-?,known_charge=known_charge-?,unknown_charge=unknown_charge-?,error_turns=error_turns-? WHERE id=?`,
@@ -871,7 +996,7 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
     installConversationSchema(staged);
     installInteractionSchema(staged);
     const index = new ConversationIndex(staged);
-    const reading = new InteractionIndex(staged);
+    const reading = new InteractionIndex(staged, restore);
     for (const row of db
       .query<IndexMeta & { id: number }, []>(
         'SELECT id,received_at,source,model,usage_json,cost_json FROM requests ORDER BY received_at,id',
@@ -885,6 +1010,7 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
       // projections did not allowlist these fields. Keep legacy projections intact.
       const meta: IndexMeta = {
         ...row,
+        codexPrewarm: isCodexPrewarm(envelope),
         searchProjection: projectSearch(envelope, normalized),
         searchEvidence: searchToolEvidence(envelope, normalized),
       };
@@ -910,9 +1036,9 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
       installConversationSchema(db);
       installInteractionSchema(db);
       dropRetiredReadingColumns(db);
-      db.exec(
-        `${searchTables.map((table) => `DELETE FROM ${table};`).join('')} DELETE FROM interaction_groups; DELETE FROM conversation_models; DELETE FROM threads; DELETE FROM conversations;`,
-      );
+      for (const table of [...searchTables, ...interactionTables].reverse())
+        db.exec(`DELETE FROM ${table}`);
+      db.exec('DELETE FROM conversation_models; DELETE FROM threads; DELETE FROM conversations;');
       const cols = Object.keys(requestIndexColumns);
       for (const row of staged
         .query<Record<string, SQLQueryBindings>, []>('SELECT * FROM requests')
@@ -929,6 +1055,7 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
         ...interactionTables,
       ])
         copyRows(staged, db, table);
+      purgeConfirmedPrewarms(db);
       db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     }).immediate();
   } finally {

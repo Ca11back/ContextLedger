@@ -402,3 +402,98 @@ test.each(reportFilterCases)('reporting scope handles %s', (_name, policy, ident
     expect(calls).toEqual({ request: 0, uuid: 0, hash: 0, fetch: 0, log: 0 });
   }
 });
+
+test('Codex prewarm acknowledgements share the same filter at upload and historical read time', async () => {
+  const { isCodexPrewarm } = await import('../src/server/codex-prewarm');
+  const declaration = (kind: string) => ({
+    'x-codex-turn-metadata': JSON.stringify({ thread_id: 'thread', request_kind: kind }),
+  });
+  const body = { input: [], client_metadata: declaration('prewarm') };
+  const completed = { id: 'warm', status: 'completed', output: [], usage: { output_tokens: 0 } };
+  const response = { status: 200, truncated: false, stream: true, body: completed };
+  const event = (type: string, value: object) => ({ event: type, data: { type, ...value } });
+  const raw = {
+    ...response,
+    body: undefined,
+    events: [
+      event('response.created', { response: { ...completed, status: 'in_progress' } }),
+      event('codex.rate_limits', {}),
+      event('response.completed', { response: completed }),
+    ],
+  };
+  const cases: [string, object, object, boolean, string?][] = [
+    ['snapshot without generate', body, { response, cost: { quota: 1 } }, true],
+    ['unprojected stream', body, { response: raw }, true],
+    [
+      'prewarm with original inputs',
+      { ...body, input: ['history'], generate: false },
+      { response },
+      true,
+    ],
+    [
+      'warm reusing caller turn',
+      { ...body, generate: false, client_metadata: declaration('turn') },
+      { response },
+      true,
+    ],
+    [
+      'normal empty continuation',
+      { input: [], previous_response_id: 'warm', client_metadata: declaration('turn') },
+      { response },
+      false,
+    ],
+    ['different frame type', { ...body, type: 'response.append' }, { response }, false],
+    ['explicit generation', { ...body, generate: true }, { response }, false],
+    [
+      'real output',
+      body,
+      { response: { ...response, body: { ...completed, output: [{}] } } },
+      false,
+    ],
+    ['positive completion usage', body, { response, usage: { completionTokens: 1 } }, false],
+    ['truncated', body, { response: { ...response, truncated: true } }, false],
+    ['failed', body, { response, error: { code: 401 } }, false],
+    [
+      'stray event',
+      body,
+      {
+        response: { ...response, events: [event('response.output_text.delta', { delta: 'kept' })] },
+      },
+      false,
+    ],
+    ['invalid metadata', { ...body, client_metadata: {} }, { response }, false],
+    ['no completion proof', body, { response: { ...response, body: undefined } }, false],
+    ['other protocol', body, { response }, false, 'claude'],
+  ];
+  for (const [label, request, rest, skip, format = 'openai_responses'] of cases) {
+    const context = { format, config: { source: 'source', url: 'http://local', token: 'token' } };
+    const report = JSON.parse(JSON.stringify({ request: { body: request }, ...rest }));
+    expect(
+      isCodexPrewarm({ version: 1, upload_id: 'test', source: 'source', context, report }),
+      label,
+    ).toBe(skip);
+    const calls: string[] = [];
+    runInNewContext(code, {
+      TextEncoder,
+      ctx: context,
+      record: report,
+      utils: {
+        uuid: () => {
+          calls.push('uuid');
+          return 'test';
+        },
+        sha256: (value: string) => {
+          calls.push('hash');
+          return hash(value);
+        },
+        fetch: ({ body }: { body: string }) => {
+          calls.push('fetch');
+          const manifest = JSON.parse(body);
+          return { status: 200, body: { ...manifest, state: 'complete', missing_count: 0 } };
+        },
+      },
+    });
+    if (skip) expect(calls, label).toEqual([]);
+    else expect(calls, label).toContain('fetch');
+  }
+});

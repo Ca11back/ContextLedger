@@ -159,9 +159,11 @@ export function Message({
         ? `${kindLabel.other} · ${message.role}`
         : message.kind === 'assistant' && message.phase === 'commentary'
           ? '过程说明'
-          : message.kind === 'assistant' && message.phase === 'final_answer'
-            ? '最终答复'
-            : kindLabel[message.kind];
+          : message.kind === 'assistant' && message.phase === 'partial_answer'
+            ? '阶段性答复'
+            : message.kind === 'assistant' && message.phase === 'final_answer'
+              ? '最终答复'
+              : kindLabel[message.kind];
   return (
     <div className={`msg msg-${message.kind}`}>
       <div className="who">

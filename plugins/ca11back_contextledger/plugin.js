@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.3',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.4',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -353,9 +353,59 @@ function shouldReport(config, record) {
   return mode === 'allowlist' ? userMatch || tokenMatch : !userMatch && !tokenMatch;
 }
 
+// Shared with the historical reader. A warm acknowledgement can contain input
+// history and gateway input charges. Neither establishes that output was generated.
+export function isCodexPrewarmReport(ctx, record) {
+  if (ctx.format !== 'openai_responses' || record.error || record.task) return false;
+  const body = record.request?.body;
+  if (body?.type !== undefined && body.type !== 'response.create') return false;
+  const encoded = body?.client_metadata?.['x-codex-turn-metadata'];
+  if (typeof encoded !== 'string' || encoded.length > 32768) return false;
+  let metadata;
+  try { metadata = JSON.parse(encoded); } catch { return false; }
+  if (typeof metadata?.thread_id !== 'string' || !metadata.thread_id.trim()) return false;
+  if (!(metadata.request_kind === 'prewarm' && (body.generate === undefined || body.generate === false)) &&
+      !(metadata.request_kind === 'turn' && body.generate === false)) return false;
+
+  const response = record.response;
+  if (!object(response) || !(response.status >= 200 && response.status < 300) || response.truncated !== false) return false;
+  if (record.usage?.completionTokens !== undefined && record.usage.completionTokens !== 0) return false;
+  function emptySnapshot(value) {
+    return object(value) && !value.error && !value.incomplete_details &&
+      Array.isArray(value.output) && value.output.length === 0 &&
+      (value.output_text === undefined || value.output_text === '') &&
+      (value.usage?.output_tokens === undefined || value.usage.output_tokens === 0) &&
+      (value.usage?.output_tokens_details?.reasoning_tokens === undefined || value.usage.output_tokens_details.reasoning_tokens === 0);
+  }
+  let complete = false;
+  let completedId;
+  if (response.body !== undefined && response.body !== null) {
+    if (!emptySnapshot(response.body) || response.body.status !== 'completed') return false;
+    completedId = response.body.id;
+    complete = true;
+  }
+  if (response.events !== undefined && !Array.isArray(response.events)) return false;
+  let terminalSeen = false;
+  for (const event of response.events || []) {
+    const type = eventType(event);
+    if (type === 'codex.rate_limits' || type === 'codex.response.metadata' || type === 'responsesapi.websocket_timing') continue;
+    if (type !== 'response.created' && type !== 'response.in_progress' && type !== 'response.completed') return false;
+    const snapshot = event.data.response;
+    if (terminalSeen || !emptySnapshot(snapshot)) return false;
+    if (completedId !== undefined && snapshot.id !== undefined && completedId !== snapshot.id) return false;
+    if (snapshot.id !== undefined) completedId = snapshot.id;
+    if (type === 'response.completed') {
+      if (snapshot.status !== 'completed') return false;
+      terminalSeen = true;
+      complete = true;
+    } else if (snapshot.status !== 'in_progress' && snapshot.status !== 'queued') return false;
+  }
+  return complete;
+}
+
 export function report(ctx, record) {
   if (ctx.format === 'embedding') return;
-  if (!shouldReport(ctx.config, record)) return;
+  if (!shouldReport(ctx.config, record) || isCodexPrewarmReport(ctx, record)) return;
   const send = (contentType, body) => utils.fetch({
     url: ctx.config.url,
     method: 'POST',

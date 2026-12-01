@@ -86,13 +86,13 @@ ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
 ```sh
 bun install --frozen-lockfile
 bun run build
-bun run package:runtime --output artifacts/contextledger-0.4.1
-docker build -t local/contextledger:0.4.1 artifacts/contextledger-0.4.1
+bun run package:runtime --output artifacts/contextledger-0.5.0
+docker build -t local/contextledger:0.5.0 artifacts/contextledger-0.5.0
 ```
 
-### 从 0.3.1 升级桌面阅读器
+### 升级桌面阅读索引
 
-服务端 0.4.1 继续使用 wire-v2，现有采集插件可继续上报。桌面新版使用新的阅读索引，第一次打开 schema 7 的历史库时从已有归档回填。为生产升级预留迁移时间和快照空间；先用一致性副本验证历史请求数、归档哈希和按编号定位，再切换采集服务。迁移期间只运行一个写入进程。使用本地构建的 0.4.1 制品时，将 Compose 的 `image` 指向该制品。
+服务端 0.5.0 继续使用 wire-v2，现有采集插件可继续上报。首次打开 schema 8 历史库时，从已有归档重建 schema 9 的轮次与答复索引。旧阅读坐标可以定位到保留的记录。迁移会清理经同一规则确认的历史预热、其专属上传回执和未共享的存储对象；真实续跑、原始请求编号和其余费用保留。为生产升级预留迁移时间和快照空间；先用一致性副本验证历史请求数、归档哈希和按编号定位，再切换采集服务。迁移期间只运行一个生产写入进程。若以已迁移的副本切换，切换前核对线上原库自复制以来的写入、待完成上传和回执。保留原库和切换后写入以备回退。服务端就绪后再启用采集插件 0.3.4，原实例的来源、地址、令牌和名单配置继续使用。使用本地构建的 0.5.0 制品时，将 Compose 的 `image` 指向该制品。
 
 ### 升级服务端
 

@@ -8,6 +8,7 @@ import type {
   Fragment,
   FragmentPage,
   LookupResult,
+  ReadingLocation,
   RequestList,
   RequestRow,
   SearchSummary,
@@ -26,7 +27,6 @@ import {
   interactionMessages,
   interactions,
 } from './interaction-api';
-import { interactionText } from './interaction-index';
 import { type Completeness, normalizeEnvelope } from './normalize';
 import type { NormalizedMessage } from './normalize/types';
 import {
@@ -42,6 +42,8 @@ import {
   type TextPosition,
 } from './read-api';
 import { safeEnd, splitsSurrogate } from './record-view';
+import { interactionText } from './reply-reading';
+import { replyReplaySource } from './reply-replay';
 import type { Statistics } from './statistics';
 import type { Ledger } from './storage';
 
@@ -82,7 +84,9 @@ interface ConversationDb extends Statistics {
   has_error: number;
   forked_from_conversation: number | null;
   forked_from_turn: number | null;
+  forked_from_thread: number | null;
   branch_count: number;
+  declared_branch_count: number;
   subagent_of: number | null;
   agent_name: string | null;
   subagent_kind: string | null;
@@ -100,9 +104,17 @@ const scopedRequestColumns = requestColumns
   .join(',');
 const conversationSelect = `SELECT c.*, t.subagent_of, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
+  origin.primary_conversation_id AS forked_from_thread,
+  CASE WHEN c.id=t.primary_conversation_id THEN (
+    SELECT count(*) FROM threads child JOIN conversations branch ON branch.id=child.primary_conversation_id
+    WHERE child.forked_thread_key=t.thread_key AND child.fork_conflict=0
+      AND branch.forked_from_conversation IS NOT c.id
+  ) ELSE 0 END AS declared_branch_count,
   (SELECT user_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS user_label,
   (SELECT token_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS token_label
-  FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key`;
+  FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key
+  LEFT JOIN threads origin ON origin.thread_key=t.forked_thread_key AND t.fork_conflict=0
+    AND c.id=t.primary_conversation_id`;
 function id(value: string) {
   return integer(value, 0, 1);
 }
@@ -152,7 +164,8 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
       row.forked_from_conversation === null
         ? null
         : { id: row.forked_from_conversation, turn: row.forked_from_turn! },
-    branchCount: row.branch_count,
+    ...(row.forked_from_thread !== null && { forkedFromThread: { id: row.forked_from_thread } }),
+    branchCount: row.branch_count + row.declared_branch_count,
     subagentOf:
       row.subagent_of === null
         ? null
@@ -391,6 +404,39 @@ export function lookup(store: Ledger, params: URLSearchParams): LookupResult {
     .all(q);
   return { candidates };
 }
+export function readingLocation(
+  store: Ledger,
+  conversationId: number,
+  turnIndex: number | null,
+): ReadingLocation | null {
+  if (turnIndex !== null) {
+    if (
+      store.db
+        .query('SELECT 1 FROM requests WHERE conversation_id=? AND turn_index=?')
+        .get(conversationId, turnIndex)
+    )
+      return null;
+    return store.db
+      .query<ReadingLocation, [number, number]>(
+        `SELECT r.id AS recordId,r.conversation_id AS conversationId,r.turn_index AS turnIndex
+         FROM reading_locations l JOIN requests r ON r.id=l.request_id
+         WHERE l.conversation_id=? AND l.turn_index=?`,
+      )
+      .get(conversationId, turnIndex);
+  }
+  if (store.db.query('SELECT 1 FROM conversations WHERE id=?').get(conversationId)) return null;
+  const candidates = store.db
+    .query<ReadingLocation & { requests: number }, [number]>(
+      `SELECT min(r.id) AS recordId,r.conversation_id AS conversationId,
+        NULL AS turnIndex,count(*) AS requests FROM reading_locations l
+       JOIN requests r ON r.id=l.request_id WHERE l.conversation_id=?
+       GROUP BY r.conversation_id LIMIT 2`,
+    )
+    .all(conversationId);
+  if (candidates.length !== 1) return null;
+  const { requests, ...location } = candidates[0];
+  return location.conversationId !== null || requests === 1 ? location : null;
+}
 export function relations(
   store: Ledger,
   conversationId: number,
@@ -411,7 +457,13 @@ export function relations(
   }
   const condition =
     kind === 'branches'
-      ? 'c.forked_from_conversation=?'
+      ? `c.id IN (
+          SELECT id FROM conversations WHERE forked_from_conversation=?1
+          UNION
+          SELECT child.primary_conversation_id FROM threads parent JOIN threads child
+          ON child.forked_thread_key=parent.thread_key AND child.fork_conflict=0
+          WHERE parent.primary_conversation_id=?1
+        )`
       : 't.subagent_of=? AND c.id=t.primary_conversation_id';
   const rows = store.db
     .query<ConversationDb, Args>(
@@ -450,6 +502,8 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
       .query('SELECT id FROM requests WHERE conversation_id=? AND turn_index=?')
       .get(row.forked_from_conversation, row.forked_from_turn);
   const parentTitle = row.subagent_of === null ? null : title(store, row.subagent_of);
+  const declaredForkTitle =
+    row.forked_from_thread === null ? null : title(store, row.forked_from_thread);
   const result: ConversationDetail = {
     conversation,
     forkedFrom:
@@ -461,12 +515,19 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
             title: forkTitle,
             removed: !forkExists,
           },
+    ...(row.forked_from_thread !== null && {
+      forkedFromThread: {
+        id: row.forked_from_thread,
+        title: declaredForkTitle,
+        removed: declaredForkTitle === null,
+      },
+    }),
     branchesPreview: branches.map((r) => ({
-      atTurn: r.forkedFrom!.turn,
+      atTurn: r.forkedFrom?.id === conversationId ? r.forkedFrom.turn : null,
       id: r.id,
       title: r.title,
     })),
-    branchCount: row.branch_count,
+    branchCount: conversation.branchCount,
     subagentOf:
       row.subagent_of === null
         ? null
@@ -668,13 +729,22 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
   if (
     !Array.isArray(p) ||
     !['input', 'output'].includes(p[1]) ||
-    (p.length !== 5 && !(p.length === 6 && p[5] === 'interaction' && p[3] === 0))
+    (p.length !== 5 &&
+      !(
+        (p.length === 6 ||
+          (p.length === 7 &&
+            p[1] === 'output' &&
+            typeof p[6] === 'string' &&
+            /^[a-f0-9]{64}$/.test(p[6]))) &&
+        p[5] === 'interaction' &&
+        p[3] === 0
+      ))
   )
     bad('invalid_continuation');
   for (const i of [0, 2, 3, 4])
     if (!Number.isSafeInteger(p[i]) || p[i] < 0) bad('invalid_continuation');
   const position = p as TextPosition;
-  const [recordId, side, index, part, , view] = position;
+  const [recordId, side, index, part, , view, replayDigest] = position;
   const row = existingRequest(store, recordId);
   if (view === 'interaction') {
     if (
@@ -685,7 +755,12 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
         .get(recordId, side, index)
     )
       throw new LedgerError(404, 'message_not_found');
-    const message = normalizeRecord(store, recordId)[side][index];
+    const replay = replayDigest === undefined ? null : replyReplaySource(store.db, recordId, index);
+    if (replayDigest !== undefined && replay?.digest !== replayDigest)
+      throw new LedgerError(404, 'message_not_found');
+    const message = replay
+      ? normalizeRecord(store, replay.request_id).input[replay.message_index]
+      : normalizeRecord(store, recordId)[side][index];
     if (!message) throw new LedgerError(404, 'message_not_found');
     return renderTextChunk(store, position, interactionText(message), CONTENT_BUDGET);
   }
@@ -800,7 +875,9 @@ function fragmentPage(
             turnIndex: row.turn_index!,
             side: m.side,
             kind: m.kind,
-            ...(m.responsePhase === 'commentary' || m.responsePhase === 'final_answer'
+            ...(m.responsePhase === 'commentary' ||
+            m.responsePhase === 'partial_answer' ||
+            m.responsePhase === 'final_answer'
               ? { phase: m.responsePhase }
               : {}),
             ...(m.role === undefined ? {} : { role: cap(m.role) }),
@@ -897,7 +974,14 @@ export function conversationHttp(
         result = conversations(store, params);
         break;
       case 'detail':
-        result = conversationDetail(store, id(target ?? ''));
+        result =
+          params.get('view') === 'location'
+            ? readingLocation(
+                store,
+                id(target ?? ''),
+                params.has('turn') ? id(params.get('turn')!) : null,
+              )
+            : conversationDetail(store, id(target ?? ''));
         break;
       case 'branches':
       case 'subagents':

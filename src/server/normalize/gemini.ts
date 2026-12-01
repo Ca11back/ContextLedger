@@ -11,6 +11,10 @@ import {
 } from './common';
 import type { NormalizedMessage } from './types';
 
+function finishReason(value: unknown): string {
+  return value === 'FINISH_REASON_UNSPECIFIED' ? '' : string(value);
+}
+
 /** Join adjacent textual deltas only; a thought/answer/call boundary is semantic. */
 function appendPart(parts: Record<string, unknown>[], value: unknown): void {
   const part = object(value);
@@ -109,21 +113,26 @@ export function gemini(
     );
   }
   if (Array.isArray(final.candidates)) {
-    const candidate = object(final.candidates[0]);
+    const candidate =
+      final.candidates.map(object).find((value, index) => (value.index ?? index) === 0) ?? {};
+    const reason =
+      finishReason(candidate.finishReason) || string(object(final.promptFeedback).blockReason);
     const output = normalizeParts(object(candidate.content).parts, 'assistant');
     if (output[0]) output[0].alternatives = Math.max(0, final.candidates.length - 1);
     return {
       input,
       output,
-      terminal: Boolean(candidate.finishReason),
+      terminal: Boolean(reason),
       responseId: string(final.responseId),
-      stopReason: string(candidate.finishReason),
+      stopReason: reason,
     };
   }
   const candidates = new Map<number, { parts: Record<string, unknown>[]; reason: string }>();
   let responseId = '';
+  let blocked = string(object(final.promptFeedback).blockReason);
   for (const { data } of events) {
     responseId ||= string(data.responseId);
+    blocked ||= string(object(data.promptFeedback).blockReason);
     for (const value of array(data.candidates)) {
       const candidate = object(value);
       const index = typeof candidate.index === 'number' ? candidate.index : 0;
@@ -133,7 +142,7 @@ export function gemini(
         candidates.set(index, state);
       }
       for (const part of array(object(candidate.content).parts)) appendPart(state.parts, part);
-      state.reason = string(candidate.finishReason) || state.reason;
+      state.reason = finishReason(candidate.finishReason) || state.reason;
     }
   }
   const primary = candidates.get(0);
@@ -142,8 +151,8 @@ export function gemini(
   return {
     input,
     output,
-    terminal: Boolean(primary?.reason),
+    terminal: Boolean(primary?.reason || blocked),
     responseId,
-    stopReason: primary?.reason,
+    stopReason: primary?.reason || blocked,
   };
 }

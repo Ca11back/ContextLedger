@@ -15,6 +15,7 @@ import type {
   InteractionList,
   InteractionMessagePage,
   LookupResult,
+  ReadingLocation,
   RequestList,
   RequestRow,
   TextChunk,
@@ -93,6 +94,16 @@ export function conversationQuery(id: number) {
   return queryOptions({
     queryKey: ['conversation', id],
     queryFn: ({ signal }) => readJson<ConversationDetail>(`/api/conversations/${id}`, signal),
+  });
+}
+
+export function readingLocationQuery(id: number, turn?: number) {
+  const params = new URLSearchParams({ view: 'location' });
+  if (turn !== undefined) params.set('turn', String(turn));
+  return queryOptions({
+    queryKey: ['reading-location', id, turn ?? null],
+    queryFn: ({ signal }) =>
+      readJson<ReadingLocation | null>(`/api/conversations/${id}?${params}`, signal),
   });
 }
 

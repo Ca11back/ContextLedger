@@ -33,6 +33,7 @@ import {
 import { TurnBlock } from '../src/components/RequestStep';
 import { TopBar } from '../src/components/TopBar';
 import type {
+  ConversationDetail,
   ConversationRow,
   InteractionMessage,
   InteractionSummary,
@@ -532,7 +533,10 @@ function rowOf(conversation: Partial<ConversationRow>): ConversationRow {
   };
 }
 
-function renderHeader(conversation: Partial<ConversationRow>) {
+function renderHeader(
+  conversation: Partial<ConversationRow>,
+  overrides: Partial<ConversationDetail> = {},
+) {
   const row = rowOf(conversation);
   return renderToStaticMarkup(
     <WithRouter>
@@ -546,12 +550,46 @@ function renderHeader(conversation: Partial<ConversationRow>) {
           subagentsPreview: [],
           subagentCount: 0,
           lastTurnIndex: 2,
+          ...overrides,
         }}
         search={{ c: 3 }}
       />
     </WithRouter>,
   );
 }
+
+test('declared thread forks use conversation links without an inferred source step', () => {
+  const source = renderHeader(
+    {},
+    {
+      branchesPreview: [{ atTurn: null, id: 9, title: '客户端分支' }],
+      branchCount: 1,
+    },
+  );
+  expect(source).toContain('客户端声明的分支');
+  expect(source).toContain('href="/?c=9"');
+  expect(source).toContain('客户端分支');
+
+  const child = renderHeader(
+    {},
+    {
+      forkedFromThread: { id: 7, title: '源线程', removed: false },
+    },
+  );
+  expect(child).toContain('href="/?c=7"');
+  expect(child).toContain('源线程');
+  expect(child).toContain('客户端声明');
+  expect(child).not.toContain('请求步骤');
+
+  const retainedChild = renderHeader(
+    {},
+    {
+      forkedFromThread: { id: 7, title: null, removed: true },
+    },
+  );
+  expect(retainedChild).toContain('来源会话已被容量清理删除');
+  expect(retainedChild).not.toContain('href="/?c=7"');
+});
 
 test('conversation header shows the end date when the local calendar day changes', () => {
   const firstAt = new Date(2026, 10, 17, 13, 56, 24).getTime();
@@ -831,7 +869,7 @@ test('the search request reader shows operations, results, consuming turn and pa
   expect(html).toContain('Result &lt;1&gt; from the web');
   expect(html).toContain('0–8,192 / 20,000 字');
   expect(html).toContain('原始数据');
-  expect(html).not.toContain('只能查看原始数据');
+  expect(html).not.toContain('这条请求未归入会话');
   const unlinked = renderRequestReader(
     search,
     requestRow({ search: { operations: [], resultCount: null, linked: null } }),
@@ -840,9 +878,11 @@ test('the search request reader shows operations, results, consuming turn and pa
   expect(unlinked).toContain('没有找到唯一使用这次搜索输出的工具结果');
   expect(unlinked).toContain('没有记录到具体操作');
   // Non-search requests keep the plain raw-data reader.
-  const plain = renderRequestReader(search, requestRow({ protocol: 'openai_image' }), null);
-  expect(plain).toContain('只能查看原始数据');
-  expect(plain).not.toContain('搜索返回给模型的文本');
+  for (const protocol of ['openai_image', 'openai_responses']) {
+    const plain = renderRequestReader(search, requestRow({ protocol }), null);
+    expect(plain).toContain('这条请求未归入会话');
+    expect(plain).not.toContain('搜索返回给模型的文本');
+  }
 });
 
 test('the request reader shows the missing-source state when its row is gone', async () => {
@@ -866,7 +906,7 @@ test('the request reader shows the missing-source state when its row is gone', a
       </QueryClientProvider>,
     );
     expect(html).toContain('没有找到这条内容，它可能已被容量清理删除。');
-    expect(html).not.toContain('只能查看原始数据');
+    expect(html).not.toContain('这条请求未归入会话');
   } finally {
     client.clear();
   }
@@ -975,6 +1015,45 @@ test('the interaction shows a recorded refusal as its own outcome', () => {
   expect(html).toContain('不能执行');
   expect(html).toContain('网关只记录了这次回复的一部分');
   expect(html).not.toContain('未见最终答复');
+});
+
+test('the interaction distinguishes partial, staged and verified answer evidence', () => {
+  const html = renderInteraction([
+    {
+      ...readingMessage,
+      id: 'stage',
+      kind: 'assistant',
+      turnIndex: 1,
+      text: '继续',
+      stage: true,
+    },
+    {
+      ...readingMessage,
+      id: 'partial',
+      kind: 'assistant',
+      turnIndex: 2,
+      text: '已收到片段',
+      partial: true,
+      failed: true,
+      source: { recordId: 12, requestId: 'req-12' },
+    },
+    {
+      ...readingMessage,
+      id: 'verified',
+      kind: 'assistant',
+      turnIndex: 3,
+      text: '已补证正文',
+      truncated: true,
+      source: { recordId: 13, requestId: 'req-13' },
+      verifiedBy: { recordId: 14, requestId: 'req-14' },
+    },
+  ]);
+  expect(html).toContain('阶段性答复');
+  expect(html).toContain('已收到的答复');
+  expect(html).toContain('原请求失败');
+  expect(html).toContain('正文已由后续请求中的同一条消息核验');
+  expect(html).toContain('aria-label="查看原请求 req-13"');
+  expect(html).toContain('aria-label="查看补证请求 req-14"');
 });
 
 test('management navigation marks one current page, including links with obsolete parameters', () => {

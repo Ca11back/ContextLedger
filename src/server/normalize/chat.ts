@@ -48,6 +48,10 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
   }
   for (const normalized of result) {
     normalized.readerText = sourceText(item.content, role === 'assistant');
+    if (role === 'assistant')
+      normalized.refusal = array(item.content).some(
+        (part) => object(part).type === 'refusal' && string(object(part).refusal).trim().length > 0,
+      );
     normalized.evidence &&= knownAssistantContent(item.content);
     normalized.prefixKnown =
       item.content === null ||
@@ -113,10 +117,11 @@ export function chat(
   events: CapturedEvent[],
 ): AdapterResult {
   const input = array(body.messages).flatMap((item) => chatMessage(item));
-  if (Array.isArray(final.choices) && object(final.choices[0]).message) {
-    const first = object(final.choices[0]);
+  const finalChoices = array(final.choices);
+  const first = finalChoices.map(object).find((choice, index) => (choice.index ?? index) === 0);
+  if (first?.message) {
     const output = chatMessage(first.message);
-    if (output[0]) output[0].alternatives = Math.max(0, final.choices.length - 1);
+    if (output[0]) output[0].alternatives = Math.max(0, finalChoices.length - 1);
     return {
       input,
       output,
@@ -157,7 +162,7 @@ export function chat(
         tool.function.name += string(fn.name);
         tool.function.arguments += string(fn.arguments);
       }
-      if (item.finish_reason !== null && item.finish_reason !== undefined) {
+      if (typeof item.finish_reason === 'string' && item.finish_reason.length) {
         state.finished = true;
         state.reason = string(item.finish_reason);
       }

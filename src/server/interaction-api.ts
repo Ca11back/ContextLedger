@@ -4,9 +4,11 @@ import type {
   InteractionMessagePage,
   InteractionSummary,
 } from '../conversation-contracts';
+import { sortInteractionMessages } from '../conversation-contracts';
 import { LedgerError } from './errors';
-import type { InteractionPreview } from './interaction-index';
 import { bad, bytes, CONTENT_BUDGET, decode, encode, integer, numbers, page } from './read-api';
+import type { InteractionPreview } from './reply-reading';
+import { replyReplaySource } from './reply-replay';
 import type { Ledger } from './storage';
 
 interface Group {
@@ -17,14 +19,18 @@ interface Group {
 interface IndexedMessage {
   request_id: number;
   turn_index: number;
+  step_at: number;
   side: 'input' | 'output';
   message_index: number;
   kind: 'prompt' | 'answer' | 'refusal';
   preview_json: string;
   capture_truncated: number;
+  capture_failed: number;
+  host_request_id: string;
 }
 
 type MessagePosition = [
+  stepAt: number,
   turnIndex: number,
   sideOrder: number,
   messageIndex: number,
@@ -33,11 +39,34 @@ type MessagePosition = [
   outcomeIsLatest: number,
 ];
 
-const messageFields = 'm.*,s.turn_index,r.truncated AS capture_truncated';
+const messageFields =
+  "m.*,s.turn_index,r.truncated AS capture_truncated,r.completeness='error' AS capture_failed,r.host_request_id";
 const groupMessages = `FROM interaction_steps s
   CROSS JOIN interaction_messages m ON m.request_id=s.request_id
   JOIN requests r ON r.id=s.request_id WHERE s.group_id=?`;
 const SUMMARY_MESSAGES = 3;
+function stepOrder(useStarts: boolean, request = 'r', step = 's') {
+  return useStarts ? `${request}.report_started_at,${step}.turn_index` : `0,${step}.turn_index`;
+}
+function retainedOutcome(useStarts: boolean) {
+  return `(r.superseded=0 OR NOT EXISTS (
+    SELECT 1 FROM interaction_steps successor JOIN requests rr ON rr.id=successor.request_id
+    WHERE successor.group_id=s.group_id AND rr.retry_of=r.id
+    AND (${stepOrder(useStarts, 'rr', 'successor')})>(${stepOrder(useStarts)})
+  ))`;
+}
+function retainedPrompt(useStarts: boolean) {
+  return `(m.kind='prompt' AND
+    (json_extract(m.preview_json,'$.inputKey') IS NULL OR NOT EXISTS (
+      SELECT 1 FROM interaction_steps earlier
+      JOIN requests earlier_request ON earlier_request.id=earlier.request_id
+      JOIN interaction_messages seen ON seen.request_id=earlier.request_id AND seen.side='input'
+      WHERE earlier.group_id=s.group_id
+      AND (${stepOrder(useStarts, 'earlier_request', 'earlier')},seen.message_index)
+        <(${stepOrder(useStarts)},m.message_index)
+      AND json_extract(seen.preview_json,'$.inputKey')=json_extract(m.preview_json,'$.inputKey')
+    )))`;
+}
 
 export function existingInteraction(store: Ledger, conversationId: number, groupId: number) {
   const row = store.db
@@ -62,14 +91,29 @@ export function interactionAnchor(store: Ledger, conversationId: number, turnInd
 }
 
 function messageView(store: Ledger, row: IndexedMessage): InteractionMessage {
-  const preview = JSON.parse(row.preview_json) as InteractionPreview;
+  const original = JSON.parse(row.preview_json) as InteractionPreview;
+  const replay = original.partial
+    ? replyReplaySource(store.db, row.request_id, row.message_index)
+    : null;
+  const preview = replay ? (JSON.parse(replay.preview_json) as InteractionPreview) : original;
   return {
     id: `${row.request_id}:${row.side}:${row.message_index}`,
     turnIndex: row.turn_index,
+    ...(row.step_at > 0 && { stepAt: row.step_at }),
     order: row.message_index + (row.side === 'output' ? 2 ** 32 : 0),
     kind: row.kind === 'prompt' ? 'user' : row.kind === 'answer' ? 'assistant' : 'refusal',
     text: preview.text,
     truncated: row.side === 'output' && !!row.capture_truncated,
+    ...(original.stage && { stage: true }),
+    ...(original.partial && !replay && { partial: true }),
+    ...(row.side === 'output' && row.capture_failed && { failed: true }),
+    ...(row.side === 'output' &&
+      (original.partial || row.capture_truncated || row.capture_failed) && {
+        source: { recordId: row.request_id, requestId: row.host_request_id },
+      }),
+    ...(replay && {
+      verifiedBy: { recordId: replay.request_id, requestId: replay.host_request_id },
+    }),
     ...(preview.media === undefined ? {} : { media: preview.media }),
     continuation: preview.truncated
       ? encode(store, 'text', [
@@ -79,40 +123,47 @@ function messageView(store: Ledger, row: IndexedMessage): InteractionMessage {
           0,
           preview.text.length,
           'interaction',
+          ...(replay ? [replay.digest] : []),
         ])
       : null,
   };
 }
 
-function messageScope(groupId: number) {
-  return `interaction-messages:${groupId}`;
+function messageScope(groupId: number, useStarts: boolean) {
+  return `interaction-messages:${groupId}:${useStarts ? 'start' : 'receipt'}`;
 }
 
 function messagePage(
   store: Ledger,
   groupId: number,
+  useStarts: boolean,
   position: MessagePosition,
   limit: number,
 ): InteractionMessagePage {
-  const [turnIndex, sideOrder, messageIndex, outcomeRecord, outcomeIndex, outcomeIsLatest] =
+  const [stepAt, turnIndex, sideOrder, messageIndex, outcomeRecord, outcomeIndex, outcomeIsLatest] =
     position;
+  const order = stepOrder(useStarts);
   const rows = store.db
     .query<
       IndexedMessage,
-      [number, number, number, number, number, number, string, number, number]
+      [number, number, number, number, number, number, number, number, string, number, number]
     >(
-      `SELECT ${messageFields} ${groupMessages} AND s.turn_index>=?
-        AND (m.kind='prompt' OR (m.request_id=? AND m.side='output' AND m.message_index!=?
-                                AND (m.explicit_final=1 OR ?=1)))
-        AND (s.turn_index>? OR (m.side,m.message_index)>(?,?))
-        ORDER BY s.turn_index,m.side,m.message_index LIMIT ?`,
+      `SELECT ${messageFields},${useStarts ? 'r.report_started_at' : '0'} AS step_at ${groupMessages}
+        AND (${retainedPrompt(useStarts)} OR (m.side='output' AND ${retainedOutcome(useStarts)} AND (
+          (m.request_id=? AND m.message_index!=? AND (m.explicit_final=1 OR ?=1))
+          OR (json_extract(m.preview_json,'$.stage')=1 AND (m.request_id,m.message_index)!=(?,?))
+        )))
+        AND (${order},m.side,m.message_index)>(?,?,?,?)
+        ORDER BY ${useStarts ? 'r.report_started_at,' : ''}s.turn_index,m.side,m.message_index LIMIT ?`,
     )
     .all(
       groupId,
-      turnIndex,
       outcomeRecord,
       outcomeIndex,
       outcomeIsLatest,
+      outcomeRecord,
+      outcomeIndex,
+      stepAt,
       turnIndex,
       sideOrder ? 'output' : 'input',
       messageIndex,
@@ -122,10 +173,11 @@ function messagePage(
     store,
     rows,
     limit,
-    messageScope(groupId),
+    messageScope(groupId, useStarts),
     (row) => messageView(store, row),
     (row) =>
       [
+        row.step_at,
         row.turn_index,
         row.side === 'output' ? 1 : 0,
         row.message_index,
@@ -147,59 +199,69 @@ export function interactionMessages(
   existingInteraction(store, conversationId, groupId);
   const cursor = params.get('messages');
   if (cursor === null) bad();
-  const position = decode<unknown>(store, cursor, messageScope(groupId));
-  numbers(position, 6);
-  if (!position[0] || position[1]! > 1 || position[5]! > 1) bad('invalid_cursor');
+  const useStarts = !store.db
+    .query(`SELECT 1 FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+      WHERE s.group_id=? AND r.report_started_at IS NULL LIMIT 1`)
+    .get(groupId);
+  const position = decode<unknown>(store, cursor, messageScope(groupId, useStarts));
+  numbers(position, 7);
+  if (!position[1] || position[2]! > 1 || position[6]! > 1) bad('invalid_cursor');
   return messagePage(
     store,
     groupId,
+    useStarts,
     position as MessagePosition,
     integer(params.get('limit'), 12, 1, 50),
   );
 }
 
 function summary(store: Ledger, group: Group): InteractionSummary {
-  const { firstAt, lastAt, stepCount, lastTurn } = store.db
-    .query<{ firstAt: number; lastAt: number; stepCount: number; lastTurn: number }, [number]>(
-      `SELECT min(r.received_at) firstAt,max(r.received_at) lastAt,count(*) stepCount,max(s.turn_index) lastTurn
+  const { firstAt, lastAt, stepCount, starts } = store.db
+    .query<{ firstAt: number; lastAt: number; stepCount: number; starts: number }, [number]>(
+      `SELECT min(r.received_at) firstAt,max(r.received_at) lastAt,count(*) stepCount,count(r.report_started_at) starts
        FROM interaction_steps s JOIN requests r ON r.id=s.request_id WHERE s.group_id=?`,
     )
     .get(group.id)!;
+  const useStarts = starts === stepCount;
+  const reverseOrder = `${useStarts ? 'r.report_started_at DESC,' : ''}s.turn_index DESC`;
   const lastStep = store.db
-    .query<{ failed: number }, [number, number]>(
+    .query<{ failed: number }, [number]>(
       `SELECT r.completeness='error' AS failed FROM interaction_steps s
-       JOIN requests r ON r.id=s.request_id WHERE s.group_id=? AND s.turn_index=?`,
+       JOIN requests r ON r.id=s.request_id WHERE s.group_id=? ORDER BY ${reverseOrder} LIMIT 1`,
     )
-    .get(group.id, lastTurn)!;
+    .get(group.id)!;
+  const lastModel = store.db
+    .query<{ turn_index: number }, [number]>(
+      `SELECT s.turn_index FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+       WHERE s.group_id=? AND r.codex_compaction=0 ORDER BY ${reverseOrder} LIMIT 1`,
+    )
+    .get(group.id)?.turn_index;
   const outcome = store.db
     .query<IndexedMessage, [number, number]>(
-      `SELECT ${messageFields} ${groupMessages} AND m.side='output'
-       AND m.kind IN ('answer','refusal')
+      `SELECT ${messageFields},${useStarts ? 'r.report_started_at' : '0'} AS step_at ${groupMessages}
+       AND m.side='output' AND m.kind IN ('answer','refusal')
        AND (m.explicit_final=1 OR s.turn_index=?)
-       AND (r.superseded=0 OR NOT EXISTS (
-         SELECT 1 FROM interaction_steps successor JOIN requests rr ON rr.id=successor.request_id
-         WHERE successor.group_id=s.group_id AND successor.turn_index>s.turn_index
-         AND rr.retry_of=r.id
-       ))
-       ORDER BY s.turn_index DESC,m.message_index DESC LIMIT 1`,
+       AND ${retainedOutcome(useStarts)}
+       ORDER BY coalesce(json_extract(m.preview_json,'$.stage'),0),${reverseOrder},m.message_index DESC LIMIT 1`,
     )
-    .get(group.id, lastTurn);
+    .get(group.id, lastModel ?? 0);
   // Pin the outcome independently of the number of prompts so it is visible on the first page.
   const { messages, cursor } = messagePage(
     store,
     group.id,
+    useStarts,
     [
+      0,
       0,
       0,
       0,
       outcome?.request_id ?? 0,
       outcome?.message_index ?? 0,
-      outcome?.turn_index === lastTurn ? 1 : 0,
+      outcome?.turn_index === lastModel ? 1 : 0,
     ],
     SUMMARY_MESSAGES,
   );
   if (outcome) messages.push(messageView(store, outcome));
-  messages.sort((a, b) => a.turnIndex - b.turnIndex || a.order - b.order);
   return {
     id: group.id,
     firstTurn: group.first_turn,
@@ -207,7 +269,7 @@ function summary(store: Ledger, group: Group): InteractionSummary {
     lastAt,
     stepCount,
     failed: !!lastStep.failed,
-    messages,
+    messages: sortInteractionMessages(messages),
     messageCursor: cursor,
   };
 }

@@ -1,6 +1,13 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+} from 'react';
 import brandMark from '../assets/brand/contextledger-mark-128.png';
 import { bytes, dateTime } from '../client/format';
 import { lookupQuery, metricsQuery, uploadsQuery } from '../client/queries';
@@ -10,6 +17,12 @@ import type { LookupCandidate } from '../conversation-contracts';
 import { Icon } from './Icon';
 
 type Navigate = (next: AppSearch) => void;
+
+const searchFields = [
+  ['user', '用户'],
+  ['token', '令牌'],
+  ['model', '模型'],
+] as const;
 
 function isTyping(target: EventTarget | null) {
   return (
@@ -27,15 +40,45 @@ function SearchBox({
   go: Navigate;
   revisitTurn?: () => void;
 }) {
+  const container = useRef<HTMLElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const activeLookup = useRef('');
   const id = useId();
   const [draft, setDraft] = useState('');
+  const [expanded, setExpanded] = useState(false);
   const [submitted, setSubmitted] = useState('');
+  const value = draft.trim();
+  const showPanel = expanded && value.length > 0;
+  const canFilterByField = value.length <= 256;
   const lookup = useQuery({
     ...lookupQuery(submitted),
     enabled: submitted.length > 0,
     staleTime: 0,
   });
+  const cancelLookup = () => {
+    activeLookup.current = '';
+    setSubmitted('');
+  };
+  const dismiss = () => {
+    cancelLookup();
+    setExpanded(false);
+  };
+  const finish = () => {
+    input.current?.focus();
+    dismiss();
+    setDraft('');
+  };
+  const onOutside = useEffectEvent((event: PointerEvent) => {
+    if (event.target instanceof Node && !container.current?.contains(event.target)) dismiss();
+  });
+  useEffect(() => {
+    if (!showPanel) return;
+    const onPointerDown = (event: PointerEvent) => onOutside(event);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [showPanel]);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
@@ -55,8 +98,7 @@ function SearchBox({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   const openCandidate = (candidate: LookupCandidate) => {
-    setSubmitted('');
-    setDraft('');
+    finish();
     if (candidate.conversationId !== null) {
       if (search.c === candidate.conversationId && search.t === candidate.turnIndex)
         revisitTurn?.();
@@ -78,10 +120,10 @@ function SearchBox({
     }
   };
   const handleResult = useEffectEvent((value: string, candidates: LookupCandidate[]) => {
+    if (activeLookup.current !== value) return;
     if (candidates.length === 1 && candidates[0]) openCandidate(candidates[0]);
     else if (candidates.length === 0) {
-      setSubmitted('');
-      setDraft('');
+      finish();
       go({ ...search, tab: undefined, title: value });
     }
   });
@@ -91,9 +133,47 @@ function SearchBox({
     if (submitted && settled && result) handleResult(submitted, result.candidates);
   }, [settled, result, submitted]);
   const candidates = result?.candidates ?? [];
-  const showPanel = submitted && (lookup.isFetching || lookup.isError || candidates.length > 1);
+
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      if (event.key === 'Enter') event.preventDefault();
+      return;
+    }
+    if (event.key === 'Escape' && showPanel) {
+      event.preventDefault();
+      input.current?.focus();
+      dismiss();
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target !== input.current && !panel.current?.contains(target)) return;
+    const options = Array.from(
+      panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled)') ?? [],
+    );
+    if (!options.length) return;
+    const current = options.indexOf(target);
+    const direction = event.key === 'ArrowDown' ? 1 : -1;
+    const next =
+      current < 0
+        ? direction === 1
+          ? 0
+          : options.length - 1
+        : (current + direction + options.length) % options.length;
+    event.preventDefault();
+    options[next]?.focus();
+  }
+
   return (
-    <search className="search" aria-label="搜索会话和请求">
+    <search
+      ref={container}
+      className="search"
+      aria-label="搜索会话和请求"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) dismiss();
+      }}
+      onKeyDown={handleKeyDown}
+    >
       <form
         className="search-field"
         method="get"
@@ -101,13 +181,15 @@ function SearchBox({
         aria-labelledby={id}
         onSubmit={(event) => {
           event.preventDefault();
-          const value = draft.trim();
-          if (value && value === submitted) void lookup.refetch();
+          if (!value) return;
+          setExpanded(true);
+          activeLookup.current = value;
+          if (value === submitted) void lookup.refetch();
           else setSubmitted(value);
         }}
       >
         <label id={id} htmlFor={`${id}-query`} className="sr-only">
-          会话标题或请求编号
+          搜索会话标题、请求编号、用户、令牌或模型
         </label>
         <input
           ref={input}
@@ -117,16 +199,13 @@ function SearchBox({
           value={draft}
           onChange={(event) => {
             setDraft(event.target.value);
-            setSubmitted('');
+            cancelLookup();
+            setExpanded(true);
           }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-              setDraft('');
-              setSubmitted('');
-              event.currentTarget.blur();
-            }
-          }}
+          onFocus={() => setExpanded(true)}
+          onClick={() => setExpanded(true)}
           placeholder="搜索会话标题或粘贴请求编号"
+          aria-controls={showPanel ? `${id}-options` : undefined}
           maxLength={512}
           spellCheck={false}
           autoComplete="off"
@@ -137,16 +216,16 @@ function SearchBox({
         </button>
       </form>
       {showPanel && (
-        <section className="search-panel" aria-label="查找结果">
-          {lookup.isFetching ? (
+        <section id={`${id}-options`} ref={panel} className="search-panel" aria-label="搜索选项">
+          {submitted && lookup.isFetching ? (
             <p className="muted" role="status">
               正在搜索…
             </p>
-          ) : lookup.isError ? (
+          ) : submitted && lookup.isError ? (
             <p className="danger" role="alert">
               {lookup.error.message}
             </p>
-          ) : candidates.length > 1 ? (
+          ) : submitted && candidates.length > 1 ? (
             <>
               <p className="muted">这个请求编号对应 {candidates.length} 条记录，选一条打开：</p>
               <ul>
@@ -155,6 +234,7 @@ function SearchBox({
                     <button
                       type="button"
                       className="option"
+                      onMouseDown={(event) => event.preventDefault()}
                       onClick={() => openCandidate(candidate)}
                     >
                       {dateTime(candidate.receivedAt)} · 来源 {candidate.source}
@@ -165,6 +245,27 @@ function SearchBox({
               </ul>
             </>
           ) : null}
+          <ul aria-label="按字段筛选">
+            {searchFields.map(([key, label]) => (
+              <li key={key}>
+                <button
+                  type="button"
+                  className="option"
+                  disabled={!canFilterByField}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    finish();
+                    go({ ...search, [key]: value });
+                  }}
+                >
+                  按{label}搜索「{value}」
+                </button>
+              </li>
+            ))}
+          </ul>
+          {!canFilterByField && (
+            <p className="muted small">用户、令牌和模型筛选最多支持 256 个字符。</p>
+          )}
         </section>
       )}
     </search>

@@ -72,3 +72,5 @@ new-api 的日志只记谁调了哪个模型、用了多少 token，不记聊了
 - 内容会发往你配置的地址，请走内网或 HTTPS。
 
 Embedding 请求（`format=embedding`）不会发送到 ContextLedger。
+
+插件会跳过确认未生成输出的 Codex Responses 预热，包括网关为输入统计额度的预热。真正的后续请求、失败请求以及无法确认的情况仍按配置上报。

@@ -4,12 +4,11 @@ import { dirname } from 'node:path';
 import { type Envelope, metadata, object, type RecordMeta } from '../contracts';
 import { backupOpenDatabase, prepareDatabase, readDatabaseVersion } from './backup';
 import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
+import { isCodexPrewarm } from './codex-prewarm';
 import type { Config } from './config';
 import { LedgerError } from './errors';
 import {
   assertInteractions,
-  backfillInteractions,
-  dropRetiredReadingColumns,
   InteractionIndex,
   installInteractionSchema,
   interactionProjectionCost,
@@ -22,6 +21,8 @@ import {
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
+import { assertCodexReading, migrateConversationReading } from './reading-migration';
+import { deleteRequestRoot } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
 
 interface Root extends RecordMeta {
@@ -140,15 +141,10 @@ export class Ledger {
         });
       } else if (version < SCHEMA_VERSION) {
         if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
-        backfillInteractions(this.db, (id) => this.restore(id));
-        this.transaction(() => {
-          assertInteractions(this.db);
-          dropRetiredReadingColumns(this.db);
-          this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
-        });
+        migrateConversationReading(this.db, (id) => this.restore(id));
       }
       this.conversations = new ConversationIndex(this.db);
-      this.interactions = new InteractionIndex(this.db);
+      this.interactions = new InteractionIndex(this.db, (id) => this.restore(id));
       this.pageSize = this.db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
     } catch (error) {
       this.db.close();
@@ -219,6 +215,11 @@ export class Ledger {
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links') +
         scalar('SELECT coalesce(sum(length(group_key)+256),0) FROM interaction_groups') +
         scalar('SELECT count(*)*256 FROM interaction_steps') +
+        scalar('SELECT count(*)*128 FROM reading_locations') +
+        scalar('SELECT count(*)*768 FROM reply_replay_observations') +
+        scalar(
+          'SELECT coalesce(sum(length(CAST(preview_json AS BLOB))+256),0) FROM reply_replay_proofs',
+        ) +
         scalar(
           'SELECT coalesce(sum(length(CAST(preview_json AS BLOB))+256),0) FROM interaction_messages',
         ),
@@ -312,6 +313,7 @@ export class Ledger {
     const prepared = options.prepared ?? (await prepare(bytes, options.forceWhole));
     const meta = metadata(envelope);
     const normalized = normalizeEnvelope(envelope);
+    const codexPrewarm = isCodexPrewarm(envelope);
     const searchProjection = projectSearch(envelope, normalized);
     const searchEvidence = searchToolEvidence(envelope, normalized);
     // Conservative B-tree/WAL expansion reserve; reject an inadmissible single record before deleting history.
@@ -326,7 +328,7 @@ export class Ledger {
         (sum, part) => sum + 3 * Buffer.byteLength(part.callId) + 2048,
         0,
       ) +
-      interactionProjectionCost(normalized) +
+      (codexPrewarm ? 0 : interactionProjectionCost(normalized)) +
       16_384 +
       Buffer.byteLength(normalized.responseId ?? '') +
       Buffer.byteLength(normalized.previousResponseId ?? '') +
@@ -375,6 +377,7 @@ export class Ledger {
     const indexMeta = {
       ...meta,
       rawUsage: envelope.report.usage,
+      codexPrewarm,
       searchProjection,
       searchEvidence,
       source: envelope.source,
@@ -533,28 +536,10 @@ export class Ledger {
     return { rows, cursor: more ? rows.at(-1)!.id : null };
   }
   private deleteRoot(id: number) {
-    const root = this.db.query<Root, [number]>('SELECT * FROM requests WHERE id=?').get(id);
-    if (!root) return;
-    const refs =
-      root.storage_mode === 'item_cas'
-        ? new Set(decodeParts(root.payload).flatMap((p) => ('hash' in p ? [p.hash] : [])))
-        : new Set<string>();
-    for (const ref of refs) {
-      const changed = this.db
-        .query<{ refcount: number }, [string]>(
-          'UPDATE objects SET refcount=refcount-1 WHERE hash=? AND refcount>0 RETURNING refcount',
-        )
-        .get(ref);
-      if (!changed) throw new LedgerError(500, 'refcount_integrity_error');
-      if (changed.refcount === 0)
-        this.db
-          .query(
-            'DELETE FROM objects WHERE hash=? AND NOT EXISTS(SELECT 1 FROM pending_pins WHERE hash=objects.hash)',
-          )
-          .run(ref);
-    }
-    this.conversations.remove(id);
-    this.db.query('DELETE FROM requests WHERE id=?').run(id);
+    deleteRequestRoot(this.db, id, (requestId) => {
+      this.interactions.remove(requestId);
+      this.conversations.remove(requestId);
+    });
   }
   private checkpoint(): boolean {
     // A reader can prevent WAL reset even after all frames were copied. Inspect
@@ -700,6 +685,7 @@ export class Ledger {
         }
       }
       assertInteractions(this.db);
+      assertCodexReading(this.db);
       return { checked, mismatches: errors.length, rebuilt: rebuild };
     };
     return rebuild ? this.transaction(check) : this.db.transaction(check).deferred();

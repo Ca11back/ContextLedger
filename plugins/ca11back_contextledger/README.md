@@ -74,3 +74,5 @@ Long conversations repeat their whole history in every request. The plugin split
 - Content is uploaded over the URL you configure. Use a private network or HTTPS.
 
 Embedding requests (`format=embedding`) are not sent to ContextLedger.
+
+Confirmed Codex Responses prewarm acknowledgements with no generated output are skipped, including those for which the gateway reports input charges. Real continuations, errors and ambiguous responses are recorded under the configured policy.

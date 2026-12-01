@@ -11,6 +11,7 @@ export type TextPosition = [
   partIndex: number,
   offset: number,
   view?: 'interaction',
+  replayDigest?: string,
 ];
 
 export function bad(code = 'invalid_filter'): never {

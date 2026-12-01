@@ -11,7 +11,7 @@ import { Ledger } from '../src/server/storage';
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
   console.log(
-    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild]\nStop the collector and back up before deployment. Opening schemas 2–7 migrates to schema ${SCHEMA_VERSION}; upgrades from 5–7 retain conversation and request turn IDs. --rebuild recomputes membership and may change derived conversation/turn ids.`,
+    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild]\nStop the collector and back up before deployment. Opening schemas 2–8 migrates to schema ${SCHEMA_VERSION}. Migration removes verified Codex prewarms and preserves retained request IDs. Schema 8 reading bookmarks resolve to the moved requests. --rebuild recomputes membership and may change derived conversation/turn ids.`,
   );
 } else {
   if (

@@ -7,7 +7,8 @@ import type { Config } from '../src/server/config';
 import { loadConfig } from '../src/server/config';
 import { adminHttp, ingestHttp } from '../src/server/http';
 import { Ledger } from '../src/server/storage';
-import { literalManifest } from './transfer-helpers';
+import { Transport } from '../src/server/transport';
+import { literalManifest, objectBody, transfer } from './transfer-helpers';
 
 const temporary: string[] = [],
   stores: Ledger[] = [];
@@ -125,6 +126,75 @@ test('distinct-root references survive age GC, restart and backup restore', asyn
 });
 
 import { dirname } from 'node:path';
+
+test('prewarm migration removes its receipt and exclusive CAS objects and preserves shared roots and pending pins', async () => {
+  const s = store();
+  const receiver = new Transport(s);
+  const user = (content: string) => ({ role: 'user', content: `${content} `.repeat(24) });
+  const shared = user('Shared history');
+  const exclusive = user('Only in the warmup');
+  const pinned = user('Still needed by a pending upload');
+  const warm = envelope({
+    request: {
+      body: {
+        input: [shared, exclusive, pinned],
+        generate: false,
+        client_metadata: {
+          'x-codex-turn-metadata': JSON.stringify({
+            thread_id: 'prewarm-receipt',
+            request_kind: 'prewarm',
+          }),
+        },
+      },
+    },
+    cost: { quota: 4 },
+    response: { status: 200, truncated: false, body: { status: 'completed', output: [] } },
+  });
+  const responseEnvelope = (input: object[]) => ({
+    ...envelope({ request: { body: { input } }, cost: { quota: 12 } }),
+    context: { format: 'openai_responses', model: 'synthetic-model' },
+  });
+  const retained = transfer(responseEnvelope([shared]));
+  const warmup = transfer({
+    ...warm,
+    context: { format: 'openai_responses', model: 'synthetic-model' },
+  });
+  const pending = transfer(responseEnvelope([pinned, user('Object not received yet')]));
+  const complete = async (upload: ReturnType<typeof transfer>) => {
+    const begun = await receiver.receive(Buffer.from(upload.manifestBody));
+    if (begun.state === 'complete') return begun;
+    const result = await receiver.receive(Buffer.from(objectBody(upload, begun.missing)));
+    if (result.state !== 'complete') throw new Error('expected complete upload');
+    return result;
+  };
+  const warmReceipt = await complete(warmup);
+  const retainedReceipt = await complete(retained);
+  const pendingReceipt = await receiver.receive(Buffer.from(pending.manifestBody));
+  expect(pendingReceipt.state).toBe('partial');
+  const refcount = (ledger: Ledger, item: object) =>
+    ledger.db
+      .query<{ refcount: number }, [string]>('SELECT refcount FROM objects WHERE hash=?')
+      .get(hash(JSON.stringify(item)))?.refcount;
+  expect(refcount(s, shared)).toBe(2);
+  expect(refcount(s, exclusive)).toBe(1);
+  expect(refcount(s, pinned)).toBe(1);
+  s.db.exec('PRAGMA user_version=8');
+  s.close();
+  stores.splice(stores.indexOf(s), 1);
+
+  const migrated = new Ledger(s.config);
+  stores.push(migrated);
+  const transport = new Transport(migrated);
+  expect(() => migrated.restore(warmReceipt.record_id!)).toThrow('record_not_found');
+  expect(() => transport.state(warmReceipt.upload_id)).toThrow('upload_not_found');
+  expect(await transport.receive(Buffer.from(retained.manifestBody))).toEqual(retainedReceipt);
+  expect(transport.state(pendingReceipt.upload_id)).toEqual(pendingReceipt);
+  expect(migrated.restore(retainedReceipt.record_id!)).toEqual(Buffer.from(retained.serialized));
+  expect(refcount(migrated, shared)).toBe(1);
+  expect(refcount(migrated, exclusive)).toBeUndefined();
+  expect(refcount(migrated, pinned)).toBe(0);
+  expect(migrated.integrity()).toEqual({ checked: 1, mismatches: 0, rebuilt: false });
+});
 
 test('corrupt/missing object fails loudly and transaction refcounts roll back', async () => {
   const s = store();

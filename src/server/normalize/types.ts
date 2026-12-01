@@ -22,6 +22,11 @@ export interface AnnouncedOutputItem {
   idHash: string;
   completedHash?: string;
 }
+export interface ResponsesTextPart {
+  kind: 'text' | 'refusal';
+  text: string;
+  complete: boolean;
+}
 /** Ephemeral derived view. Never persisted as a second copy of the evidence. */
 export interface NormalizedMessage {
   side: 'input' | 'output';
@@ -36,7 +41,7 @@ export interface NormalizedMessage {
   parts: NormalizedPart[];
   /** Original text leaves eligible for the reading projection. */
   readerText: string[];
-  responsePhase?: 'commentary' | 'final_answer' | 'unknown';
+  responsePhase?: 'commentary' | 'partial_answer' | 'final_answer' | 'unknown';
   refusal?: boolean;
   /** Full source ID for pairing a Claude server-executed tool call and its result. */
   serverToolId?: string;
@@ -47,6 +52,10 @@ export interface NormalizedMessage {
   itemIdHash?: string;
   /** Actual captured Responses output_index, retained to detect missing items. */
   outputIndex?: number;
+  /** Contiguous, unambiguous Responses text/refusal parts from content position zero. */
+  responsesTextParts?: ResponsesTextPart[];
+  /** A replay input item explicitly declares completed status. */
+  responsesCompletedStatus?: boolean;
   /** False when a known shell contains unknown content that cannot prove a prefix. */
   prefixKnown?: boolean;
   /** Full, uncapped per-format identity projection hash; never hashes display labels. */
@@ -62,6 +71,8 @@ export interface NormalizedRequest {
   userId: string | null;
   tokenId: string | null;
   identity: DeclaredIdentity | null;
+  startedAt: number | null;
+  codexCompaction?: boolean;
   completeness: Completeness;
   announcedOutput: AnnouncedOutputItem[];
   announcementsValid: boolean;

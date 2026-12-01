@@ -1,6 +1,6 @@
 import { type Envelope, object } from '../../contracts';
 import { hash } from '../codec';
-import { identityId, isolationDomain, parseCodexIdentity } from '../identity';
+import { identityId, isolationDomain, parseCodexIdentity, reportStartTime } from '../identity';
 import { alphaSearch } from './alpha-search';
 import { chat } from './chat';
 import { claude } from './claude';
@@ -55,9 +55,19 @@ export function leadingHistoryCount(input: NormalizedMessage[]): number {
   return 0;
 }
 export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
-  const protocol = string(envelope.context.format);
+  const format = string(envelope.context.format);
   const report = envelope.report;
   const body = object(object(report.request).body);
+  // The gateway exposes /responses/compact as a separate format. Only an
+  // explicitly identified Codex compact shares the Responses identity domain.
+  const responsesFormat = format === 'openai_responses' || format === 'openai_responses_compaction';
+  const responsesDomain = responsesFormat ? isolationDomain(envelope, 'openai_responses') : null;
+  const declared = parseCodexIdentity(body, responsesDomain);
+  const identity = format === 'openai_responses_compaction' && !declared?.turnKey ? null : declared;
+  const codexCompaction = Boolean(
+    identity && (format === 'openai_responses_compaction' || identity.requestKind === 'compaction'),
+  );
+  const protocol = codexCompaction ? 'openai_responses' : format;
   const response = object(report.response);
   const final = object(response.body);
   const events = capturedEvents(response.events);
@@ -67,7 +77,7 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
       adapted = chat(body, final, events);
       break;
     case 'openai_responses':
-      adapted = responses(body, final, events);
+      adapted = responses(body, final, events, codexCompaction);
       break;
     case 'claude':
       adapted = claude(body, final, events);
@@ -105,7 +115,10 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   }));
   const evidence =
     completeness === 'error' ? [] : completeness === 'complete' ? output : completedPrefix(output);
-  const domain = isolationDomain(envelope, protocol);
+  const domain =
+    responsesFormat && protocol === 'openai_responses'
+      ? responsesDomain
+      : isolationDomain(envelope, protocol);
   const previousResponseId =
     protocol === 'openai_responses' &&
     typeof body.previous_response_id === 'string' &&
@@ -119,14 +132,17 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   const inputChain = previousResponseId ? null : (inputPrefixes.at(-1) ?? null);
   const retryInputChain = inputPrefixes.at(-1) ?? hash('cl-chain-v1');
   const evidenceChain =
-    !previousResponseId && completeness !== 'error' && inputEligible && hasContent(evidence)
+    !codexCompaction &&
+    !previousResponseId &&
+    completeness !== 'error' &&
+    inputEligible &&
+    hasContent(evidence)
       ? (chainHashes(evidence, inputPrefixes.at(-1) ?? 'cl-chain-v1').at(-1) ?? null)
       : null;
   const leading = leadingHistoryCount(input);
   const lastUserText = input.reduce((latest, m) => m.userText || latest, '');
   const titleText =
     input.slice(leading).find((m) => m.userText.length > 0)?.userText ?? lastUserText;
-  const identity = chatProtocols.has(protocol) ? parseCodexIdentity(body, domain) : null;
   const announcementsValid =
     completeness === 'partial' &&
     identity !== null &&
@@ -139,6 +155,8 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
     userId: identityId(object(report.user).id),
     tokenId: identityId(object(report.token).id),
     identity,
+    ...(codexCompaction && { codexCompaction }),
+    startedAt: reportStartTime(report.startedAt),
     completeness,
     announcedOutput: announcementsValid ? (adapted.announcedOutput ?? []) : [],
     announcementsValid,

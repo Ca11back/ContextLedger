@@ -1,19 +1,15 @@
 ---
 changelogVersion: 1
 plugin: "ca11back_contextledger"
-version: "0.3.3"
+version: "0.3.4"
 locale: "en"
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
 
-## [0.3.3]
+## [0.3.4]
 
-### Added
+### Changed
 
-- Choose which users or API keys to record or exclude for each ContextLedger instance.
-
-### Removed
-
-- Omit Responses stream padding from uploads, including streams whose events are kept after an interruption or truncation.
+- Skip confirmed Codex Responses connection prewarms before uploading. Real continuations, errors, and ambiguous records remain auditable.

@@ -790,7 +790,7 @@ function declaredInteraction(
   return env;
 }
 
-function answer(phase: 'commentary' | 'final_answer', ...texts: string[]) {
+function answer(phase: 'commentary' | 'partial_answer' | 'final_answer', ...texts: string[]) {
   return {
     type: 'message',
     role: 'assistant',
@@ -798,6 +798,428 @@ function answer(phase: 'commentary' | 'final_answer', ...texts: string[]) {
     content: texts.map((text) => ({ type: 'output_text', text })),
   };
 }
+
+function replayOrigin(thread: string, request: string, fields: Record<string, unknown> = {}) {
+  const env = declaredInteraction(
+    thread,
+    'original',
+    request,
+    [{ role: 'user', content: 'Observe the answer' }],
+    [],
+  );
+  env.report.startedAt = 500;
+  env.report.response = {
+    stream: true,
+    status: 200,
+    truncated: true,
+    events: [
+      {
+        data: {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { ...answer('final_answer'), id: 'msg_captured', status: 'in_progress' },
+        },
+      },
+      {
+        data: {
+          type: 'response.output_text.delta',
+          output_index: 0,
+          content_index: 0,
+          item_id: 'msg_captured',
+          delta: 'Captured ',
+        },
+      },
+    ],
+    ...fields,
+  };
+  return env;
+}
+
+function replayWitness(
+  thread: string,
+  request: string,
+  text: string,
+  fields: Record<string, unknown> = {},
+) {
+  const env = declaredInteraction(
+    thread,
+    'later',
+    request,
+    [
+      { ...answer('final_answer', text), id: 'msg_captured', status: 'completed', ...fields },
+      { role: 'user', content: 'Follow-up' },
+    ],
+    [],
+  );
+  env.report.startedAt = 1000;
+  return env;
+}
+
+function selectedReply(store: Ledger, row: Awaited<ReturnType<typeof insert>>) {
+  const result = interactions(
+    store,
+    row.conversation,
+    new URLSearchParams({ anchor: String(row.turn) }),
+  );
+  return result.interactions
+    .find((interaction) => interaction.id === result.anchor?.interactionId)!
+    .messages.find((message) => message.kind === 'assistant');
+}
+
+test('Responses shows captured text and verifies exact later replay with independent raw evidence', async () => {
+  const store = fixture();
+  const originalEnv = replayOrigin('replay-identity', 'capture-1');
+  const original = await insert(store, originalEnv);
+  expect(selectedReply(store, original)).toMatchObject({
+    text: 'Captured ',
+    partial: true,
+    truncated: true,
+    source: { recordId: original.id },
+  });
+  const long = `Captured ${'字'.repeat(2038)}😀${'尾'.repeat(17000)}`;
+  const wrongDomain = replayWitness('replay-identity', 'other-token', long);
+  wrongDomain.report.token = { id: 99 };
+  for (const env of [
+    wrongDomain,
+    replayWitness('different-fork', 'other-thread', long),
+    replayWitness('replay-identity', 'other-phase', long, { phase: 'partial_answer' }),
+    replayWitness('replay-identity', 'in-progress', long, { status: 'in_progress' }),
+    replayWitness('replay-identity', 'without-explicit-status', long, { status: undefined }),
+    replayWitness('replay-identity', 'missing-id', long, { id: undefined }),
+    replayWitness('replay-identity', 'user-role', long, { role: 'user' }),
+    replayWitness('replay-identity', 'older', long),
+  ]) {
+    if (env.report.requestId === 'older') env.report.startedAt = 499;
+    await insert(store, env);
+    expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
+  }
+  const replayEnv = replayWitness('replay-identity', 'verified', long);
+  const replay = await insert(store, replayEnv);
+  const verified = selectedReply(store, original)!;
+  expect(verified).toMatchObject({
+    id: `${original.id}:output:0`,
+    verifiedBy: { recordId: replay.id, requestId: 'verified' },
+    source: { recordId: original.id, requestId: 'capture-1' },
+    truncated: true,
+  });
+  expect(verified.partial).toBeUndefined();
+  expect(verified.text).toHaveLength(2047);
+  expect(verified.continuation).toBeString();
+  let chunkToken = verified.continuation;
+  let total = verified.text;
+  while (chunkToken) {
+    const chunk = textContinuation(store, chunkToken);
+    expect(chunk.offset).toBe(total.length);
+    expect(chunk.messageId).toBe(verified.id);
+    total += chunk.text;
+    chunkToken = chunk.continuation;
+  }
+  expect(total).toBe(long);
+  expect(JSON.parse(store.restore(original.id).toString())).toEqual(originalEnv);
+  expect(JSON.parse(store.restore(replay.id).toString())).toEqual(replayEnv);
+  const originalSteps = interactionSteps(
+    store,
+    original.conversation,
+    new URLSearchParams({ interaction: String(original.id) }),
+  );
+  expect(originalSteps.fragments).toContainEqual(
+    expect.objectContaining({
+      type: 'chunk',
+      text: 'Captured ',
+    }),
+  );
+
+  const identical = await insert(
+    store,
+    replayWitness('replay-identity', 'duplicate-evidence', long),
+  );
+  const conflict = await insert(
+    store,
+    replayWitness('replay-identity', 'conflict', 'Captured differently'),
+  );
+  expect(selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
+  expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
+  error(() => textContinuation(store, verified.continuation!), 404);
+  remove(store, conflict.id);
+  remove(store, replay.id);
+  expect(selectedReply(store, original)?.verifiedBy?.recordId).toBe(identical.id);
+  expect(textContinuation(store, verified.continuation!).text).toStartWith('😀');
+  remove(store, identical.id);
+  expect(selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
+  expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
+});
+
+test('Responses handles a late original report and keeps request failure independent from witness proof', async () => {
+  const store = fixture();
+  const replay = await insert(
+    store,
+    replayWitness('late-original', 'replay-first', 'Captured exactly'),
+  );
+  const failed = await insert(
+    store,
+    replayOrigin('late-original', 'arrives-later', { status: 502, truncated: false }),
+  );
+  expect(selectedReply(store, failed)).toMatchObject({
+    text: 'Captured exactly',
+    failed: true,
+    truncated: false,
+    verifiedBy: { recordId: replay.id },
+  });
+  expect(store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
+    count: 1,
+  });
+  remove(store, failed.id);
+  expect(store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
+    count: 0,
+  });
+});
+
+test('Responses declines ambiguous origins and recovers a proof when only one origin remains', async () => {
+  const store = fixture();
+  const primary = await insert(store, replayOrigin('duplicate-origin', 'primary'));
+  const duplicate = await insert(store, replayOrigin('duplicate-origin', 'duplicate'));
+  const witness = await insert(
+    store,
+    replayWitness('duplicate-origin', 'witness', 'Captured and verified'),
+  );
+  const countProofs = () =>
+    store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get();
+  expect(countProofs()).toEqual({ count: 0 });
+  expect(selectedReply(store, primary)?.verifiedBy).toBeUndefined();
+  remove(store, duplicate.id);
+  expect(selectedReply(store, primary)?.verifiedBy?.recordId).toBe(witness.id);
+  expect(countProofs()).toEqual({ count: 1 });
+
+  const completeCollision = await insert(
+    store,
+    declaredInteraction(
+      'duplicate-origin',
+      'distinct-turn',
+      'complete-collision',
+      [{ role: 'user', content: 'new' }],
+      [{ ...answer('final_answer', 'Reused message id'), id: 'msg_captured', status: 'completed' }],
+    ),
+  );
+  expect(selectedReply(store, primary)?.verifiedBy).toBeUndefined();
+  remove(store, completeCollision.id);
+  expect(selectedReply(store, primary)?.verifiedBy?.recordId).toBe(witness.id);
+});
+
+test('Codex stage, user supplement and final answer retain their observed order', async () => {
+  const store = fixture();
+  const first = await insert(
+    store,
+    declaredInteraction(
+      'stage-order',
+      'same-turn',
+      'stage',
+      [{ role: 'user', content: 'Question' }],
+      [answer('commentary', 'Process'), answer('partial_answer', 'First section')],
+    ),
+  );
+  const finish = await insert(
+    store,
+    declaredInteraction(
+      'stage-order',
+      'same-turn',
+      'finish',
+      [{ role: 'user', content: 'Supplement' }],
+      [answer('final_answer', 'Final section')],
+      'stage',
+    ),
+  );
+  expect(finish.conversation).toBe(first.conversation);
+  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  expect(result.messages.map(({ stage, text }) => [stage ?? false, text])).toEqual([
+    [false, 'Question'],
+    [true, 'First section'],
+    [false, 'Supplement'],
+    [false, 'Final section'],
+  ]);
+});
+
+test('Codex history only suppresses a repeated prompt with the same source ID and content', async () => {
+  const store = fixture();
+  const prompt = { id: 'original-prompt', type: 'message', role: 'user', content: 'Repeat' };
+  const first = await insert(
+    store,
+    declaredInteraction(
+      'prompt-identity',
+      'same-turn',
+      'start',
+      [prompt],
+      [answer('commentary', 'process')],
+    ),
+  );
+  await insert(
+    store,
+    declaredInteraction(
+      'prompt-identity',
+      'same-turn',
+      'window-reset',
+      [
+        { type: 'compaction', encrypted_content: 'older context' },
+        prompt,
+        { ...prompt, id: 'another' },
+      ],
+      [answer('final_answer', 'Done')],
+    ),
+  );
+  const prompts = () =>
+    interactions(store, first.conversation, new URLSearchParams())
+      .interactions[0]!.messages.filter(({ kind }) => kind === 'user')
+      .map(({ text }) => text);
+  expect(prompts()).toEqual(['Repeat', 'Repeat']);
+  remove(store, first.id);
+  expect(prompts()).toEqual(['Repeat', 'Repeat']);
+});
+
+test('non-Codex streaming views honor protocol-specific answers, tools and incomplete tails', async () => {
+  const store = fixture();
+  const event = (type: string, data: Record<string, unknown>) => ({ event: type, data });
+  const responses = (stop: 'answer' | 'tool' | 'partial') => [
+    event('response.output_item.added', {
+      output_index: 0,
+      item: { role: 'assistant', type: 'message', content: [], id: 'msg', status: 'in_progress' },
+    }),
+    event('response.output_text.delta', {
+      output_index: 0,
+      item_id: 'msg',
+      content_index: 0,
+      delta: 'Seen',
+    }),
+    ...(stop === 'partial'
+      ? []
+      : [
+          event('response.completed', {
+            response: {
+              status: 'completed',
+              output: [
+                {
+                  role: 'assistant',
+                  type: 'message',
+                  content: [{ type: 'output_text', text: 'Seen' }],
+                  id: 'msg',
+                },
+                ...(stop === 'tool'
+                  ? [{ type: 'function_call', id: 'tool', call_id: 'call', arguments: '{}' }]
+                  : []),
+              ],
+            },
+          }),
+        ]),
+  ];
+  const chat = (reason: string) => [
+    {
+      data: {
+        choices: [
+          { index: 1, delta: { role: 'assistant', content: 'Alternative' }, finish_reason: 'stop' },
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              content: 'Seen',
+              ...(reason === 'tool_calls' && {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call',
+                    type: 'function',
+                    function: { name: 'lookup', arguments: '{}' },
+                  },
+                ],
+              }),
+            },
+            finish_reason: reason,
+          },
+        ],
+      },
+    },
+  ];
+  const claude = (reason: string) => [
+    event('message_start', { message: { id: 'claude', content: [] } }),
+    event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+    event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Seen' } }),
+    event('content_block_stop', { index: 0 }),
+    ...(reason === 'tool_use'
+      ? [
+          event('content_block_start', {
+            index: 1,
+            content_block: { type: 'tool_use', name: 'lookup', id: 'call', input: {} },
+          }),
+          event('content_block_stop', { index: 1 }),
+        ]
+      : []),
+    event('message_delta', { delta: { stop_reason: reason } }),
+    event('message_stop', {}),
+  ];
+  const gemini = (reason: string, tool = false) => [
+    {
+      data: {
+        candidates: [
+          { index: 1, content: { parts: [{ text: 'Alternative' }] }, finishReason: 'STOP' },
+          {
+            index: 0,
+            content: {
+              parts: [
+                { text: 'Seen' },
+                ...(tool ? [{ functionCall: { name: 'lookup', args: {} } }] : []),
+              ],
+            },
+            finishReason: reason,
+          },
+        ],
+      },
+    },
+  ];
+  for (const [format, question, success, tool, incomplete] of [
+    [
+      'openai_responses',
+      { input: 'Question' },
+      responses('answer'),
+      responses('tool'),
+      responses('partial'),
+    ],
+    [
+      'openai',
+      { messages: [{ role: 'user', content: 'Question' }] },
+      chat('stop'),
+      chat('tool_calls'),
+      chat('length'),
+    ],
+    [
+      'claude',
+      { messages: [{ role: 'user', content: 'Question' }] },
+      claude('end_turn'),
+      claude('tool_use'),
+      claude('max_tokens'),
+    ],
+    [
+      'gemini',
+      { contents: [{ role: 'user', parts: [{ text: 'Question' }] }] },
+      gemini('STOP'),
+      gemini('STOP', true),
+      gemini('MAX_TOKENS'),
+    ],
+  ] as const) {
+    const observe = async (events: readonly unknown[], status = 200) => {
+      const env = envelope([], [], {}, format);
+      env.report.request = { body: question };
+      env.report.response = { status, events, stream: true };
+      return selectedReply(store, await insert(store, env));
+    };
+    const full = await observe(success);
+    expect(full?.text).toBe('Seen');
+    expect(full?.partial).toBeUndefined();
+    expect(await observe(tool)).toBeUndefined();
+    expect(await observe(incomplete)).toMatchObject({ text: 'Seen', partial: true });
+    expect(await observe(incomplete, 502)).toMatchObject({
+      text: 'Seen',
+      failed: true,
+      partial: true,
+    });
+  }
+});
 
 test('interaction pages keep prompts and a pinned finish across bounded, on-demand process pages', async () => {
   const store = fixture();
@@ -991,6 +1413,43 @@ test('interaction browsing exposes refusal evidence and validates route inputs',
   expect(read('?anchor=1&start=first').status).toBe(400);
   expect(read('?messages=bad').status).toBe(400);
   expect(read('?cursor=bad').status).toBe(400);
+});
+
+test('a Codex compaction process step leaves the last unmarked model answer visible', async () => {
+  const store = fixture();
+  const first = await insert(
+    store,
+    declaredInteraction(
+      'compacted-unmarked-answer',
+      'same-interaction',
+      'model-answer',
+      [{ role: 'user', content: 'Audit question' }],
+      [
+        {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Delivered' }],
+        },
+      ],
+    ),
+  );
+  const compaction = declaredInteraction(
+    'compacted-unmarked-answer',
+    'same-interaction',
+    'compaction',
+    [],
+    [{ type: 'compaction', encrypted_content: 'opaque' }],
+  );
+  compaction.context.format = 'openai_responses_compaction';
+  const compact = await insert(store, compaction);
+  expect(compact.conversation).toBe(first.conversation);
+
+  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  expect(result.stepCount).toBe(2);
+  expect(result.messages.map(({ kind, text }) => [kind, text])).toEqual([
+    ['user', 'Audit question'],
+    ['assistant', 'Delivered'],
+  ]);
 });
 
 test('earlier unmarked output does not become the final answer after an observed failure', async () => {
