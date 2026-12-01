@@ -4,7 +4,7 @@ import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import brandMark from '../assets/brand/contextledger-mark-128.png';
 import { bytes, dateTime } from '../client/format';
 import { lookupQuery, metricsQuery, uploadsQuery } from '../client/queries';
-import type { AppSearch } from '../client/search';
+import { type AppSearch, validateAppSearch } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
 import type { LookupCandidate } from '../conversation-contracts';
 import { Icon } from './Icon';
@@ -18,7 +18,15 @@ function isTyping(target: EventTarget | null) {
   );
 }
 
-function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
+function SearchBox({
+  search,
+  go,
+  revisitTurn,
+}: {
+  search: AppSearch;
+  go: Navigate;
+  revisitTurn?: () => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const id = useId();
   const [draft, setDraft] = useState('');
@@ -49,31 +57,32 @@ function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
   const openCandidate = (candidate: LookupCandidate) => {
     setSubmitted('');
     setDraft('');
-    if (candidate.conversationId !== null)
+    if (candidate.conversationId !== null) {
+      if (search.c === candidate.conversationId && search.t === candidate.turnIndex)
+        revisitTurn?.();
       go({
         ...search,
         tab: undefined,
-        pane: undefined,
         c: candidate.conversationId,
         t: candidate.turnIndex ?? undefined,
         r: undefined,
       });
-    else
+    } else {
       go({
         ...search,
         tab: 'requests',
-        pane: undefined,
         c: undefined,
         t: undefined,
         r: candidate.recordId,
       });
+    }
   };
   const handleResult = useEffectEvent((value: string, candidates: LookupCandidate[]) => {
     if (candidates.length === 1 && candidates[0]) openCandidate(candidates[0]);
     else if (candidates.length === 0) {
       setSubmitted('');
       setDraft('');
-      go({ ...search, tab: undefined, pane: 'list', title: value });
+      go({ ...search, tab: undefined, title: value });
     }
   });
   const result = lookup.data;
@@ -119,7 +128,6 @@ function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
           }}
           placeholder="搜索会话标题或粘贴请求编号"
           maxLength={512}
-          enterKeyHint="search"
           spellCheck={false}
           autoComplete="off"
         />
@@ -150,7 +158,7 @@ function SearchBox({ search, go }: { search: AppSearch; go: Navigate }) {
                       onClick={() => openCandidate(candidate)}
                     >
                       {dateTime(candidate.receivedAt)} · 来源 {candidate.source}
-                      {candidate.turnIndex ? ` · 第 ${candidate.turnIndex} 轮` : ' · 单条请求'}
+                      {candidate.turnIndex ? ` · 请求步骤 ${candidate.turnIndex}` : ' · 单条请求'}
                     </button>
                   </li>
                 ))}
@@ -195,11 +203,13 @@ export function TopBar({
   go,
   refresh,
   activity = false,
+  revisitTurn,
 }: {
   search: AppSearch;
   go: Navigate;
   refresh: () => void;
   activity?: boolean;
+  revisitTurn?: () => void;
 }) {
   const metrics = useQuery(metricsQuery);
   const stats = metrics.data;
@@ -216,25 +226,31 @@ export function TopBar({
         <span>ContextLedger</span>
       </Link>
       <nav className="tabs" aria-label="管理视图">
-        <button
-          type="button"
-          aria-pressed={!activity && search.tab !== 'requests'}
-          onClick={() => go({ ...search, tab: undefined, pane: 'list' })}
+        <Link
+          to="/"
+          search={validateAppSearch({ ...search, tab: undefined })}
+          activeOptions={{ exact: true }}
+          inactiveProps={{
+            'aria-current': !activity && search.tab !== 'requests' ? 'page' : undefined,
+          }}
         >
           会话
-        </button>
-        <button
-          type="button"
-          aria-pressed={!activity && search.tab === 'requests'}
-          onClick={() => go({ ...search, tab: 'requests', pane: 'list' })}
+        </Link>
+        <Link
+          to="/"
+          search={validateAppSearch({ ...search, tab: 'requests' })}
+          activeOptions={{ exact: true }}
+          inactiveProps={{
+            'aria-current': !activity && search.tab === 'requests' ? 'page' : undefined,
+          }}
         >
           请求
-        </button>
-        <Link to="/activity" activeOptions={{ exact: true }}>
+        </Link>
+        <Link to="/activity" activeOptions={{ exact: true, includeSearch: false }}>
           活动总览
         </Link>
       </nav>
-      <SearchBox search={search} go={go} />
+      <SearchBox search={search} go={go} revisitTurn={revisitTurn} />
       <div className="top-status">
         <UploadIndicator />
         {stats && (

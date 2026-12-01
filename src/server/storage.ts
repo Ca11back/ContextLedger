@@ -7,6 +7,14 @@ import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
 import type { Config } from './config';
 import { LedgerError } from './errors';
 import {
+  assertInteractions,
+  backfillInteractions,
+  dropRetiredReadingColumns,
+  InteractionIndex,
+  installInteractionSchema,
+  interactionProjectionCost,
+} from './interaction-index';
+import {
   backfillConversations,
   backfillSearches,
   ConversationIndex,
@@ -25,6 +33,33 @@ interface ObjectRow {
   codec: string;
   compressed: Uint8Array;
   refcount: number;
+}
+export function restoreRecord(db: Database, id: number, checkDerivedRefcounts = true): Uint8Array {
+  const root = db.query<Root, [number]>('SELECT * FROM requests WHERE id=?').get(id);
+  if (!root) throw new LedgerError(404, 'record_not_found');
+  try {
+    const bytes =
+      root.storage_mode === 'whole_zstd'
+        ? Bun.zstdDecompressSync(root.payload)
+        : Buffer.concat(
+            decodeParts(root.payload).map((part) => {
+              if ('literal' in part) return Buffer.from(part.literal);
+              const item = db
+                .query<ObjectRow, [string]>('SELECT * FROM objects WHERE hash=?')
+                .get(part.hash);
+              if (!item || (checkDerivedRefcounts && item.refcount < 1))
+                throw new LedgerError(500, 'missing_object');
+              const restored = Bun.zstdDecompressSync(item.compressed);
+              verify(restored, part.hash, item.length);
+              return restored;
+            }),
+          );
+    verify(bytes, root.body_hash, root.body_length);
+    return bytes;
+  } catch (error) {
+    if (error instanceof LedgerError) throw error;
+    throw new LedgerError(500, 'stored_content_integrity_error');
+  }
 }
 interface StorageSpace {
   allocated: number;
@@ -48,6 +83,7 @@ const autoCheckpointPages = 128;
 export class Ledger {
   readonly db: Database;
   readonly conversations: ConversationIndex;
+  private readonly interactions: InteractionIndex;
   private readonly pageSize: number;
   private maintenanceRunning = false;
   private owner = crypto.randomUUID();
@@ -94,15 +130,25 @@ export class Ledger {
       CREATE TABLE IF NOT EXISTS pending_pins(upload_id TEXT NOT NULL REFERENCES uploads(upload_id) ON DELETE CASCADE, hash TEXT NOT NULL, length INTEGER NOT NULL, idx INTEGER NOT NULL, priority INTEGER NOT NULL, PRIMARY KEY(upload_id,hash));
       CREATE INDEX IF NOT EXISTS pending_pins_hash ON pending_pins(hash);
       `);
-      if (version === 2 || version === 3 || version === 4)
+      if (version === 2 || version === 3 || version === 4) {
         backfillConversations(this.db, (id) => this.restore(id));
-      else if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
-      else if (version === 0)
+      } else if (version === 0) {
         this.transaction(() => {
           installConversationSchema(this.db);
+          installInteractionSchema(this.db);
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
+      } else if (version < SCHEMA_VERSION) {
+        if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
+        backfillInteractions(this.db, (id) => this.restore(id));
+        this.transaction(() => {
+          assertInteractions(this.db);
+          dropRetiredReadingColumns(this.db);
+          this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+        });
+      }
       this.conversations = new ConversationIndex(this.db);
+      this.interactions = new InteractionIndex(this.db);
       this.pageSize = this.db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
     } catch (error) {
       this.db.close();
@@ -170,7 +216,12 @@ export class Ledger {
           'SELECT coalesce(sum(length(CAST(call_id AS BLOB))+768),0) FROM tool_output_candidates',
         ) +
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+512),0) FROM tool_output_parts') +
-        scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links'),
+        scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links') +
+        scalar('SELECT coalesce(sum(length(group_key)+256),0) FROM interaction_groups') +
+        scalar('SELECT count(*)*256 FROM interaction_steps') +
+        scalar(
+          'SELECT coalesce(sum(length(CAST(preview_json AS BLOB))+256),0) FROM interaction_messages',
+        ),
       ...this.storageCounters(),
       objects: scalar('SELECT count(*) FROM objects'),
     };
@@ -275,6 +326,7 @@ export class Ledger {
         (sum, part) => sum + 3 * Buffer.byteLength(part.callId) + 2048,
         0,
       ) +
+      interactionProjectionCost(normalized) +
       16_384 +
       Buffer.byteLength(normalized.responseId ?? '') +
       Buffer.byteLength(normalized.previousResponseId ?? '') +
@@ -329,7 +381,7 @@ export class Ledger {
       received_at: options.receivedAt ?? options.now?.() ?? Date.now(),
     };
     const conversationPrepared = this.conversations.prepare(normalized, indexMeta);
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const committedAt = options.now?.() ?? Date.now();
       const existing = this.db
         .query<Root, [string, string]>('SELECT * FROM requests WHERE source=? AND upload_id=?')
@@ -398,11 +450,12 @@ export class Ledger {
           options.manifestHash ?? null,
         );
       const id = Number(result.lastInsertRowid);
-      this.conversations.insert(
+      const membership = this.conversations.insert(
         id,
         { ...indexMeta, received_at: options.receivedAt ?? committedAt },
         conversationPrepared,
       );
+      if (membership) this.interactions.insert(membership, normalized);
       if (options.finalizeUpload) {
         const changed = this.db
           .query(
@@ -421,33 +474,14 @@ export class Ledger {
       }
       return { id, duplicate: false, hash: bodyHash };
     });
+    // SQLite can rewrite shared object overflow pages when changing refcounts.
+    // Reclaim their WAL frames if the commit exceeded the allocation estimate.
+    if (this.storageSpace().allocated > this.config.maxStorageBytes && !this.checkpoint())
+      this.pressure = 'wal_checkpoint_blocked';
+    return result;
   }
   restore(id: number, checkDerivedRefcounts = true): Uint8Array {
-    const root = this.db.query<Root, [number]>('SELECT * FROM requests WHERE id=?').get(id);
-    if (!root) throw new LedgerError(404, 'record_not_found');
-    try {
-      const bytes =
-        root.storage_mode === 'whole_zstd'
-          ? Bun.zstdDecompressSync(root.payload)
-          : Buffer.concat(
-              decodeParts(root.payload).map((part) => {
-                if ('literal' in part) return Buffer.from(part.literal);
-                const item = this.db
-                  .query<ObjectRow, [string]>('SELECT * FROM objects WHERE hash=?')
-                  .get(part.hash);
-                if (!item || (checkDerivedRefcounts && item.refcount < 1))
-                  throw new LedgerError(500, 'missing_object');
-                const restored = Bun.zstdDecompressSync(item.compressed);
-                verify(restored, part.hash, item.length);
-                return restored;
-              }),
-            );
-      verify(bytes, root.body_hash, root.body_length);
-      return bytes;
-    } catch (error) {
-      if (error instanceof LedgerError) throw error;
-      throw new LedgerError(500, 'stored_content_integrity_error');
-    }
+    return restoreRecord(this.db, id, checkDerivedRefcounts);
   }
   detail(id: number) {
     const meta = this.db
@@ -646,7 +680,9 @@ export class Ledger {
   integrity(rebuild = false) {
     const check = () => {
       const expected = new Map<string, number>();
-      for (const root of this.db.query<Root, []>('SELECT * FROM requests').all()) {
+      let checked = 0;
+      for (const root of this.db.query<Root, []>('SELECT * FROM requests').iterate()) {
+        checked++;
         this.restore(root.id, false);
         if (root.storage_mode === 'item_cas')
           for (const ref of new Set(
@@ -655,7 +691,7 @@ export class Ledger {
             expected.set(ref, (expected.get(ref) ?? 0) + 1);
       }
       const errors: string[] = [];
-      for (const item of this.db.query<ObjectRow, []>('SELECT * FROM objects').all()) {
+      for (const item of this.db.query<ObjectRow, []>('SELECT * FROM objects').iterate()) {
         verify(Bun.zstdDecompressSync(item.compressed), item.hash, item.length);
         const count = expected.get(item.hash) ?? 0;
         if (item.refcount !== count) {
@@ -664,7 +700,8 @@ export class Ledger {
             this.db.query('UPDATE objects SET refcount=? WHERE hash=?').run(count, item.hash);
         }
       }
-      return { checked: this.metrics().records, mismatches: errors.length, rebuilt: rebuild };
+      assertInteractions(this.db);
+      return { checked, mismatches: errors.length, rebuilt: rebuild };
     };
     return rebuild ? this.transaction(check) : this.db.transaction(check).deferred();
   }

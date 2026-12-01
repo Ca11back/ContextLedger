@@ -13,6 +13,7 @@ import {
   conversationHttp,
   conversations,
   fragments,
+  interactionSteps,
   lookup,
   relations,
   requestDetail,
@@ -21,6 +22,7 @@ import {
   turns,
 } from '../src/server/conversation-api';
 import { LedgerError } from '../src/server/errors';
+import { interactionMessages, interactions } from '../src/server/interaction-api';
 import { canonicalJson } from '../src/server/normalize';
 import { Ledger } from '../src/server/storage';
 import { estimatePartial } from './support/partial-estimate';
@@ -139,6 +141,8 @@ test('every new endpoint authenticates independently and sends no-store on error
     'branches',
     'subagents',
     'turns',
+    'interactions',
+    'steps',
     'fragments',
     'text',
     'requests',
@@ -188,7 +192,8 @@ test('single-request metadata is authenticated, validates ids, and never restore
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('no-store');
   expect(await response.json()).toEqual(expected);
-  expect(expected.incompleteReason).toBeNull();
+  expect(expected).not.toHaveProperty('incompleteReason');
+  expect(expected).not.toHaveProperty('completeness');
   expect(expected.search).toBeNull();
   expect(requestDetail(store, root.id)).toEqual(expected);
   for (const invalid of ['', '0', '-1', '01', '1.5', '9007199254740992']) {
@@ -305,17 +310,23 @@ test('maximal escaped search summaries page within the JSON byte limit without l
   error(() => fragments(store, consumer.conversation, new URLSearchParams()), 413);
 });
 
-test('stored incomplete reasons appear in request rows, turn summaries and fragment headers', async () => {
+test('request rows and step headers expose only observed failures and capture truncation', async () => {
   const store = fixture();
-  for (const reason of ['truncated', 'no_terminal', null] as const) {
-    const row = await insert(store);
-    store.db.query('UPDATE requests SET incomplete_reason=? WHERE id=?').run(reason, row.id);
-    expect(requestDetail(store, row.id).incompleteReason).toBe(reason);
-    expect(turns(store, row.conversation, new URLSearchParams()).turns[0]!.incompleteReason).toBe(
-      reason,
-    );
+  for (const [status, truncated] of [
+    [200, true],
+    [503, false],
+    [200, false],
+  ] as const) {
+    const env = envelope();
+    env.report.response = { ...(env.report.response as object), status, truncated };
+    const row = await insert(store, env);
+    const expected = { failed: status >= 400, truncated };
+    expect(requestDetail(store, row.id)).toMatchObject(expected);
+    expect(turns(store, row.conversation, new URLSearchParams()).turns[0]).toMatchObject(expected);
     const header = collect(store, row.conversation).all.find((f) => f.type === 'turn');
-    expect(header?.type === 'turn' && header.turn.incompleteReason).toBe(reason);
+    expect(header?.type === 'turn' && header.turn).toMatchObject(expected);
+    expect(header?.type === 'turn' && header.turn).not.toHaveProperty('completeness');
+    expect(header?.type === 'turn' && header.turn).not.toHaveProperty('incompleteReason');
   }
 });
 
@@ -525,7 +536,7 @@ test('conversation usage totals count failed and superseded own turns and recove
   expect(fail.conversation).toBe(root.conversation);
   expect(success.conversation).toBe(root.conversation);
   expect(turns(store, root.conversation, new URLSearchParams()).turns[1]).toMatchObject({
-    completeness: 'error',
+    failed: true,
     superseded: true,
   });
   const branchRow = conversationDetail(store, branch.conversation).conversation;
@@ -686,7 +697,7 @@ test('lists preserve zero versus null, filters, activity overlap, opaque scope a
   expect(
     conversations(
       store,
-      new URLSearchParams({ user: 'user', token: 'token', model: 'model', status: 'complete' }),
+      new URLSearchParams({ user: 'user', token: 'token', model: 'model' }),
     ).rows.map((r) => r.id),
   ).toEqual([a.conversation]);
   error(
@@ -699,6 +710,8 @@ test('lists preserve zero versus null, filters, activity overlap, opaque scope a
     { from: '-1' },
     { from: '2', to: '1' },
     { status: 'future' },
+    { status: 'complete' },
+    { status: 'partial' },
     { kind: 'future' },
     { from: '1e3' },
     { user: '' },
@@ -749,9 +762,278 @@ test('lookup is exact, returns multiple candidates newest first, including non-c
   const result = lookup(store, new URLSearchParams({ q: 'gateway-id' }));
   expect(result.candidates.map((c) => c.recordId)).toEqual([b.id, a.id]);
   expect(result.candidates[0]!.conversationId).toBeNull();
+  expect(result.candidates.map((candidate) => candidate.interactionId)).toEqual([null, a.id]);
   expect(lookup(store, new URLSearchParams({ q: 'gateway' })).candidates).toEqual([]);
   bounded(result);
   error(() => lookup(store, new URLSearchParams()), 400);
+});
+
+function declaredInteraction(
+  thread: string,
+  group: string,
+  requestId: string,
+  input: unknown[],
+  output: unknown[],
+  previousRequestId?: string,
+) {
+  const env = envelope(input, output, {
+    client_metadata: {
+      'x-codex-turn-metadata': JSON.stringify({ thread_id: thread, turn_id: group }),
+    },
+    ...(previousRequestId ? { previous_response_id: `resp-${previousRequestId}` } : {}),
+  });
+  env.report.requestId = requestId;
+  env.report.response = {
+    status: 200,
+    body: { id: `resp-${requestId}`, status: 'completed', output },
+  };
+  return env;
+}
+
+function answer(phase: 'commentary' | 'final_answer', ...texts: string[]) {
+  return {
+    type: 'message',
+    role: 'assistant',
+    phase,
+    content: texts.map((text) => ({ type: 'output_text', text })),
+  };
+}
+
+test('interaction pages keep prompts and a pinned finish across bounded, on-demand process pages', async () => {
+  const store = fixture();
+  const thread = 'api-interaction-thread';
+  const first = await insert(
+    store,
+    declaredInteraction(
+      thread,
+      'first',
+      'first',
+      [{ role: 'user', content: 'First question' }],
+      [answer('final_answer', 'First final')],
+    ),
+  );
+  const insertStep = (request: string, input: unknown[], output: unknown[], previous: string) =>
+    insert(store, declaredInteraction(thread, 'middle', request, input, output, previous));
+  const second = await insertStep(
+    'middle-0',
+    [{ role: 'user', content: 'Middle question' }],
+    [answer('commentary', 'Process explanation')],
+    'first',
+  );
+  const steps = [second];
+  const secondText = 'Repeated real supplementary user text';
+  for (let i = 1; i <= 30; i++) {
+    const callID = `call-${i}`;
+    const inputs =
+      i <= 5
+        ? [{ role: 'user', content: secondText }]
+        : [{ type: 'function_call_output', call_id: `call-${i - 1}`, output: 'Raw tool result' }];
+    steps.push(
+      await insertStep(
+        `middle-${i}`,
+        inputs,
+        [{ type: 'function_call', id: callID, call_id: callID, name: 'lookup', arguments: '{}' }],
+        `middle-${i - 1}`,
+      ),
+    );
+  }
+  const long = `${'x'.repeat(2047)}🙂${'有'.repeat(20_000)}`;
+  const finish = await insertStep(
+    'middle-finish',
+    [{ type: 'function_call_output', call_id: 'call-30', output: 'Raw tool result' }],
+    [answer('final_answer', long, 'final second text part')],
+    'middle-30',
+  );
+  steps.push(finish);
+  const latest = await insert(
+    store,
+    declaredInteraction(
+      thread,
+      'latest',
+      'latest',
+      [{ role: 'user', content: 'Newest prompt' }],
+      [answer('commentary', 'Waiting'), { type: 'function_call', name: 'lookup', arguments: '{}' }],
+      'middle-finish',
+    ),
+  );
+  const id = first.conversation;
+  expect(new Set([...steps, latest].map((row) => row.conversation))).toEqual(new Set([id]));
+
+  const restore = store.restore.bind(store);
+  let restores = 0;
+  store.restore = (record) => {
+    restores++;
+    return restore(record);
+  };
+  const read = (params: Record<string, string> = {}) =>
+    interactions(store, id, new URLSearchParams({ limit: '1', ...params }));
+  const tail = read();
+  expect(tail.interactions.map((group) => group.id)).toEqual([latest.id]);
+  expect(tail.interactions[0]!.messages.map((message) => message.kind)).toEqual(['user']);
+  expect(tail.nextCursor).toBeNull();
+  const middle = read({ cursor: tail.cursor! });
+  expect(middle.interactions[0]).toMatchObject({
+    id: second.id,
+    firstTurn: second.turn,
+    stepCount: steps.length,
+  });
+  const head = read({ cursor: middle.cursor! });
+  expect(head.interactions.map((group) => group.id)).toEqual([first.id]);
+  expect(head.cursor).toBeNull();
+  expect(read({ start: 'first' })).toEqual(head);
+  expect(read({ cursor: middle.nextCursor! })).toEqual(tail);
+  expect(read({ cursor: head.nextCursor! })).toEqual(middle);
+  const target = steps[20]!;
+  const anchored = read({ anchor: String(target.turn) });
+  expect(anchored.interactions).toEqual(middle.interactions);
+  expect(anchored.anchor).toEqual({ interactionId: second.id, turnIndex: target.turn });
+  expect(lookup(store, new URLSearchParams({ q: 'middle-20' })).candidates[0]).toMatchObject({
+    interactionId: second.id,
+    recordId: target.id,
+    conversationId: id,
+    turnIndex: target.turn,
+  });
+  const card = anchored.interactions[0]!;
+  expect(card.messages.filter(({ kind }) => kind === 'user').map(({ text }) => text)).toEqual([
+    'Middle question',
+    secondText,
+    secondText,
+  ]);
+  const more = interactionMessages(
+    store,
+    id,
+    new URLSearchParams({ interaction: String(second.id), messages: card.messageCursor! }),
+  );
+  expect(more.messages.map(({ text }) => text)).toEqual([secondText, secondText, secondText]);
+  expect(more.cursor).toBeNull();
+  const final = card.messages.find(({ kind }) => kind === 'assistant')!;
+  expect(final.turnIndex).toBe(finish.turn);
+  expect(final.text).toBe('x'.repeat(2047));
+  expect(final.truncated).toBe(false);
+  expect(final.continuation).toBeString();
+  expect(restores).toBe(0);
+  bounded(anchored);
+  expect(JSON.stringify(anchored)).not.toContain('Process explanation');
+  expect(JSON.stringify(anchored)).not.toContain('Raw tool result');
+
+  let full = final.text;
+  let continuation = final.continuation;
+  let chunks = 0;
+  while (continuation) {
+    const chunk = textContinuation(store, continuation);
+    expect(chunk.messageId).toBe(final.id);
+    expect(chunk.offset).toBe(full.length);
+    full += chunk.text;
+    continuation = chunk.continuation;
+    chunks++;
+  }
+  expect(full).toBe(`${long}\nfinal second text part`);
+  expect(chunks).toBeGreaterThanOrEqual(3);
+  const readProcess = (params: Record<string, string> = {}) =>
+    interactionSteps(store, id, new URLSearchParams({ interaction: String(second.id), ...params }));
+  const readTurns = (page: FragmentPage) =>
+    page.fragments.flatMap((fragment) =>
+      fragment.type === 'turn' ? [fragment.turn.recordId] : [],
+    );
+  let page = readProcess();
+  const process = [...readTurns(page)];
+  bounded(page);
+  expect(page.fragments).toContainEqual(expect.objectContaining({ phase: 'commentary' }));
+  expect(JSON.stringify(page)).toContain('Raw tool result');
+  expect(process).toHaveLength(8);
+  error(() => readProcess({ cursor: page.cursor!, interaction: String(first.id) }), 400);
+  error(() => readProcess({ anchor: String(latest.turn) }), 404);
+  const targetPage = readProcess({ anchor: String(target.turn) });
+  expect(readTurns(targetPage)[0]).toBe(target.id);
+  while (page.cursor) {
+    page = readProcess({ cursor: page.cursor });
+    bounded(page);
+    process.push(...readTurns(page));
+    expect(process.length).toBeLessThanOrEqual(steps.length);
+  }
+  expect(process).toEqual(steps.map((step) => step.id));
+});
+
+test('interaction browsing exposes refusal evidence and validates route inputs', async () => {
+  const store = fixture();
+  const root = await insert(
+    store,
+    envelope(undefined, [
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'refusal', refusal: 'Cannot share' }],
+      },
+    ]),
+  );
+  const headers = {
+    authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
+  };
+  const read = (path: string) =>
+    conversationHttp(
+      new Request(`http://local/api/conversations/${root.conversation}/interactions${path}`, {
+        headers,
+      }),
+      store,
+      'interactions',
+      String(root.conversation),
+    );
+  const response = read('');
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  const body = await response.json();
+  bounded(body);
+  expect(body.interactions[0].messages.at(-1)).toMatchObject({
+    kind: 'refusal',
+    text: 'Cannot share',
+  });
+  expect(read('?anchor=9000').status).toBe(404);
+  expect(read('?anchor=1&start=first').status).toBe(400);
+  expect(read('?messages=bad').status).toBe(400);
+  expect(read('?cursor=bad').status).toBe(400);
+});
+
+test('earlier unmarked output does not become the final answer after an observed failure', async () => {
+  const store = fixture();
+  const first = await insert(
+    store,
+    declaredInteraction(
+      'earlier-untagged',
+      'same-interaction',
+      'early',
+      [{ role: 'user', content: 'Audit question' }],
+      [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Early' }] }],
+    ),
+  );
+  const env = declaredInteraction(
+    'earlier-untagged',
+    'same-interaction',
+    'failed',
+    [],
+    [],
+    'early',
+  );
+  env.report.response = { status: 502 };
+  const failed = await insert(store, env);
+  expect(failed.conversation).toBe(first.conversation);
+  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  expect(result.stepCount).toBe(2);
+  expect(result.failed).toBe(true);
+  expect(result.messages.map(({ kind, text }) => [kind, text])).toEqual([
+    ['user', 'Audit question'],
+  ]);
+  const steps = interactionSteps(
+    store,
+    first.conversation,
+    new URLSearchParams({ interaction: String(result.id) }),
+  );
+  expect(steps.fragments).toContainEqual(expect.objectContaining({ type: 'chunk', text: 'Early' }));
+  expect(steps.fragments).toContainEqual(
+    expect.objectContaining({
+      type: 'turn',
+      turn: expect.objectContaining({ recordId: failed.id, failed: true }),
+    }),
+  );
 });
 
 test('text and canonical JSON parts continue for at least three chunks without gaps or overlap', async () => {
@@ -1090,7 +1372,7 @@ test('upload projection preserves all active states while bounding maximal escap
   expect(result.uploads.every((row) => row.hint_verified === false)).toBe(true);
 });
 
-test('status filters include media and any own error/partial turn, request rows retain nullable charges', async () => {
+test('status filters expose actual failures and media, and request rows retain nullable charges', async () => {
   const store = fixture();
   const media = envelope([
     {
@@ -1113,9 +1395,11 @@ test('status filters include media and any own error/partial turn, request rows 
   expect(
     conversations(store, new URLSearchParams({ status: 'error' })).rows.map((r) => r.id),
   ).toEqual([e.conversation]);
-  expect(
-    conversations(store, new URLSearchParams({ status: 'partial' })).rows.map((r) => r.id),
-  ).toEqual([p.conversation]);
+  expect(requestDetail(store, p.id)).toMatchObject({ failed: false, truncated: true });
+  for (const status of ['complete', 'partial']) {
+    error(() => conversations(store, new URLSearchParams({ status })), 400);
+    error(() => requests(store, new URLSearchParams({ status })), 400);
+  }
   const errorRows = requests(
     store,
     new URLSearchParams({
@@ -1177,18 +1461,17 @@ test('retry turns retain failed attempts, terminal status filters clear after su
       record: turn.recordId,
       retryOf: turn.retryOf,
       superseded: turn.superseded,
-      completeness: turn.completeness,
+      failed: turn.failed,
     })),
   ).toEqual([
-    { record: first.id, retryOf: null, superseded: true, completeness: 'error' },
-    { record: second.id, retryOf: first.turn, superseded: true, completeness: 'error' },
-    { record: last.id, retryOf: second.turn, superseded: false, completeness: 'complete' },
+    { record: first.id, retryOf: null, superseded: true, failed: true },
+    { record: second.id, retryOf: first.turn, superseded: true, failed: true },
+    { record: last.id, retryOf: second.turn, superseded: false, failed: false },
   ]);
   expect(conversations(store, new URLSearchParams({ status: 'error' })).rows).toEqual([]);
-  expect(conversations(store, new URLSearchParams({ status: 'partial' })).rows).toEqual([]);
   const row = conversations(store, new URLSearchParams()).rows[0]!;
   expect(row.hasError).toBe(false);
-  expect(row.hasPartial).toBe(false);
+  expect(row).not.toHaveProperty('hasPartial');
   expect(row.ownTurns).toBe(3);
   expect(
     requests(store, new URLSearchParams({ status: 'error' })).rows.map((row) => row.recordId),
@@ -1197,9 +1480,7 @@ test('retry turns retain failed attempts, terminal status filters clear after su
   (partial.report.response as Record<string, unknown>).truncated = true;
   const latest = await insert(store, partial);
   expect(latest.conversation).toBe(first.conversation);
-  expect(
-    conversations(store, new URLSearchParams({ status: 'partial' })).rows.map((row) => row.id),
-  ).toEqual([first.conversation]);
+  expect(requestDetail(store, latest.id)).toMatchObject({ failed: false, truncated: true });
   expect(conversations(store, new URLSearchParams({ status: 'error' })).rows).toEqual([]);
   expect(
     collect(store, first.conversation).all.filter((fragment) => fragment.type === 'turn').length,
@@ -1345,7 +1626,12 @@ test('ordered partial prefix and announced item-id links retain echoed client ou
   expect(rows[3]!.parent_coverage).toBe(rows[2]!.input_count);
   const page = turns(store, ids[0]!.conversation, new URLSearchParams());
   bounded(page);
-  expect(page.turns.map((turn) => turn.parentOutputIncomplete)).toEqual([false, true, true, true]);
+  expect(page.turns.map((turn) => turn.linkRule)).toEqual([
+    null,
+    'prefix_partial',
+    'prefix_partial',
+    'prefix_partial',
+  ]);
   const third = collect(store, ids[0]!.conversation, ids[2]!.turn).all;
   const thirdInput = third.filter(
     (fragment): fragment is Extract<Fragment, { type: 'message' }> =>

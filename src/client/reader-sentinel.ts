@@ -5,7 +5,7 @@ type Direction = 'up' | 'down';
 
 /** How far ahead to check while the reader is actively scrolling. */
 const PREFETCH_DISTANCE = 200;
-/** Allows the native scroll event to arrive after its wheel, touch or keyboard input. */
+/** Allows the native scroll event to arrive after its wheel or keyboard input. */
 const INPUT_WINDOW_MS = 320;
 
 function scrollKey(event: KeyboardEvent): Direction | undefined {
@@ -38,7 +38,6 @@ export function watchSentinel(
   let fired = false;
   let intentUntil = 0;
   let lastTop = root.scrollTop;
-  let touchY: number | undefined;
   let draggingScrollbar = false;
   const check = () => {
     if (fired || modalOpen()) return;
@@ -71,15 +70,6 @@ export function watchSentinel(
     const moving = scrollKey(event);
     if (moving) onInput(moving);
   };
-  const onTouchStart = (event: TouchEvent) => {
-    touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
-  };
-  const onTouchMove = (event: TouchEvent) => {
-    const current = event.touches.length === 1 ? event.touches[0]?.clientY : undefined;
-    if (current !== undefined && touchY !== undefined && current !== touchY)
-      onInput(current > touchY ? 'up' : 'down');
-    touchY = current;
-  };
   const onPointerDown = (event: PointerEvent) => {
     draggingScrollbar =
       event.target === root &&
@@ -91,8 +81,6 @@ export function watchSentinel(
   root.addEventListener('scroll', onScroll, { passive: true });
   root.addEventListener('wheel', onWheel, { passive: true });
   root.addEventListener('keydown', onKey);
-  root.addEventListener('touchstart', onTouchStart, { passive: true });
-  root.addEventListener('touchmove', onTouchMove, { passive: true });
   root.addEventListener('pointerdown', onPointerDown);
   root.ownerDocument.addEventListener('pointerup', onPointerUp);
   root.ownerDocument.addEventListener('pointercancel', onPointerUp);
@@ -100,8 +88,6 @@ export function watchSentinel(
     root.removeEventListener('scroll', onScroll);
     root.removeEventListener('wheel', onWheel);
     root.removeEventListener('keydown', onKey);
-    root.removeEventListener('touchstart', onTouchStart);
-    root.removeEventListener('touchmove', onTouchMove);
     root.removeEventListener('pointerdown', onPointerDown);
     root.ownerDocument.removeEventListener('pointerup', onPointerUp);
     root.ownerDocument.removeEventListener('pointercancel', onPointerUp);

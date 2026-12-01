@@ -1,5 +1,3 @@
-import type { Completeness, IncompleteReason } from '../conversation-contracts';
-
 export function bytes(n: number) {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
@@ -82,7 +80,7 @@ export function cost(quota: number | null | undefined, usdValue: number | null |
 }
 
 /** Muted note beside conversation totals when some own turn's charge is unknown in some unit. */
-export const partialChargeNote = '部分轮次费用未知';
+export const partialChargeNote = '部分请求费用未知';
 
 /** Cache hit share as a percentage label; null when either value is unknown or the total is 0. */
 export function hitRate(read: number | null | undefined, total: number | null | undefined) {
@@ -117,15 +115,6 @@ export function firstLines(text: string, lines: number) {
     if (text.charCodeAt(i) === 10 && ++seen === lines) return text.slice(0, i);
   }
   return text;
-}
-
-/** Only state a cause when the received evidence establishes it. */
-export function requestIssue(completeness: Completeness, reason: IncompleteReason) {
-  if (completeness === 'complete') return null;
-  if (completeness === 'error') return '请求失败';
-  if (reason === 'truncated') return '回复超出网关记录上限';
-  if (reason === 'no_terminal') return '未记录到回复结束';
-  return '回复不完整';
 }
 
 export const searchKindLabel = {

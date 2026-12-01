@@ -122,10 +122,6 @@ ul {
   background: #fde8e4;
   color: var(--danger);
 }
-.tag.warn {
-  background: var(--warn-bg);
-  color: var(--warn-ink);
-}
 .tag.quiet {
   background: var(--tool);
   color: var(--muted);
@@ -139,6 +135,7 @@ ul {
 }
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 18px;
   padding: 10px 20px;
@@ -179,14 +176,13 @@ fieldset {
   border-radius: 9px;
   background: var(--paper);
 }
-.tabs :is(button, a) {
+.tabs a {
   padding: 4px 14px;
   border-radius: 7px;
   color: var(--muted);
   white-space: nowrap;
   text-decoration: none;
 }
-.tabs button[aria-pressed="true"],
 .tabs a[aria-current="page"] {
   background: var(--sheet);
   color: var(--ink);
@@ -194,7 +190,7 @@ fieldset {
 }
 .search {
   position: relative;
-  flex: 1;
+  flex: 1 1 16rem;
   min-width: 0;
   max-width: 560px;
 }
@@ -309,7 +305,8 @@ fieldset {
 }
 .main {
   display: grid;
-  grid-template-columns: 380px 1fr;
+  min-inline-size: 568px;
+  grid-template-columns: clamp(248px, 27vw, 380px) minmax(320px, 1fr);
   min-height: 0;
 }
 
@@ -469,7 +466,7 @@ fieldset {
   place-items: center;
 }
 .reader-head {
-  padding: 26px 48px 18px;
+  padding: 26px clamp(18px, 3.4vw, 48px) 18px;
   background: var(--sheet);
   border-bottom: 1px solid var(--rule);
   display: grid;
@@ -496,8 +493,10 @@ fieldset {
   align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
+  flex-wrap: wrap;
 }
 .conversation-heading h1 {
+  flex: 1 1 18rem;
   min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -946,13 +945,6 @@ label.activity-hour:hover .activity-hour-plot {
   inline-size: 48px;
 }
 
-.back {
-  display: none;
-  justify-self: start;
-  font-size: 13px;
-  align-items: center;
-  gap: 4px;
-}
 .facts {
   display: flex;
   flex-wrap: wrap;
@@ -987,9 +979,6 @@ label.activity-hour:hover .activity-hour-plot {
   padding: 8px 48px 32px;
   max-width: 900px;
 }
-.earlier {
-  margin: 16px 0 0 44px;
-}
 .reader-jumps {
   display: flex;
   flex-wrap: wrap;
@@ -1021,11 +1010,13 @@ label.activity-hour:hover .activity-hour-plot {
   font-size: 13px;
 }
 .inherited {
-  margin: 18px 0 6px 44px;
+  margin: 0 0 6px;
 }
-.inherited-actions {
-  display: flex;
-  gap: 12px;
+.inherited-wrap {
+  margin: 8px 0 16px;
+}
+.inherited-wrap > details {
+  padding-inline: 12px;
 }
 .inherited-body {
   opacity: 0.82;
@@ -1049,12 +1040,6 @@ label.activity-hour:hover .activity-hour-plot {
   border-left: 2px solid var(--rule);
   padding-left: 12px;
 }
-.end {
-  margin: 24px 0 0 44px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
 /* Signature: the lineage rail. */
 .turn,
 .spur {
@@ -1333,76 +1318,7 @@ dialog.drawer::backdrop {
   font-size: 12px;
   color: var(--muted);
 }
-.warn {
-  color: var(--warn-ink);
-}
 
-/* ---------- narrow screens: two screens with back ---------- */
-@media (max-width: 900px) {
-  .app {
-    height: 100dvh;
-  }
-  .topbar {
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 10px 14px;
-  }
-  .brand span,
-  .quota {
-    display: none;
-  }
-  .search {
-    flex-basis: min(230px, 100%);
-    max-width: none;
-  }
-  .main {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .list,
-  .reader {
-    grid-area: 1 / 1;
-  }
-  /* Keep both scroll containers laid out when the other pane is shown. */
-  .reader {
-    visibility: hidden;
-  }
-  .app.reading .list {
-    visibility: hidden;
-  }
-  .app.reading .reader {
-    visibility: visible;
-  }
-  .back {
-    display: inline-flex;
-  }
-  .reader-head,
-  .thread {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-  .reader-head h1 {
-    font-size: 18px;
-  }
-  .conversation-heading {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .conversation-heading h1 {
-    max-inline-size: 100%;
-  }
-  .raw-link {
-    margin-left: 0;
-  }
-  .inherited,
-  .reset,
-  .earlier,
-  .end {
-    margin-left: 0;
-  }
-  .uploads-panel {
-    width: min(320px, 79vw);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   * {
     scroll-behavior: auto !important;
@@ -1463,4 +1379,111 @@ dialog.drawer::backdrop {
   font-weight: 600;
   letter-spacing: 0.06em;
   color: var(--muted);
+}
+
+/* Conversation reading and evidence. */
+.interaction-thread {
+  padding: 20px clamp(16px, 3.4vw, 48px) 48px;
+  max-width: 1000px;
+}
+.interaction {
+  margin-block-end: 18px;
+  border: 1px solid var(--rule);
+  border-radius: 13px;
+  background: var(--sheet);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 240px;
+}
+.interaction-target,
+.interaction:focus-within {
+  content-visibility: visible;
+}
+.interaction-head {
+  padding: 13px 22px;
+  border-bottom: 1px solid var(--rule);
+}
+.interaction-head h2 {
+  color: var(--muted);
+  font: 12px / 1.5 var(--mono);
+}
+.interaction-reading {
+  display: grid;
+  gap: 15px;
+  padding: 17px 22px 19px;
+  justify-items: start;
+}
+.interaction-message {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.interaction-message .who {
+  margin: 0 0 5px;
+  color: var(--lineage-ink);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+.interaction-message .text {
+  font-size: 15px;
+  line-height: 1.7;
+}
+.interaction-message-user .text {
+  padding: 10px 13px;
+  border-radius: 8px;
+  background: var(--paper);
+}
+.interaction-message-refusal .text {
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--rule);
+}
+.interaction-no-reply {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.interaction-process {
+  border-top: 1px solid var(--rule);
+  border-radius: 0 0 13px 13px;
+}
+.interaction-process > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 22px;
+  color: var(--lineage-ink);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  list-style: none;
+}
+.interaction-process > summary::-webkit-details-marker {
+  display: none;
+}
+.interaction-process > summary:hover,
+.interaction-process[open] > summary {
+  background: var(--paper);
+}
+.interaction-process[open] {
+  border-radius: 0;
+}
+.interaction-process[open] > summary > .icon {
+  rotate: 180deg;
+}
+.interaction-count {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-weight: 400;
+}
+.interaction-steps {
+  padding: 2px 22px 14px 12px;
+}
+.step-start {
+  display: block;
+  margin: 10px 0 4px 44px;
+}
+.interaction-pager {
+  margin: 0 0 14px;
+  text-align: center;
 }

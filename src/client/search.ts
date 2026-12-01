@@ -3,7 +3,7 @@
 // than classic `zod`; `z.catch(...)` is the mini form of `.catch()`.
 import * as z from 'zod/mini';
 
-const statusValues = ['error', 'partial', 'media'] as const;
+const statusValues = ['error', 'media'] as const;
 export const kindValues = ['main', 'subagent'] as const;
 
 /** URL values arrive as strings or (JSON-parsed) numbers; compare them as written. */
@@ -22,8 +22,6 @@ const text = z.catch(z.optional(z.string().check(z.minLength(1), z.maxLength(256
 
 const fields = z.object({
   tab: z.catch(z.optional(z.literal('requests')), undefined),
-  /** Show the list over a selected reader on narrow screens. */
-  pane: z.catch(z.optional(z.literal('list')), undefined),
   /** Open conversation. */
   c: positive,
   /** Anchored turn inside the open conversation. */
@@ -63,7 +61,6 @@ export const appSearchSchema = z.pipe(
       delete result.to;
     }
     if (result.c === undefined) delete result.t;
-    if (result.c === undefined && result.r === undefined) delete result.pane;
     if (result.tab !== 'requests' && result.status !== 'media') delete result.status;
     return result;
   }),
@@ -77,7 +74,7 @@ export function validateAppSearch(input: Record<string, unknown>): AppSearch {
 
 /** Open a conversation or an exact turn while preserving the active list filters. */
 export function openAt(search: AppSearch, c: number, t?: number): AppSearch {
-  return validateAppSearch({ ...search, pane: undefined, c, t, r: undefined });
+  return validateAppSearch({ ...search, c, t, r: undefined });
 }
 
 export function hasFilters(search: AppSearch): boolean {

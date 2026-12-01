@@ -1,0 +1,216 @@
+import { Link } from '@tanstack/react-router';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { cacheHit, clock, cost, count, dateTime, duration, tokens } from '../client/format';
+import { scrollToReaderItem } from '../client/reading';
+import { type AppSearch, openAt } from '../client/search';
+import type { TurnView } from '../client/transcript';
+import type { TurnSummary } from '../conversation-contracts';
+import { LeadingHistory, MessageList } from './Message';
+
+const resetText = {
+  window_changed: '上下文在这里发生了变化（客户端换了上下文窗口，常见于压缩）',
+  no_prefix: '上下文在这里发生了变化（无法和前面的内容对上）',
+} as const;
+
+function TurnDetails({ turn, anchored }: { turn: TurnSummary; anchored: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const turnCost = cost(turn.charge, turn.chargeUsd);
+  const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
+  return (
+    <details className="turn-details" open={anchored || undefined}>
+      <summary>请求详情</summary>
+      <dl className="turn-meta">
+        {turn.requestId && (
+          <>
+            <dt>请求编号</dt>
+            <dd>
+              <span className="mono">{turn.requestId}</span>{' '}
+              <button
+                type="button"
+                className="link small"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(turn.requestId)
+                    .then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                {copied ? '已复制' : '复制'}
+              </button>
+            </dd>
+          </>
+        )}
+        {turn.model && (
+          <>
+            <dt>模型</dt>
+            <dd>{turn.model}</dd>
+          </>
+        )}
+        <dt>收录时间</dt>
+        <dd>{dateTime(turn.receivedAt)}</dd>
+        <dt>输入 / 输出</dt>
+        <dd>{tokens(turn.inputTokens, turn.outputTokens)}</dd>
+        <dt>耗时</dt>
+        <dd>{duration(turn.durationMs)}</dd>
+        {turnCost && (
+          <>
+            <dt>网关计费</dt>
+            <dd>
+              <span className="cost" title="网关计费，非上游成本">
+                {turnCost}
+              </span>
+            </dd>
+          </>
+        )}
+        {turnCache && (
+          <>
+            <dt>输入缓存</dt>
+            <dd>
+              {turnCache}
+              {turn.cacheWriteTokens != null && ` · 写入 ${count(turn.cacheWriteTokens)} tokens`}
+              {turn.inputTotalTokens != null && ` · 总输入 ${count(turn.inputTotalTokens)} tokens`}
+            </dd>
+          </>
+        )}
+        {turn.stopReason && (
+          <>
+            <dt>停止原因</dt>
+            <dd>{turn.stopReason}</dd>
+          </>
+        )}
+      </dl>
+    </details>
+  );
+}
+
+export function TurnBlock({
+  view,
+  anchored,
+  openRaw,
+  spurs,
+  search,
+  streamOpen = false,
+}: {
+  view: TurnView;
+  anchored: boolean;
+  openRaw: (recordId: number, title: string) => void;
+  spurs: { id: number; title: string }[];
+  search: AppSearch;
+  /** The fragments stream may still continue this turn (last turn received, more pages). */
+  streamOpen?: boolean;
+}) {
+  const { turn } = view;
+  // Only the last message received can still get its first chunks; the stream is ordered.
+  const pendingId = streamOpen ? view.messages.at(-1)?.messageId : undefined;
+  const carried = view.messages.filter((message) => message.leadingHistory);
+  const own = view.messages.filter((message) => !message.leadingHistory);
+  const contentId = useId();
+  const node = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const turn = node.current;
+    const box = turn?.closest<HTMLElement>('.transcript-scroll');
+    if (anchored && turn && box) {
+      turn.focus({ preventScroll: true });
+      scrollToReaderItem(box, turn);
+    }
+  }, [anchored]);
+  // Failed and superseded attempts fold to their head; the next turn usually resends their
+  // content. null = default (expanded only when this turn is the search hit).
+  const foldable = turn.failed || turn.superseded === true;
+  const [toggled, setToggled] = useState<boolean | null>(null);
+  const expanded = !foldable || (toggled ?? anchored);
+  return (
+    <>
+      {view.reset && (
+        <div className="reset" role="note">
+          {resetText[view.reset]}
+        </div>
+      )}
+      <article
+        ref={node}
+        className={`turn${anchored ? ' anchored' : ''}${turn.superseded ? ' superseded' : ''}${expanded ? '' : ' collapsed'}`}
+        aria-label={`请求步骤 ${turn.turnIndex}${anchored ? '，已定位' : ''}`}
+        tabIndex={anchored ? -1 : undefined}
+      >
+        <div className="rail" aria-hidden="true">
+          <span className="node">{turn.turnIndex}</span>
+        </div>
+        <div className="turn-body">
+          <div className="turn-head">
+            <strong className="turn-label">请求步骤 {turn.turnIndex}</strong>
+            {anchored && <span className="found">已定位</span>}
+            <span>{clock(turn.receivedAt)}</span>
+            {turn.retryOf ? <span className="tag quiet">重试请求步骤 {turn.retryOf}</span> : null}
+            {turn.failed && <span className="tag danger">请求失败</span>}
+            {turn.superseded && !expanded && <span className="tag quiet">已被重试取代</span>}
+            {foldable && (
+              <button
+                type="button"
+                className="link small"
+                aria-expanded={expanded}
+                aria-controls={expanded ? contentId : undefined}
+                onClick={() => setToggled(!expanded)}
+              >
+                {expanded ? '收起' : '展开'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="link raw-link"
+              onClick={() => openRaw(turn.recordId, `请求步骤 ${turn.turnIndex} 的原始数据`)}
+            >
+              原始数据
+            </button>
+            <TurnDetails turn={turn} anchored={anchored} />
+          </div>
+          {expanded && (
+            <div className="turn-content" id={contentId}>
+              {carried.length > 0 && (
+                <LeadingHistory
+                  messages={carried}
+                  label={view.reset ? '变化后的上下文' : '首条请求携带的历史'}
+                  pendingId={pendingId}
+                  search={search}
+                />
+              )}
+              <MessageList messages={own} pendingId={pendingId} search={search} />
+              {turn.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
+              {turn.superseded ? (
+                <p className="note">
+                  {turn.failed ? '这次请求失败，' : ''}
+                  客户端在后面用同样的内容重试了。
+                </p>
+              ) : (
+                turn.failed &&
+                own.every((message) => message.side === 'input') && (
+                  <p className="note">这次请求失败，记录里没有回复内容。详情见原始数据。</p>
+                )
+              )}
+            </div>
+          )}
+        </div>
+      </article>
+      {spurs.map((spur) => (
+        <div className="spur" key={spur.id}>
+          <div className="rail" aria-hidden="true">
+            <span className="bend" />
+          </div>
+          <p>
+            此处分出{' '}
+            <Link
+              to="/"
+              activeOptions={{ exact: true }}
+              search={openAt(search, spur.id)}
+              className="link"
+            >
+              会话 #{spur.id}「{spur.title || '无标题'}」
+            </Link>
+          </p>
+        </div>
+      ))}
+    </>
+  );
+}

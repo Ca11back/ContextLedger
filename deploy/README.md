@@ -79,6 +79,21 @@ ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
 
 升级到推荐标签以外的系列（比如从 `0.3` 改成 `0.4`）前，先看更新说明。
 
+### 构建当前源码的运行镜像
+
+在仓库根目录运行以下命令。将 Compose 的 `image` 设为生成的本地标签后启动服务。运行包的输出路径须为空缺路径。
+
+```sh
+bun install --frozen-lockfile
+bun run build
+bun run package:runtime --output artifacts/contextledger-0.4.0
+docker build -t local/contextledger:0.4.0 artifacts/contextledger-0.4.0
+```
+
+### 从 0.3.1 升级桌面阅读器
+
+服务端 0.4.0 继续使用 wire-v2，现有采集插件可继续上报。桌面新版使用新的阅读索引，第一次打开 schema 7 的历史库时从已有归档回填。为生产升级预留迁移时间和快照空间；先用一致性副本验证历史请求数、归档哈希和按编号定位，再切换采集服务。迁移期间只运行一个写入进程。使用本地构建的 0.4.0 制品时，将 Compose 的 `image` 指向该制品。
+
 ### 升级服务端
 
 1. 记下现在用的镜像版本，回滚时要用：`docker compose images contextledger`。

@@ -1,6 +1,12 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import type { Envelope } from '../contracts';
 import { object } from '../contracts';
+import {
+  dropRetiredReadingColumns,
+  InteractionIndex,
+  installInteractionSchema,
+  interactionTables,
+} from './interaction-index';
 import { normalizeEnvelope } from './normalize';
 import type { AnnouncedOutputItem, NormalizedRequest } from './normalize/types';
 import {
@@ -19,14 +25,13 @@ import {
 } from './search-index';
 import { type Statistics, statisticColumns, statistics } from './statistics';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export const requestIndexColumns = {
   user_id: 'TEXT',
   token_id: 'TEXT',
   protocol: "TEXT NOT NULL DEFAULT ''",
   completeness: "TEXT NOT NULL DEFAULT 'partial'",
-  incomplete_reason: 'TEXT',
   search_session_key: 'TEXT',
   search_output_hash: 'TEXT',
   search_summary: 'TEXT',
@@ -71,10 +76,10 @@ CREATE TABLE IF NOT EXISTS conversations (
  own_turns INTEGER NOT NULL DEFAULT 0, inherited_turns INTEGER NOT NULL DEFAULT 0,
  models TEXT NOT NULL DEFAULT '[]', more_models INTEGER NOT NULL DEFAULT 0,
  input_tokens REAL NOT NULL DEFAULT 0, output_tokens REAL NOT NULL DEFAULT 0, charge_quota REAL,
- charge_partial INTEGER NOT NULL DEFAULT 0, has_error INTEGER NOT NULL DEFAULT 0, has_partial INTEGER NOT NULL DEFAULT 0,
+ charge_partial INTEGER NOT NULL DEFAULT 0, has_error INTEGER NOT NULL DEFAULT 0,
  forked_from_conversation INTEGER, forked_from_turn INTEGER, branch_count INTEGER NOT NULL DEFAULT 0, thread_key TEXT,
  next_turn INTEGER NOT NULL DEFAULT 1, unknown_charge INTEGER NOT NULL DEFAULT 0,
- error_turns INTEGER NOT NULL DEFAULT 0, partial_turns INTEGER NOT NULL DEFAULT 0, known_charge REAL NOT NULL DEFAULT 0);
+ error_turns INTEGER NOT NULL DEFAULT 0, known_charge REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS conversations_activity ON conversations(last_at,id);
 CREATE INDEX IF NOT EXISTS conversations_fork ON conversations(forked_from_conversation,id);
 CREATE INDEX IF NOT EXISTS conversations_thread ON conversations(thread_key,id);
@@ -520,7 +525,6 @@ export class ConversationIndex {
       token_id: n.tokenId,
       protocol: n.protocol,
       completeness: n.completeness,
-      incomplete_reason: n.incompleteReason,
       search_session_key: meta.searchProjection?.sessionKey ?? null,
       search_output_hash: meta.searchProjection?.outputHash ?? null,
       search_summary: meta.searchProjection
@@ -578,7 +582,7 @@ export class ConversationIndex {
       this.db
         .query(`UPDATE conversations SET own_turns=own_turns+1,next_turn=next_turn+1,first_at=min(first_at,?),last_at=max(last_at,?),
         input_tokens=input_tokens+?,output_tokens=output_tokens+?,known_charge=known_charge+?,unknown_charge=unknown_charge+?,
-        error_turns=error_turns+?,partial_turns=partial_turns+? WHERE id=?`)
+        error_turns=error_turns+? WHERE id=?`)
         .run(
           meta.received_at,
           meta.received_at,
@@ -587,7 +591,6 @@ export class ConversationIndex {
           prepared.charge ?? 0,
           prepared.charge === null ? 1 : 0,
           n.completeness === 'error' ? 1 : 0,
-          n.completeness === 'partial' ? 1 : 0,
           conversation.id,
         );
       this.updateStatistics(conversation.id, prepared.statistics, 1);
@@ -607,6 +610,16 @@ export class ConversationIndex {
       meta.searchProjection ?? null,
       meta.searchEvidence ?? { origins: [], parts: [] },
       parent ? (n.previousResponseId ? 0 : prepared.parentCoverage) : null,
+    );
+    return (
+      conversation && {
+        id,
+        conversation_id: conversation.id,
+        turn_index: conversation.next_turn,
+        parent_id: parent?.id ?? null,
+        parent_coverage: parent && !n.previousResponseId ? prepared.parentCoverage : 0,
+        retry_of: retry?.id ?? null,
+      }
     );
   }
   private createConversation(
@@ -715,13 +728,10 @@ export class ConversationIndex {
       .query(`UPDATE conversations SET models=?,more_models=?,charge_quota=CASE WHEN unknown_charge=0 THEN known_charge ELSE NULL END,
       ${statisticColumns.map((c) => `${c}=CASE WHEN unknown_${c}=0 THEN known_${c} ELSE NULL END`).join(',')},
       charge_partial=unknown_charge>0 OR unknown_charge_usd>0,
-      has_error=coalesce((SELECT completeness='error' FROM requests WHERE conversation_id=? AND id!=? ORDER BY turn_index DESC LIMIT 1),0),
-      has_partial=coalesce((SELECT completeness='partial' FROM requests WHERE conversation_id=? AND id!=? ORDER BY turn_index DESC LIMIT 1),0) WHERE id=?`)
+      has_error=coalesce((SELECT completeness='error' FROM requests WHERE conversation_id=? AND id!=? ORDER BY turn_index DESC LIMIT 1),0) WHERE id=?`)
       .run(
         JSON.stringify(models.slice(0, 4).map((m) => m.model)),
         Math.max(0, count - 4),
-        id,
-        excludedId,
         id,
         excludedId,
         id,
@@ -813,7 +823,7 @@ export class ConversationIndex {
       .run(cid, row.parent_id, row.retry_input_chain, row.previous_response_id, row.thread_key, id);
     this.db
       .query(
-        `UPDATE conversations SET own_turns=own_turns-1,input_tokens=input_tokens-?,output_tokens=output_tokens-?,known_charge=known_charge-?,unknown_charge=unknown_charge-?,error_turns=error_turns-?,partial_turns=partial_turns-? WHERE id=?`,
+        `UPDATE conversations SET own_turns=own_turns-1,input_tokens=input_tokens-?,output_tokens=output_tokens-?,known_charge=known_charge-?,unknown_charge=unknown_charge-?,error_turns=error_turns-? WHERE id=?`,
       )
       .run(
         row.input_tokens ?? 0,
@@ -821,7 +831,6 @@ export class ConversationIndex {
         row.charge_quota ?? 0,
         row.charge_quota === null ? 1 : 0,
         row.completeness === 'error' ? 1 : 0,
-        row.completeness === 'partial' ? 1 : 0,
         cid,
       );
     this.updateStatistics(cid, row, -1);
@@ -860,7 +869,9 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
       'CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY,received_at INTEGER,source TEXT,model TEXT,usage_json TEXT,cost_json TEXT)',
     );
     installConversationSchema(staged);
+    installInteractionSchema(staged);
     const index = new ConversationIndex(staged);
+    const reading = new InteractionIndex(staged);
     for (const row of db
       .query<IndexMeta & { id: number }, []>(
         'SELECT id,received_at,source,model,usage_json,cost_json FROM requests ORDER BY received_at,id',
@@ -888,12 +899,19 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
           'INSERT INTO requests(id,received_at,source,model,usage_json,cost_json) VALUES(?,?,?,?,?,?)',
         )
         .run(row.id, row.received_at, row.source, row.model, row.usage_json, row.cost_json);
-      staged.transaction(() => index.insert(row.id, meta, prepared)).immediate();
+      staged
+        .transaction(() => {
+          const membership = index.insert(row.id, meta, prepared);
+          if (membership) reading.insert(membership, normalized);
+        })
+        .immediate();
     }
     db.transaction(() => {
       installConversationSchema(db);
+      installInteractionSchema(db);
+      dropRetiredReadingColumns(db);
       db.exec(
-        `${searchTables.map((table) => `DELETE FROM ${table};`).join('')} DELETE FROM conversation_models; DELETE FROM threads; DELETE FROM conversations;`,
+        `${searchTables.map((table) => `DELETE FROM ${table};`).join('')} DELETE FROM interaction_groups; DELETE FROM conversation_models; DELETE FROM threads; DELETE FROM conversations;`,
       );
       const cols = Object.keys(requestIndexColumns);
       for (const row of staged
@@ -903,16 +921,14 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
           ...cols.map((c) => row[c]),
           row.id,
         );
-      for (const table of ['conversations', 'threads', 'conversation_models', ...searchTables]) {
-        for (const row of staged
-          .query<Record<string, SQLQueryBindings>, []>(`SELECT * FROM ${table}`)
-          .iterate()) {
-          const columns = Object.keys(row);
-          db.query(
-            `INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`,
-          ).run(...Object.values(row));
-        }
-      }
+      for (const table of [
+        'conversations',
+        'threads',
+        'conversation_models',
+        ...searchTables,
+        ...interactionTables,
+      ])
+        copyRows(staged, db, table);
       db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
     }).immediate();
   } finally {
@@ -929,7 +945,12 @@ export function backfillSearches(db: Database, restore: (id: number) => Uint8Arr
     );
     installConversationSchema(staged);
     for (const table of ['conversations', 'threads', 'conversation_models'])
-      copyRows(db, staged, table);
+      copyRows(
+        db,
+        staged,
+        table,
+        table === 'conversations' ? ['has_partial', 'partial_turns'] : [],
+      );
     const existing = new Set(
       (db.query('PRAGMA table_info(requests)').all() as { name: string }[]).map((c) => c.name),
     );
@@ -948,7 +969,6 @@ export function backfillSearches(db: Database, restore: (id: number) => Uint8Arr
     const search = new SearchIndex(staged);
     const projected = [
       'completeness',
-      'incomplete_reason',
       'search_session_key',
       'search_output_hash',
       'search_summary',
@@ -970,7 +990,6 @@ export function backfillSearches(db: Database, restore: (id: number) => Uint8Arr
       insert.run(...preserved.map((c) => row[c]));
       const values = {
         completeness: n.protocol === 'openai_alpha_search' ? n.completeness : row.completeness,
-        incomplete_reason: n.incompleteReason,
         search_session_key: projection?.sessionKey ?? null,
         search_output_hash: projection?.outputHash ?? null,
         search_summary: projection
@@ -1035,7 +1054,7 @@ export function backfillSearches(db: Database, restore: (id: number) => Uint8Arr
         db.query(
           `UPDATE conversations SET ${conversationColumns.map((c) => `${c}=?`).join(',')} WHERE id=?`,
         ).run(...conversationColumns.map((c) => row[c]), row.id);
-      db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+      db.exec('PRAGMA user_version=7');
     }).immediate();
   } finally {
     staged.close();

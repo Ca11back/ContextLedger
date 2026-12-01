@@ -2,7 +2,7 @@
 
 面向 [new-api](https://github.com/QuantumNous/new-api) 的自托管对话审计与上下文归档系统。
 
-new-api 原生日志仅记录调用元数据（用户、时间、模型与 token 消耗），不保存实际交互内容。ContextLedger 在网关请求结束时捕获并整理完整的请求与回复，经内容寻址去重与压缩后归档至本地 SQLite，提供仅供管理员访问的会话级审计界面。
+new-api 原生日志仅记录调用元数据（用户、时间、模型与 token 消耗），不保存实际交互内容。ContextLedger 在网关请求结束时整理网关提供的请求与回复，经内容寻址去重与压缩后归档至本地 SQLite，提供仅供管理员访问的会话级审计界面。
 
 ![会话阅读](docs/screenshots/conversation.png)
 
@@ -14,23 +14,25 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 | 组件 | 位置 / 交付物 | 职责 |
 | :--- | :--- | :--- |
-| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.0），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
-| **记录服务** | `ghcr.io/ca11back/contextledger:0.3`（`amd64` / `arm64`） | 独立的单进程服务（v0.3.0），负责鉴权接收、分块去重与 zstd 压缩落库、会话拓扑还原、容量配额淘汰以及管理员 Web 控制台。 |
+| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.3），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
+| **记录服务** | Bun 服务或 Docker 运行镜像 | 独立的单进程服务，负责鉴权接收、分块去重与 zstd 压缩落库、会话拓扑还原、容量配额淘汰以及管理员 Web 控制台。 |
 
 ## 核心特性
 
 ### 审计阅读与会话还原
 
-控制台默认以**会话视角**呈现记录，同时支持切换为**单条请求列表**，或直接粘贴 new-api 的 **Request ID** 精确定位到对应轮次，并按用户、令牌、模型及状态（主对话、子代理、报错、回复不完整、含图片）快速筛选。
+桌面控制台按用户交互展示会话。一次 Codex 任务即使经过多次网关请求，正文也只列出用户要求、补充消息和最终答复。点击「执行过程」可检查中间说明、工具调用及结果、失败或重试的请求。没有可核验轮次标识的客户端按请求阅读。
 
-- **多协议结构化解析**：识别 OpenAI Chat、OpenAI Responses、Claude 与 Gemini 协议，将消息正文、工具调用与工具返回渲染为结构化视图，异常或残缺回复独立标注。
+在「请求」页可逐条检查网关调用。粘贴 new-api 的 **Request ID** 可定位到会话中对应的执行步骤；无所属会话的请求会打开独立详情。
+
+- **多协议阅读**：识别 OpenAI Chat、OpenAI Responses、Claude 与 Gemini。归档保留网关交付给插件的内容，工具返回和采集文本均按需展开。
 - **确定性线程、分叉与子代理关联**：
   - 对携带显式线程声明的 Codex 请求，同一线程内的上下文压缩仍归属原线程并标出变化位置，内容分叉独立展示来源分支。
   - 对客户端明确声明的子代理，关联展示父线程与代理名称，不基于对话文本做启发式猜测。
   - 其他客户端按可验证的内容前缀串联会话；前缀无法确认时另起新会话，宁可断开也不误拼。
-- **阅读降噪与原始核验**：失败或已被后续重试取代的轮次默认折叠为单行，连续空思考自动合并；每轮均可按段展开「原始数据」核对落库原文。图片仅展示占位符或描述，不会自动加载日志中的外部远程资源。
+- **原始核验**：从执行步骤可打开请求详情与原始数据。图片显示占位符或描述。
 
-**按请求编号定位**：粘贴 Request ID 直达目标轮次并高亮显示，同时标出上下文发生变化的节点。
+**按请求编号定位**：搜索结果会展开对应步骤。
 ![按请求编号定位](docs/screenshots/anchored.png)
 
 
@@ -52,7 +54,7 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 生产环境建议将 ContextLedger 与 new-api 置于同一 Docker 网络内，通过内网地址通信。完整的镜像标签说明、升级与回滚、热/冷备份及全量配置项请参阅 [部署与运维文档](deploy/README.md)。
 
-1. **部署记录服务**：参考 [deploy/README.md](deploy/README.md) 中的快速开始步骤，准备 `ledger.env`（权限设为 `0600`）并使用镜像 `ghcr.io/ca11back/contextledger:0.3` 启动容器。
+1. **部署记录服务**：参考 [deploy/README.md](deploy/README.md) 中的快速开始步骤，准备 `ledger.env`（权限设为 `0600`）并按文中步骤选择发布镜像或从本分支构建桌面版运行镜像。
 2. **安装 new-api 插件**：在 new-api 后台插件市场搜索并安装 ContextLedger；或前往「插件」页面手动上传 [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) 与同目录的 `icon.png`（已在 new-api `v1.0.0-rc.51` 验证）。
 3. **配置请求处理实例**：新建实例并填写以下三项配置，按需设定生效范围后启用：
 

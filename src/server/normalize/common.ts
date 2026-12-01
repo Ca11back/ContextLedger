@@ -56,6 +56,7 @@ export function message(
     callId: label(fields.callId),
     ...(fields.media === undefined ? {} : { media: { label: label(fields.media) ?? 'media' } }),
     parts,
+    readerText: values.filter((value): value is string => typeof value === 'string'),
     userText: kind === 'user' ? boundedUserText([fields.userText]) : '',
     itemHash: hash(canonicalJson(projection)),
     completed,
@@ -158,13 +159,21 @@ export function boundedUserText(values: Iterable<unknown>): string {
 
 /** Read known text leaves before media display or unknown-JSON previews are generated. */
 export function sourceUserText(content: unknown): string {
-  if (typeof content === 'string') return boundedUserText([content]);
-  return boundedUserText(
-    array(content).flatMap((value) => {
-      const p = object(value);
-      return ['input_text', 'output_text', 'text'].includes(string(p.type)) ? [p.text] : [];
-    }),
-  );
+  return boundedUserText(sourceText(content));
+}
+
+export function sourceText(content: unknown, includeRefusals = false): string[] {
+  if (typeof content === 'string') return [content];
+  return array(content).flatMap((value) => {
+    const p = object(value);
+    const text =
+      includeRefusals && p.type === 'refusal'
+        ? p.refusal
+        : ['input_text', 'output_text', 'text'].includes(string(p.type))
+          ? p.text
+          : undefined;
+    return typeof text === 'string' ? [text] : [];
+  });
 }
 
 /** Gateway media descriptions are labels only; never resolve or fetch their URLs. */

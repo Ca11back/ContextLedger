@@ -1,4 +1,3 @@
-import type { IncompleteReason } from '../../conversation-contracts';
 import type { DeclaredIdentity, IsolationDomain } from '../identity';
 
 export type MessageKind =
@@ -35,6 +34,12 @@ export interface NormalizedMessage {
   media?: { label: string };
   alternatives?: number;
   parts: NormalizedPart[];
+  /** Original text leaves eligible for the reading projection. */
+  readerText: string[];
+  responsePhase?: 'commentary' | 'final_answer' | 'unknown';
+  refusal?: boolean;
+  /** Full source ID for pairing a Claude server-executed tool call and its result. */
+  serverToolId?: string;
   /** Actual source user text only, bounded to 120 UTF-16 units; never display placeholders. */
   userText: string;
   /** Responses-only source shell metadata; never extracted from user payloads. */
@@ -58,7 +63,6 @@ export interface NormalizedRequest {
   tokenId: string | null;
   identity: DeclaredIdentity | null;
   completeness: Completeness;
-  incompleteReason: IncompleteReason;
   announcedOutput: AnnouncedOutputItem[];
   announcementsValid: boolean;
   input: NormalizedMessage[];

@@ -1,0 +1,498 @@
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from '@tanstack/react-router';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { dateTime } from '../client/format';
+import {
+  fragmentsQuery,
+  interactionMessagesQuery,
+  interactionStepsQuery,
+  interactionsQuery,
+  textQuery,
+} from '../client/queries';
+import { useSentinel } from '../client/reader-sentinel';
+import { type ReadingStart, scrollToReaderItem, useReadingPosition } from '../client/reading';
+import { type AppSearch, openAt } from '../client/search';
+import { modalOpen } from '../client/shortcuts';
+import { buildTranscript } from '../client/transcript';
+import type {
+  ConversationDetail,
+  InteractionMessage,
+  InteractionSummary,
+} from '../conversation-contracts';
+import { EmptyState, ErrorState, Loading } from './Feedback';
+import { Icon } from './Icon';
+import { MaskedMedia } from './Message';
+import { RawDrawer } from './RawDrawer';
+import { TurnBlock } from './RequestStep';
+
+type OpenRaw = (recordId: number, title: string) => void;
+type Branches = Map<number, ConversationDetail['branchesPreview']>;
+
+const messageLabels = {
+  user: '用户',
+  assistant: '最终答复',
+  refusal: '拒绝回答',
+};
+
+function InteractionText({ message }: { message: InteractionMessage }) {
+  const client = useQueryClient();
+  const [reading, setReading] = useState<Pick<InteractionMessage, 'text' | 'continuation'> | null>(
+    null,
+  );
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string>();
+  const { text, continuation } = reading ?? message;
+
+  const loadText = async () => {
+    if (!continuation || loading) return;
+    setLoading(true);
+    setError(undefined);
+    try {
+      const chunk = await client.fetchQuery(textQuery(continuation));
+      if (chunk.offset !== text.length || chunk.continuation === continuation)
+        throw new Error('正文位置已变化，请重新打开会话。');
+      setReading({ text: text + chunk.text, continuation: chunk.continuation });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '读取失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className={`interaction-message interaction-message-${message.kind}`}>
+      <h3 className="who">{messageLabels[message.kind]}</h3>
+      {message.media && <MaskedMedia label={message.media.label} />}
+      {text && <div className="text">{text}</div>}
+      {continuation && (
+        <button
+          type="button"
+          className="link small"
+          disabled={loading}
+          onClick={() => void loadText()}
+        >
+          {loading ? '正在载入…' : '继续载入正文'}
+        </button>
+      )}
+      {error && (
+        <p className="danger small" role="alert">
+          {error}
+        </p>
+      )}
+      {message.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
+    </div>
+  );
+}
+
+function InteractionSteps({
+  id,
+  summary,
+  anchor,
+  search,
+  branches,
+  openRaw,
+}: {
+  id: number;
+  summary: InteractionSummary;
+  anchor?: number;
+  search: AppSearch;
+  branches: Branches;
+  openRaw: OpenRaw;
+}) {
+  const [fromBeginning, setFromBeginning] = useState(false);
+  const start = fromBeginning ? undefined : anchor;
+  const query = useInfiniteQuery(interactionStepsQuery(id, summary.id, start));
+  const turns = useMemo(
+    () => buildTranscript(query.data?.pages.flatMap((page) => page.fragments) ?? []),
+    [query.data],
+  );
+  return (
+    <div className="interaction-steps">
+      {anchor !== undefined && anchor !== summary.firstTurn && (
+        <button
+          type="button"
+          className="link small step-start"
+          onClick={() => setFromBeginning(!fromBeginning)}
+        >
+          {fromBeginning ? '回到已定位请求' : '从第一个请求步骤查看'}
+        </button>
+      )}
+      {query.isPending ? (
+        <Loading label="正在载入执行过程…" />
+      ) : query.isError && !query.data ? (
+        <ErrorState error={query.error} retry={() => void query.refetch()} />
+      ) : (
+        <>
+          {turns.map((view, index) => (
+            <TurnBlock
+              key={view.turn.turnIndex}
+              view={view}
+              anchored={view.turn.turnIndex === start}
+              openRaw={openRaw}
+              spurs={branches.get(view.turn.turnIndex) ?? []}
+              search={search}
+              streamOpen={query.hasNextPage && index === turns.length - 1}
+            />
+          ))}
+          {query.hasNextPage && (
+            <button
+              type="button"
+              className="link small load-more"
+              disabled={query.isFetching}
+              onClick={() => void query.fetchNextPage({ cancelRefetch: false })}
+            >
+              {query.isFetchingNextPage
+                ? '正在载入请求记录…'
+                : query.isFetchNextPageError
+                  ? '重试载入请求记录'
+                  : '继续载入请求记录'}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function InteractionCard({
+  id,
+  summary,
+  anchor,
+  latest,
+  search,
+  branches,
+  openRaw,
+}: {
+  id: number;
+  summary: InteractionSummary;
+  anchor?: number;
+  latest?: boolean;
+  search: AppSearch;
+  branches: Branches;
+  openRaw: OpenRaw;
+}) {
+  const [processOpen, setProcessOpen] = useState(anchor !== undefined);
+  const [messagePagesOpen, setMessagePagesOpen] = useState(false);
+  const node = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const target = node.current;
+    const box = target?.closest<HTMLElement>('.transcript-scroll');
+    if (latest && target && box) scrollToReaderItem(box, target);
+  }, [latest]);
+  const pages = useInfiniteQuery({
+    ...interactionMessagesQuery(id, summary.id, summary.messageCursor),
+    enabled: messagePagesOpen && summary.messageCursor !== null,
+  });
+  const messages = useMemo(() => {
+    const unique = new Map(summary.messages.map((message) => [message.id, message]));
+    for (const page of pages.data?.pages ?? [])
+      for (const message of page.messages)
+        if (!unique.has(message.id)) unique.set(message.id, message);
+    return [...unique.values()].sort((a, b) => a.turnIndex - b.turnIndex || a.order - b.order);
+  }, [pages.data, summary.messages]);
+  const hasReply = messages.some((message) => message.kind !== 'user');
+  const loadMessages = () => {
+    if (!messagePagesOpen) setMessagePagesOpen(true);
+    else if (!pages.data) void pages.refetch();
+    else void pages.fetchNextPage({ cancelRefetch: false });
+  };
+
+  return (
+    <article
+      ref={node}
+      className={`interaction${anchor === undefined && !latest ? '' : ' interaction-target'}`}
+    >
+      <header className="interaction-head">
+        <h2>
+          <time dateTime={new Date(summary.firstAt).toISOString()}>
+            {dateTime(summary.firstAt)}
+          </time>
+        </h2>
+      </header>
+      <div className="interaction-reading">
+        {messages.map((message) => (
+          <InteractionText key={message.id} message={message} />
+        ))}
+        {summary.messageCursor !== null && (!pages.data || pages.hasNextPage) && (
+          <button
+            type="button"
+            className="link small"
+            disabled={pages.isFetching}
+            onClick={loadMessages}
+          >
+            {pages.isFetching
+              ? '正在载入发言…'
+              : pages.isError
+                ? '重试载入发言'
+                : '载入同一交互的更多发言'}
+          </button>
+        )}
+        {!hasReply && (
+          <p className="interaction-no-reply">
+            未见最终答复
+            {summary.failed && <span className="tag danger">最新请求失败</span>}
+          </p>
+        )}
+      </div>
+      <details
+        className="interaction-process"
+        open={processOpen}
+        onToggle={(event) => setProcessOpen(event.currentTarget.open)}
+      >
+        <summary>
+          <span>执行过程</span>
+          <span className="interaction-count">{summary.stepCount.toLocaleString()} 条请求</span>
+          <Icon name="down" size={15} />
+        </summary>
+        {processOpen && (
+          <InteractionSteps
+            id={id}
+            summary={summary}
+            anchor={anchor}
+            search={search}
+            branches={branches}
+            openRaw={openRaw}
+          />
+        )}
+      </details>
+    </article>
+  );
+}
+
+function InheritedBody({
+  id,
+  until,
+  openRaw,
+  search,
+}: {
+  id: number;
+  until: number;
+  openRaw: OpenRaw;
+  search: AppSearch;
+}) {
+  const query = useInfiniteQuery(fragmentsQuery(id));
+  const all = useMemo(
+    () => buildTranscript(query.data?.pages.flatMap((page) => page.fragments) ?? []),
+    [query.data],
+  );
+  const turns = all.filter((view) => view.turn.turnIndex <= until);
+  const more = query.hasNextPage && (all.at(-1)?.turn.turnIndex ?? 0) <= until;
+  if (query.isPending) return <Loading label="正在载入继承的请求…" />;
+  if (query.isError && !query.data)
+    return <ErrorState error={query.error} retry={() => void query.refetch()} />;
+  return (
+    <div className="inherited-body">
+      {turns.map((view, index) => (
+        <TurnBlock
+          key={view.turn.turnIndex}
+          view={view}
+          anchored={false}
+          openRaw={openRaw}
+          spurs={[]}
+          search={search}
+          streamOpen={more && index === turns.length - 1}
+        />
+      ))}
+      {more && (
+        <button
+          type="button"
+          className="link small load-more"
+          disabled={query.isFetching}
+          onClick={() => void query.fetchNextPage({ cancelRefetch: false })}
+        >
+          {query.isFetchingNextPage
+            ? '正在载入…'
+            : query.isFetchNextPageError
+              ? '重试载入继承的内容'
+              : '继续载入继承的内容'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function InheritedSteps({
+  source,
+  search,
+  openRaw,
+}: {
+  source: NonNullable<ConversationDetail['forkedFrom']>;
+  search: AppSearch;
+  openRaw: OpenRaw;
+}) {
+  const [open, setOpen] = useState(false);
+  if (source.removed) return <p className="inherited">分支来源会话已被容量清理删除。</p>;
+  return (
+    <div className="inherited-wrap">
+      <div className="inherited">
+        <span>
+          承接会话 #{source.id} 的前 {source.turn} 条请求
+        </span>
+        <Link
+          to="/"
+          activeOptions={{ exact: true }}
+          search={openAt(search, source.id, source.turn)}
+          className="link small"
+        >
+          打开来源会话
+        </Link>
+      </div>
+      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <summary className="link small">查看继承的请求</summary>
+        {open && (
+          <InheritedBody id={source.id} until={source.turn} openRaw={openRaw} search={search} />
+        )}
+      </details>
+    </div>
+  );
+}
+
+export function InteractionTranscript({
+  detail,
+  start,
+  search,
+  windowKey,
+}: {
+  detail: ConversationDetail;
+  start: ReadingStart;
+  search: AppSearch;
+  windowKey: string;
+}) {
+  const id = detail.conversation.id;
+  const query = useInfiniteQuery(interactionsQuery(id, start, windowKey));
+  const { ref: threadRef, scroller, release } = useReadingPosition();
+  const [raw, setRaw] = useState<{ recordId: number; title: string } | null>(null);
+  const openRaw = useCallback<OpenRaw>((recordId, title) => setRaw({ recordId, title }), []);
+  const closeRaw = useCallback(() => setRaw(null), []);
+  const { fetchNextPage, fetchPreviousPage } = query;
+  const loadPrevious = useCallback(
+    () => void fetchPreviousPage({ cancelRefetch: false }),
+    [fetchPreviousPage],
+  );
+  const loadNext = useCallback(() => void fetchNextPage({ cancelRefetch: false }), [fetchNextPage]);
+  const canLoadPrevious = query.hasPreviousPage && !query.isFetching;
+  const canLoadNext = query.hasNextPage && !query.isFetching;
+  const top = useSentinel({
+    enabled: canLoadPrevious && !query.isFetchPreviousPageError,
+    load: loadPrevious,
+    root: scroller,
+    direction: 'up',
+  });
+  const bottom = useSentinel({
+    enabled: canLoadNext && !query.isFetchNextPageError,
+    load: loadNext,
+    root: scroller,
+    direction: 'down',
+  });
+
+  useEffect(() => {
+    if (!scroller) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        (event.key !== '[' && event.key !== ']') ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        modalOpen() ||
+        (event.target instanceof Element &&
+          event.target.closest('input, textarea, select, [contenteditable]'))
+      )
+        return;
+      const nodes = [...scroller.querySelectorAll<HTMLElement>('.interaction')];
+      const line = scroller.getBoundingClientRect().top + 14;
+      const beyond = nodes.findIndex((node) => node.getBoundingClientRect().top > line);
+      const current = (beyond === -1 ? nodes.length : beyond) - 1;
+      const next = nodes[current + (event.key === ']' ? 1 : -1)];
+      if (next) {
+        event.preventDefault();
+        release();
+        // Force the destination to take its actual size before calculating the scroll offset.
+        next.style.contentVisibility = 'visible';
+        scrollToReaderItem(scroller, next);
+        next.style.contentVisibility = '';
+      } else if (event.key === '[' && canLoadPrevious) loadPrevious();
+      else if (event.key === ']' && canLoadNext) loadNext();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [scroller, release, canLoadPrevious, loadPrevious, canLoadNext, loadNext]);
+
+  const branches = useMemo(() => {
+    const map: Branches = new Map();
+    for (const branch of detail.branchesPreview)
+      map.set(branch.atTurn, [...(map.get(branch.atTurn) ?? []), branch]);
+    return map;
+  }, [detail.branchesPreview]);
+  const interactions = query.data?.pages.flatMap((page) => page.interactions) ?? [];
+  const anchor = query.data?.pages.find((page) => page.anchor)?.anchor;
+  const latest =
+    start.kind === 'tail' ? query.data?.pages.at(-1)?.interactions.at(-1)?.id : undefined;
+
+  return (
+    <>
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: The independently scrollable reader needs keyboard focus. */}
+      <section className="transcript-scroll" aria-label="会话正文" tabIndex={0}>
+        <div className="thread interaction-thread" ref={threadRef}>
+          {query.hasPreviousPage && (
+            <div className="sentinel interaction-pager" ref={top}>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={query.isFetching}
+                onClick={loadPrevious}
+              >
+                {query.isFetchingPreviousPage
+                  ? '正在载入更早的交互…'
+                  : query.isFetchPreviousPageError
+                    ? '重试载入更早的交互'
+                    : '载入更早的交互'}
+              </button>
+            </div>
+          )}
+          {query.data && !query.hasPreviousPage && detail.forkedFrom && (
+            <InheritedSteps source={detail.forkedFrom} search={search} openRaw={openRaw} />
+          )}
+          {query.isPending ? (
+            <Loading label="正在载入会话交互…" />
+          ) : query.isError && !query.data ? (
+            <ErrorState error={query.error} retry={() => void query.refetch()} />
+          ) : interactions.length === 0 ? (
+            <EmptyState title="这段会话没有保留的记录" />
+          ) : (
+            interactions.map((summary) => (
+              <InteractionCard
+                key={summary.id}
+                id={id}
+                summary={summary}
+                anchor={anchor?.interactionId === summary.id ? anchor.turnIndex : undefined}
+                latest={summary.id === latest}
+                search={search}
+                branches={branches}
+                openRaw={openRaw}
+              />
+            ))
+          )}
+          {query.hasNextPage && (
+            <div className="sentinel interaction-pager" ref={bottom}>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={query.isFetching}
+                onClick={loadNext}
+              >
+                {query.isFetchingNextPage
+                  ? '正在载入后面的交互…'
+                  : query.isFetchNextPageError
+                    ? '重试载入后面的交互'
+                    : '载入后面的交互'}
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+      {raw && <RawDrawer recordId={raw.recordId} title={raw.title} close={closeRaw} />}
+    </>
+  );
+}

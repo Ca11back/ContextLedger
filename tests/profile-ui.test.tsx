@@ -1,17 +1,26 @@
 import { expect, test } from 'bun:test';
 import { QueryClientProvider } from '@tanstack/react-query';
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterContextProvider,
+} from '@tanstack/react-router';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { cacheHit, charge, cost, hitRate, usd } from '../src/client/format';
 import {
   conversationsQuery,
   createDashboardQueryClient,
+  interactionStepsQuery,
   recordViewQuery,
   requestQuery,
   requestsQuery,
 } from '../src/client/queries';
-import type { AppSearch } from '../src/client/search';
+import { type AppSearch, appSearchSchema } from '../src/client/search';
 import type { MessageView } from '../src/client/transcript';
 import { CaughtError } from '../src/components/Feedback';
+import { InteractionCard } from '../src/components/InteractionReader';
 import { ConversationList, RequestList } from '../src/components/Lists';
 import { Message } from '../src/components/Message';
 import { RawDrawer } from '../src/components/RawDrawer';
@@ -20,9 +29,16 @@ import {
   JumpControls,
   RequestReader,
   SEARCH_OUTPUT_PATH,
-  TurnBlock,
 } from '../src/components/Reader';
-import type { ConversationRow, RequestRow, TurnSummary } from '../src/conversation-contracts';
+import { TurnBlock } from '../src/components/RequestStep';
+import { TopBar } from '../src/components/TopBar';
+import type {
+  ConversationRow,
+  InteractionMessage,
+  InteractionSummary,
+  RequestRow,
+  TurnSummary,
+} from '../src/conversation-contracts';
 import type { RecordView } from '../src/view-contracts';
 import { WithRouter } from './support/router';
 
@@ -124,10 +140,9 @@ test('superseded attempts are dimmed with a retry note and retries are labelled'
     outputTokens: null,
     charge: null,
     durationMs: null,
-    completeness: 'complete',
-    incompleteReason: null,
+    failed: false,
+    truncated: false,
     linkRule: 'prefix',
-    parentOutputIncomplete: false,
     contextReset: null,
     media: false,
     ...extra,
@@ -151,7 +166,7 @@ test('superseded attempts are dimmed with a retry note and retries are labelled'
       client.clear();
     }
   };
-  const failed = renderTurn(turn(1, { completeness: 'error', superseded: true }));
+  const failed = renderTurn(turn(1, { failed: true, superseded: true }));
   expect(failed).toContain('anchored superseded');
   expect(failed).toContain('这次请求失败，');
   expect(failed).toContain('客户端在后面用同样的内容重试了');
@@ -160,7 +175,7 @@ test('superseded attempts are dimmed with a retry note and retries are labelled'
   expect(complete).not.toContain('没有完整采集');
   expect(complete).toContain('客户端在后面用同样的内容重试了');
   const retry = renderTurn(turn(3, { retryOf: 1 }));
-  expect(retry).toContain('重试第 1 轮');
+  expect(retry).toContain('重试请求步骤 1');
   expect(retry).not.toContain('superseded');
 });
 
@@ -198,10 +213,9 @@ test('only the last message of an open stream is still loading', () => {
     outputTokens: null,
     charge: null,
     durationMs: null,
-    completeness: 'complete',
-    incompleteReason: null,
+    failed: false,
+    truncated: false,
     linkRule: null,
-    parentOutputIncomplete: false,
     contextReset: null,
     media: false,
   };
@@ -251,10 +265,9 @@ function summaryOf(extra: Partial<TurnSummary>): TurnSummary {
     outputTokens: 10,
     charge: null,
     durationMs: null,
-    completeness: 'complete',
-    incompleteReason: null,
+    failed: false,
+    truncated: false,
     linkRule: 'prefix',
-    parentOutputIncomplete: false,
     contextReset: null,
     media: false,
     ...extra,
@@ -293,7 +306,7 @@ const reply: MessageView = {
 };
 
 test('error turns are one line by default and open expanded when anchored', () => {
-  const summary = summaryOf({ completeness: 'error', durationMs: 901_600 });
+  const summary = summaryOf({ failed: true, durationMs: 901_600 });
   const folded = renderTurnView(summary, [reply]);
   expect(folded).toContain('turn collapsed');
   expect(folded).toContain('>请求失败</span>');
@@ -309,14 +322,14 @@ test('error turns are one line by default and open expanded when anchored', () =
   expect(anchored).not.toContain('collapsed');
   expect(anchored).toContain('partial answer');
   expect(anchored).toContain('>收起<');
-  const quick = renderTurnView(summaryOf({ completeness: 'error', durationMs: 3_000 }), []);
+  const quick = renderTurnView(summaryOf({ failed: true, durationMs: 3_000 }), []);
   expect(quick).toContain('>请求失败</span>');
 });
 
 test('superseded turns are folded to their head', () => {
   const html = renderTurnView(summaryOf({ superseded: true }), [reply]);
   expect(html).toContain('turn superseded collapsed');
-  expect(html).toContain('已被下一轮重试取代');
+  expect(html).toContain('已被重试取代');
   expect(html).not.toContain('partial answer');
   expect(html).not.toContain('客户端在后面用同样的内容重试了');
   const complete = renderTurnView(summaryOf({}), [reply]);
@@ -417,13 +430,12 @@ test('raw drawer is a native dialog without hand-rolled modal semantics', () => 
 });
 
 test('collapsed turns only point aria-controls at content that exists', () => {
-  const summary = summaryOf({ completeness: 'error' });
+  const summary = summaryOf({ failed: true });
   const folded = renderTurnView(summary, [reply]);
   expect(folded).toContain('aria-expanded="false"');
   expect(folded).not.toContain('aria-controls');
   const open = renderTurnView(summary, [reply], true);
-  expect(open).toContain('aria-controls="turn-6-content"');
-  expect(open).toContain('id="turn-6-content"');
+  expect(open).toMatch(/aria-controls="([^"]+)"[\s\S]*class="turn-content" id="\1"/);
 });
 
 test('fork spurs are links that keep the current filters', () => {
@@ -509,7 +521,6 @@ function rowOf(conversation: Partial<ConversationRow>): ConversationRow {
     charge: null,
     chargePartial: false,
     hasError: false,
-    hasPartial: false,
     forkedFrom: null,
     branchCount: 0,
     subagentOf: null,
@@ -570,20 +581,20 @@ test('conversation header totals cost, quota and cache with the gateway note', (
   });
   expect(html).toContain('<b>$0.060 · 30,000 quota</b>');
   expect(html).not.toContain('至少');
-  expect(html).toContain('<span class="muted">部分轮次费用未知</span>');
+  expect(html).toContain('<span class="muted">部分请求费用未知</span>');
   expect(html).toContain('缓存读取 <b>900</b> · 写入 <b>100</b> · 命中率 90%');
   expect(html).toContain('网关计费，非上游成本');
   const complete = renderHeader({ charge: 30000, chargeUsd: 0.06 });
-  expect(complete).not.toContain('部分轮次费用未知');
+  expect(complete).not.toContain('部分请求费用未知');
   // Only quota is complete (USD missing on some turn): show quota plus the partial note.
   const quotaOnly = renderHeader({ charge: 30000, chargeUsd: null, chargePartial: true });
   expect(quotaOnly).toContain('<b>30,000 quota</b>');
   expect(quotaOnly).not.toContain('$');
-  expect(quotaOnly).toContain('部分轮次费用未知');
+  expect(quotaOnly).toContain('部分请求费用未知');
   const unknown = renderHeader({ chargePartial: true });
   // Neither unit known: a muted "费用未知" instead of nothing, without a redundant partial note.
   expect(unknown).toContain('<span class="muted">费用未知</span>');
-  expect(unknown).not.toContain('部分轮次费用未知');
+  expect(unknown).not.toContain('部分请求费用未知');
   expect(unknown).not.toContain('quota');
   expect(unknown).not.toContain('网关计费');
   expect(unknown).not.toContain('$');
@@ -622,9 +633,8 @@ test('conversation list rows show both cost units and the sort toggle follows th
   expect(recent).toContain('aria-pressed="true">最近</button>');
   expect(recent).toContain('aria-pressed="false">Quota 从高到低</button>');
   expect(recent).not.toContain('>请求失败</button>');
-  expect(recent).not.toContain('>回复不完整</button>');
   expect(recent).toContain('title="网关计费，非上游成本">$0.024 · 12,000 quota</span>');
-  expect(recent).toContain('title="网关计费，非上游成本；部分轮次费用未知">500 quota</span>');
+  expect(recent).toContain('title="网关计费，非上游成本；部分请求费用未知">500 quota</span>');
   expect(recent).not.toContain('至少');
   expect(recent.match(/class="cost"/g)?.length).toBe(2);
   const byCost = renderConversationList({ sort: 'cost' }, rows);
@@ -671,22 +681,12 @@ test('tool results with linked searches show one search block each and keep othe
   expect(html).toContain('exit 0 ok');
 });
 
-test('partial turns name the incomplete reason when it is known', () => {
-  expect(renderTurnView(summaryOf({ completeness: 'partial' }), [reply])).toContain(
-    '>回复不完整</span>',
-  );
-  expect(
-    renderTurnView(summaryOf({ completeness: 'partial', incompleteReason: 'truncated' }), [reply]),
-  ).toContain('>回复超出网关记录上限</span>');
-  const noTerminal = renderTurnView(
-    summaryOf({ completeness: 'partial', incompleteReason: 'no_terminal', stopReason: 'length' }),
-    [reply],
-  );
-  expect(noTerminal).toContain('>未记录到回复结束</span>');
-  expect(noTerminal).toContain('<dt>停止原因</dt><dd>length</dd>');
-  expect(noTerminal).not.toContain('>回复不完整</span>');
+test('step details show capture truncation at the response and the independent stop reason', () => {
+  const html = renderTurnView(summaryOf({ truncated: true, stopReason: 'length' }), [reply]);
+  expect(html).toContain('网关只记录了这次回复的一部分。');
+  expect(html).toContain('<dt>停止原因</dt><dd>length</dd>');
+  expect(renderTurnView(summaryOf({}), [reply])).not.toContain('网关只记录');
 });
-
 test('conversation header counts attached web searches only when there are some', () => {
   expect(renderHeader({ searchCount: 3 })).toContain('含联网搜索 <b>3</b> 次');
   expect(renderHeader({ searchCount: 0 })).not.toContain('联网搜索');
@@ -703,7 +703,7 @@ function requestRow(extra: Partial<RequestRow>): RequestRow {
     token: 'k',
     model: 'gpt-search',
     protocol: 'openai_alpha_search',
-    completeness: 'complete',
+    failed: false,
     truncated: false,
     media: false,
     durationMs: null,
@@ -716,7 +716,6 @@ function requestRow(extra: Partial<RequestRow>): RequestRow {
     cacheWriteTokens: null,
     inputTotalTokens: null,
     chargeUsd: 0.01,
-    incompleteReason: null,
     search: null,
     ...extra,
   };
@@ -726,25 +725,15 @@ const searchRow = requestRow({
   search: { operations: searchOps, resultCount: 7, linked: { conversationId: 5, turnIndex: 12 } },
 });
 
-test('request rows summarise searches and name incomplete reasons', () => {
+test('request rows summarise searches and flag recorded failures', () => {
   const search: AppSearch = { tab: 'requests' };
   const client = createDashboardQueryClient();
   client.setQueryData(requestsQuery(search).queryKey, {
     rows: [
       searchRow,
-      requestRow({
-        recordId: 50,
-        requestId: 'req-cut',
-        completeness: 'partial',
-        incompleteReason: 'truncated',
-      }),
-      requestRow({
-        recordId: 51,
-        requestId: 'req-gone',
-        completeness: 'partial',
-        incompleteReason: 'no_terminal',
-      }),
-      requestRow({ recordId: 52, requestId: 'req-plain', completeness: 'partial' }),
+      requestRow({ recordId: 50, requestId: 'req-cut', truncated: true }),
+      requestRow({ recordId: 51, requestId: 'req-error', failed: true }),
+      requestRow({ recordId: 52, requestId: 'req-plain' }),
     ],
     cursor: null,
   });
@@ -758,13 +747,11 @@ test('request rows summarise searches and name incomplete reasons', () => {
     );
     expect(html).toContain('联网搜索</span> 搜索「&lt;b&gt;bun sqlite&lt;/b&gt; wal」 等 3 项');
     expect(html).toContain('7 条结果');
-    expect(html).toContain('会话 #5 第 12 轮使用');
+    expect(html).toContain('会话 #5 的请求步骤 12 使用');
     expect(html).not.toContain('>完整</span>');
     expect(html).toContain('>请求失败</button>');
-    expect(html).not.toContain('>回复不完整</button>');
-    expect(html).toContain('>回复超出网关记录上限</span>');
-    expect(html).toContain('>未记录到回复结束</span>');
-    expect(html).toContain('>回复不完整</span>');
+    expect(html).toContain('>请求失败</span>');
+    expect(html).not.toContain('网关只记录');
   } finally {
     client.clear();
   }
@@ -838,7 +825,7 @@ test('the search request reader shows operations, results, consuming turn and pa
   expect(html).toContain('<b>7</b> 条结果');
   expect(html).toContain('>打开</span>');
   expect(html).toContain('href="/?tab=requests&amp;c=5&amp;t=12"');
-  expect(html).toContain('会话 #5 第 12 轮');
+  expect(html).toContain('会话 #5 的请求步骤 12');
   expect(html).toContain('$0.010 · 5,000 quota');
   expect(html).toContain('搜索返回给模型的文本');
   expect(html).toContain('Result &lt;1&gt; from the web');
@@ -890,10 +877,145 @@ test('jump controls stay visible and activity announces a dialog', () => {
     <JumpControls toTop={() => {}} toEnd={() => {}} toActivity={() => {}} />,
   );
   expect(html).toContain(
-    '<button type="button" class="jump-button" title="从第 1 轮开始阅读">↑ 回到开头</button>',
+    '<button type="button" class="jump-button" title="从会话开头阅读">↑ 回到开头</button>',
   );
   expect(html).toContain(
-    '<button type="button" class="jump-button" title="跳到最新一轮">↓ 最新</button>',
+    '<button type="button" class="jump-button" title="跳到最近一次交互">↓ 最新</button>',
   );
   expect(html).toContain('aria-haspopup="dialog">会话活动</button>');
+});
+
+function renderInteraction(messages: InteractionMessage[], anchor?: number, failed = false) {
+  const summary: InteractionSummary = {
+    id: 1,
+    firstTurn: 1,
+    firstAt: 0,
+    lastAt: 1000,
+    stepCount: 32,
+    failed,
+    messages,
+    messageCursor: null,
+  };
+  const client = createDashboardQueryClient();
+  for (const stepAnchor of [undefined, anchor]) {
+    client.setQueryData(interactionStepsQuery(1, summary.id, stepAnchor).queryKey, {
+      pages: [
+        {
+          fragments: [{ type: 'turn', turn: summaryOf({ turnIndex: 6, failed: true }) }],
+          cursor: null,
+        },
+      ],
+      pageParams: [null],
+    });
+  }
+  try {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WithRouter>
+          <InteractionCard
+            id={1}
+            summary={summary}
+            anchor={anchor}
+            search={{}}
+            branches={new Map()}
+            openRaw={() => {}}
+          />
+        </WithRouter>
+      </QueryClientProvider>,
+    );
+  } finally {
+    client.clear();
+  }
+}
+
+const readingMessage = {
+  order: 0,
+  truncated: false,
+  continuation: null,
+};
+
+test('a grouped interaction exposes chronological prompts and the final reply without step contents', () => {
+  const html = renderInteraction([
+    { ...readingMessage, id: 'final', kind: 'assistant', turnIndex: 32, text: '<b>终稿</b>' },
+    { ...readingMessage, id: 'steer', kind: 'user', turnIndex: 8, text: '原样保留' },
+    { ...readingMessage, id: 'prompt', kind: 'user', turnIndex: 1, text: '原样保留' },
+  ]);
+  expect(html.match(/原样保留/g)).toHaveLength(2);
+  expect(html.lastIndexOf('原样保留')).toBeLessThan(html.indexOf('&lt;b&gt;终稿'));
+  expect(html).toContain('最终答复');
+  expect(html).toContain('32 条请求');
+  expect(html).not.toContain('未见最终答复');
+  expect(html).not.toContain('class="interaction-steps"');
+  expect(html).not.toContain('<b>终稿');
+});
+
+test('a tool-only interaction leaves the final reply unknown and a request link reveals the failed step', () => {
+  const html = renderInteraction([], 6, true);
+  expect(html).toContain('未见最终答复');
+  expect(html).toContain('最新请求失败');
+  expect(html).toContain('请求步骤 6，已定位');
+  expect(html).toContain('req-6');
+  expect(html).toContain('请求失败');
+  expect(html).toContain('原始数据');
+});
+
+test('the interaction shows a recorded refusal as its own outcome', () => {
+  const html = renderInteraction([
+    {
+      ...readingMessage,
+      id: 'refusal',
+      kind: 'refusal',
+      turnIndex: 1,
+      text: '不能执行',
+      truncated: true,
+    },
+  ]);
+  expect(html).toContain('拒绝回答');
+  expect(html).toContain('不能执行');
+  expect(html).toContain('网关只记录了这次回复的一部分');
+  expect(html).not.toContain('未见最终答复');
+});
+
+test('management navigation marks one current page, including links with obsolete parameters', () => {
+  const root = createRootRoute();
+  const index = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    validateSearch: appSearchSchema,
+  });
+  const activityRoute = createRoute({ getParentRoute: () => root, path: '/activity' });
+  const routeTree = root.addChildren([index, activityRoute]);
+  const client = createDashboardQueryClient();
+  const cases: [string, AppSearch, string][] = [
+    ['/', {}, '会话'],
+    ['/?c=16', { c: 16 }, '会话'],
+    ['/?tab=requests&c=16&t=3', { tab: 'requests', c: 16, t: 3 }, '请求'],
+    ['/?tab=requests&status=partial', { tab: 'requests' }, '请求'],
+    ['/activity?old=1', {}, '活动总览'],
+  ];
+  try {
+    for (const [url, search, current] of cases) {
+      const router = createRouter({
+        routeTree,
+        history: createMemoryHistory({ initialEntries: [url] }),
+      });
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <RouterContextProvider router={router}>
+            <TopBar
+              search={search}
+              go={() => {}}
+              refresh={() => {}}
+              activity={url.startsWith('/activity')}
+            />
+          </RouterContextProvider>
+        </QueryClientProvider>,
+      );
+      const nav = html.match(/<nav class="tabs"[^>]*>(.*?)<\/nav>/s)?.[1] ?? '';
+      const marked = [...nav.matchAll(/<a[^>]*aria-current="page"[^>]*>([^<]+)<\/a>/g)];
+      expect(marked.map((link) => link[1])).toEqual([current]);
+    }
+  } finally {
+    client.clear();
+  }
 });

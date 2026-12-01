@@ -133,8 +133,8 @@ const mediaNames: Record<string, string> = {
   input_file: '文件',
 };
 
-function mediaLabel(label: string) {
-  return mediaNames[label] ?? label;
+export function MaskedMedia({ label }: { label: string }) {
+  return <span className="media-chip">{mediaNames[label] ?? label} · 已由网关遮罩</span>;
 }
 
 /**
@@ -157,16 +157,18 @@ export function Message({
       ? `${kindLabel[message.kind]}${message.name ? ` · ${message.name}` : ''}`
       : message.kind === 'other' && message.role
         ? `${kindLabel.other} · ${message.role}`
-        : kindLabel[message.kind];
+        : message.kind === 'assistant' && message.phase === 'commentary'
+          ? '过程说明'
+          : message.kind === 'assistant' && message.phase === 'final_answer'
+            ? '最终答复'
+            : kindLabel[message.kind];
   return (
     <div className={`msg msg-${message.kind}`}>
       <div className="who">
         {label}
         {message.side === 'output' && message.kind === 'user' ? ' · 回复' : ''}
       </div>
-      {message.media && (
-        <span className="media-chip">{mediaLabel(message.media.label)} · 已由网关遮罩</span>
-      )}
+      {message.media && <MaskedMedia label={message.media.label} />}
       {message.searches?.map((summary) => (
         <SearchBlock key={summary.recordId} summary={summary} search={search} />
       ))}

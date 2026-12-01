@@ -230,7 +230,6 @@ function ScopedActivity({
             months={calendar.months}
             selectedDate={selected.date}
             select={selectDate}
-            unit="条请求"
           />
           <div className="overview-heatmap-footer">
             <p className="muted small">
@@ -241,11 +240,7 @@ function ScopedActivity({
             <ActivityLegend label="每日请求数" />
           </div>
           <HourlyRequests day={selected} maxHourly={calendar.maxHourly} />
-          <WeekdayActivity
-            weekdaysByHour={calendar.weekdays}
-            total={calendar.total}
-            unit="条请求"
-          />
+          <WeekdayActivity weekdaysByHour={calendar.weekdays} total={calendar.total} />
         </>
       ) : null}
     </section>

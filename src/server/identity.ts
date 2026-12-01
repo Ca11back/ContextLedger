@@ -10,6 +10,7 @@ export interface IsolationDomain {
 export interface DeclaredIdentity {
   clientKind: 'codex';
   threadKey: string;
+  turnKey: string | null;
   sessionKey: string | null;
   parentThreadKey: string | null;
   windowKey: string | null;
@@ -34,7 +35,7 @@ function identityValue(value: unknown, limit = 256): string | null {
 }
 export function identityKey(
   domain: IsolationDomain,
-  namespace: 'thread' | 'session' | 'window',
+  namespace: 'thread' | 'session' | 'window' | 'turn',
   value: string,
 ): string {
   return hash(
@@ -65,6 +66,7 @@ export function parseCodexIdentity(
   }
   const thread = identityValue(declaration.thread_id);
   if (thread === null) return null;
+  const turn = identityValue(declaration.turn_id);
   const key = (namespace: 'thread' | 'session' | 'window', value: unknown) => {
     const valid = identityValue(value);
     return valid === null ? null : identityKey(domain, namespace, valid);
@@ -72,6 +74,7 @@ export function parseCodexIdentity(
   return {
     clientKind: 'codex',
     threadKey: identityKey(domain, 'thread', thread),
+    turnKey: turn === null ? null : identityKey(domain, 'turn', JSON.stringify([thread, turn])),
     sessionKey: key('session', declaration.session_id),
     parentThreadKey: key('thread', declaration.parent_thread_id),
     windowKey: key('window', identityValue(declaration.window_id) ?? metadata['x-codex-window-id']),

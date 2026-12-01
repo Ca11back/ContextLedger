@@ -7,7 +7,9 @@ import { dirname, join } from 'node:path';
 import type { Envelope } from '../src/contracts';
 import { hash } from '../src/server/codec';
 import type { Config } from '../src/server/config';
-import { requestIndexColumns } from '../src/server/linking';
+import { backfillInteractions, interactionText } from '../src/server/interaction-index';
+import { requestIndexColumns, SCHEMA_VERSION } from '../src/server/linking';
+import { normalizeEnvelope } from '../src/server/normalize';
 import { statisticColumns } from '../src/server/statistics';
 import { Ledger } from '../src/server/storage';
 
@@ -41,6 +43,7 @@ const user = (text: string) => ({ role: 'user', content: text });
 const assistant = (text: string) => ({ role: 'assistant', content: text });
 interface Options {
   thread?: string;
+  turn?: string;
   session?: string;
   parent?: string;
   window?: string;
@@ -57,6 +60,7 @@ interface Options {
 function envelope(input: unknown[], answer = 'answer', o: Options = {}): Envelope {
   const declaration = {
     thread_id: o.thread,
+    turn_id: o.turn,
     session_id: o.session,
     parent_thread_id: o.parent,
     window_id: o.window,
@@ -147,6 +151,310 @@ function conv(s: Ledger, id: number | null) {
 function remove(s: Ledger, id: number) {
   (s as unknown as { deleteRoot(id: number): void }).deleteRoot(id);
 }
+
+const surfaced = (text: string, phase?: string) => ({
+  type: 'message',
+  role: 'assistant',
+  content: [{ type: 'output_text', text }],
+  phase,
+});
+
+async function putOutput(s: Ledger, input: unknown[], output: unknown[], options: Options) {
+  const value = envelope(input, '', options);
+  value.report.response = {
+    status: options.error ? 500 : 200,
+    body: { id: options.responseId ?? crypto.randomUUID(), status: 'completed', output },
+  };
+  return row(s, (await s.ingest(Buffer.from(JSON.stringify(value)))).id);
+}
+
+function readingMessages(s: Ledger, groupId: number) {
+  return s.db
+    .query<{ request_id: number; kind: string; preview_json: string }, [number]>(
+      `SELECT m.request_id,m.kind,m.preview_json FROM interaction_messages m
+       JOIN interaction_steps s ON s.request_id=m.request_id WHERE s.group_id=?
+       ORDER BY s.turn_index,m.side,m.message_index`,
+    )
+    .all(groupId)
+    .map(({ request_id, kind, preview_json }) => ({
+      request_id,
+      kind,
+      ...JSON.parse(preview_json),
+    }));
+}
+
+test('one declared interaction keeps real repeated prompts and indexed final text while steps stay separate', async () => {
+  const s = store();
+  const scope = { thread: 'main', turn: 'turn-one' };
+  const call = { type: 'function_call', name: 'read', call_id: 'call', arguments: '{}' };
+  const result = { type: 'function_call_output', call_id: 'call', output: 'tool-only evidence' };
+  const first = await putOutput(s, [user('ask')], [surfaced('progress', 'commentary'), call], {
+    ...scope,
+    responseId: 'initial',
+  });
+  const next = await putOutput(
+    s,
+    [user('ask'), surfaced('progress', 'commentary'), call, result, user('ask'), user('extra')],
+    [surfaced('untagged progress'), call],
+    { ...scope, responseId: 'next' },
+  );
+  const finalText = `${'x'.repeat(2047)}😀 tail`;
+  const final = await putOutput(
+    s,
+    [result],
+    [surfaced('related process', 'commentary'), surfaced(finalText, 'final_answer')],
+    { ...scope, previous: 'next' },
+  );
+  const other = await putOutput(s, [user('ask')], [surfaced('new turn answer')], {
+    ...scope,
+    turn: 'turn-two',
+  });
+  expect(next.parent_id).toBe(first.id);
+  expect(final.conversation_id).toBe(first.conversation_id);
+  expect(other.conversation_id).toBe(first.conversation_id);
+  expect(readingMessages(s, first.id)).toEqual([
+    { request_id: first.id, kind: 'prompt', text: 'ask', truncated: false },
+    { request_id: next.id, kind: 'prompt', text: 'ask', truncated: false },
+    { request_id: next.id, kind: 'prompt', text: 'extra', truncated: false },
+    { request_id: final.id, kind: 'answer', text: 'x'.repeat(2047), truncated: true },
+  ]);
+  expect(readingMessages(s, other.id)).toEqual([
+    { request_id: other.id, kind: 'prompt', text: 'ask', truncated: false },
+    { request_id: other.id, kind: 'answer', text: 'new turn answer', truncated: false },
+  ]);
+  const normalized = normalizeEnvelope(JSON.parse(s.detail(final.id).received_json));
+  expect(interactionText(normalized.output[1]!)).toBe(finalText);
+  expect(
+    s.db
+      .query('SELECT request_id FROM interaction_steps WHERE group_id=? ORDER BY turn_index')
+      .all(first.id),
+  ).toEqual([first, next, final].map(({ id }) => ({ request_id: id })));
+  s.db.transaction(() => remove(s, first.id)).immediate();
+  expect(
+    s.db.query('SELECT id,first_turn FROM interaction_groups WHERE id=?').get(first.id),
+  ).toEqual({ id: first.id, first_turn: first.turn_index });
+  s.db
+    .transaction(() => {
+      remove(s, next.id);
+      remove(s, final.id);
+    })
+    .immediate();
+  expect(s.db.query('SELECT id FROM interaction_groups WHERE id=?').get(first.id)).toBeNull();
+  expect(readingMessages(s, other.id)).toHaveLength(2);
+  expect(s.integrity().checked).toBe(1);
+});
+
+test('a tool result alone does not turn an unlinked user prompt into replayed history', async () => {
+  const s = store();
+  const scope = { thread: 'root-input' };
+  const call = { type: 'function_call', name: 'read', call_id: 'call', arguments: '{}' };
+  const result = { type: 'function_call_output', call_id: 'call', output: 'tool evidence' };
+  const prompt = user('question in the supplied input');
+  const final = surfaced('final answer', 'final_answer');
+  const unlinked = await putOutput(s, [prompt, result], [final], { ...scope, turn: 'first' });
+  const carried = await putOutput(s, [prompt, call, result], [final], { ...scope, turn: 'second' });
+  const appended = await putOutput(s, [prompt, call, result, user('new question')], [final], {
+    ...scope,
+    turn: 'third',
+  });
+  expect([unlinked.parent_id, carried.parent_id, appended.parent_id]).toEqual([null, null, null]);
+  expect(readingMessages(s, unlinked.id).map(({ text }) => text)).toEqual([
+    'question in the supplied input',
+    'final answer',
+  ]);
+  expect(readingMessages(s, carried.id).map(({ text }) => text)).toEqual(['final answer']);
+  expect(readingMessages(s, appended.id).map(({ text }) => text)).toEqual([
+    'new question',
+    'final answer',
+  ]);
+});
+
+test('Claude surfaces text after closed server tools only when the assistant turn ends', async () => {
+  const s = store();
+  const preliminary = { type: 'text', text: 'I will look that up' };
+  const call = { type: 'server_tool_use', id: 'server-call', name: 'web_search', input: {} };
+  const result = {
+    type: 'web_search_tool_result',
+    tool_use_id: 'server-call',
+    content: [{ type: 'web_search_result', title: 'tool evidence' }],
+  };
+  const final = { type: 'text', text: 'Here is the verified answer' };
+  const client = { type: 'tool_use', id: 'client-call', name: 'lookup', input: {} };
+  const capture = async (content: unknown[], stopReason: string, stream = false) => {
+    const value = envelope([], '', { format: 'claude' });
+    value.report.request = { body: { messages: [user('search question')] } };
+    value.report.response = {
+      status: 200,
+      ...(stream
+        ? {
+            events: [
+              ...content.flatMap((contentBlock, index) => [
+                {
+                  type: 'content_block_start',
+                  index,
+                  content_block: contentBlock,
+                },
+                { type: 'content_block_stop', index },
+              ]),
+              { type: 'message_delta', delta: { stop_reason: stopReason } },
+              { type: 'message_stop' },
+            ],
+          }
+        : { body: { id: crypto.randomUUID(), stop_reason: stopReason, content } }),
+    };
+    const saved = await s.ingest(Buffer.from(JSON.stringify(value)));
+    return readingMessages(s, saved.id).map(({ text }) => text);
+  };
+  expect(await capture([preliminary, call, result, final], 'end_turn')).toEqual([
+    'search question',
+    'Here is the verified answer',
+  ]);
+  expect(await capture([preliminary, call, result, final], 'end_turn', true)).toEqual([
+    'search question',
+    'Here is the verified answer',
+  ]);
+  expect(await capture([preliminary, call, result, final], 'pause_turn')).toEqual([
+    'search question',
+  ]);
+  expect(await capture([preliminary, call, result, client, final], 'tool_use')).toEqual([
+    'search question',
+  ]);
+  expect(await capture([preliminary, call, result, client, final], 'end_turn')).toEqual([
+    'search question',
+  ]);
+  expect(await capture([preliminary, call, final], 'end_turn')).toEqual(['search question']);
+});
+
+test('reading membership isolates forks and subagents and keeps refusal or missing outcomes verifiable', async () => {
+  const s = store();
+  const scope = { thread: 'main', session: 'session', turn: 'one' };
+  const root = await putOutput(s, [user('root')], [surfaced('doing', 'commentary')], {
+    ...scope,
+    responseId: 'root',
+  });
+  const main = await putOutput(s, [user('main')], [surfaced('main answer', 'final_answer')], {
+    ...scope,
+    previous: 'root',
+  });
+  const branch = await putOutput(
+    s,
+    [user('branch')],
+    [
+      { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'declined' }] },
+      surfaced('unknown phase', 'unknown'),
+      { type: 'message', role: 'user', phase: 'final_answer', content: 'copied input' },
+    ],
+    { ...scope, previous: 'root', error: true },
+  );
+  const child = await putOutput(
+    s,
+    [user('child')],
+    [surfaced('unverified process', 'commentary')],
+    {
+      ...scope,
+      thread: 'child',
+      parent: 'main',
+    },
+  );
+  const old = await put(s, [user('old')], 'ordinary', { thread: 'main', session: 'session' });
+  const oldNext = await put(s, [user('old next')], 'ordinary', {
+    thread: 'main',
+    session: 'session',
+  });
+  expect(main.conversation_id).toBe(root.conversation_id);
+  expect(branch.conversation_id).not.toBe(root.conversation_id);
+  expect(child.conversation_id).not.toBe(root.conversation_id);
+  expect(oldNext.conversation_id).toBe(old.conversation_id);
+  expect(readingMessages(s, root.id).map(({ text }) => text)).toEqual([
+    'root',
+    'main',
+    'main answer',
+  ]);
+  expect(readingMessages(s, branch.id)).toEqual([
+    { request_id: branch.id, kind: 'prompt', text: 'branch', truncated: false },
+    { request_id: branch.id, kind: 'refusal', text: 'declined', truncated: false },
+  ]);
+  expect(readingMessages(s, child.id).map(({ text }) => text)).toEqual(['child']);
+  expect(readingMessages(s, old.id).map(({ text }) => text)).toEqual(['old', 'ordinary']);
+  expect(readingMessages(s, oldNext.id).map(({ text }) => text)).toEqual(['old next', 'ordinary']);
+});
+
+test('a failed reading index write rolls back source archive, objects and membership together', async () => {
+  const s = store();
+  const bytes = Buffer.from(JSON.stringify(envelope([user('transaction')])));
+  s.db.exec(`CREATE TRIGGER abort_reading BEFORE INSERT ON interaction_messages
+    BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`);
+  await expect(s.ingest(bytes)).rejects.toThrow('synthetic failure');
+  for (const table of [
+    'requests',
+    'objects',
+    'conversations',
+    'interaction_groups',
+    'interaction_steps',
+  ])
+    expect(s.db.query(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
+  s.db.exec('DROP TRIGGER abort_reading');
+  const saved = await s.ingest(bytes);
+  expect(s.restore(saved.id)).toEqual(bytes);
+  expect(readingMessages(s, saved.id)).toHaveLength(2);
+});
+
+test('schema7 keeps immutable evidence and resumes historical reading index batches', async () => {
+  const c = config();
+  const s = store(c);
+  const options = { thread: 'migration', turn: 'interaction' };
+  const first = await put(s, [user('historical prompt')], 'ordinary result', options);
+  for (let i = 0; i < 18; i++)
+    await putOutput(s, [user('historical prompt')], [surfaced('process', 'commentary')], options);
+  const expectedGroups = s.db.query('SELECT * FROM interaction_groups ORDER BY id').all();
+  const expectedSteps = s.db.query('SELECT * FROM interaction_steps ORDER BY request_id').all();
+  const expectedMessages = readingMessages(s, first.id);
+  const immutable =
+    'SELECT id,host_request_id,upload_id,body_hash,body_length,payload,storage_mode FROM requests ORDER BY id';
+  const roots = s.db.query(immutable).all();
+  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
+  s.db.exec(`
+    DROP TABLE interaction_messages; DROP TABLE interaction_steps; DROP TABLE interaction_groups;
+    ALTER TABLE requests ADD COLUMN incomplete_reason TEXT;
+    ALTER TABLE conversations ADD COLUMN has_partial INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE conversations ADD COLUMN partial_turns INTEGER NOT NULL DEFAULT 0;
+    PRAGMA user_version=7;
+  `);
+  expect(() =>
+    backfillInteractions(s.db, (id) => {
+      if (id === first.id + 16) throw new Error('synthetic interruption');
+      return s.restore(id);
+    }),
+  ).toThrow('synthetic interruption');
+  expect(s.db.query('SELECT count(*) n FROM interaction_steps').get()).toEqual({ n: 16 });
+  expect(s.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+  s.close();
+  stores.splice(stores.indexOf(s), 1);
+  const reopened = store(c);
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect(reopened.db.query('SELECT * FROM interaction_groups ORDER BY id').all()).toEqual(
+    expectedGroups,
+  );
+  expect(reopened.db.query('SELECT * FROM interaction_steps ORDER BY request_id').all()).toEqual(
+    expectedSteps,
+  );
+  expect(readingMessages(reopened, first.id)).toEqual(expectedMessages);
+  expect(reopened.db.query(immutable).all()).toEqual(roots);
+  expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
+  expect(
+    reopened.db
+      .query("SELECT 1 FROM pragma_table_info('requests') WHERE name='incomplete_reason'")
+      .get(),
+  ).toBeNull();
+  expect(
+    reopened.db
+      .query(
+        "SELECT name FROM pragma_table_info('conversations') WHERE name IN ('has_partial','partial_turns')",
+      )
+      .all(),
+  ).toEqual([]);
+  expect(reopened.integrity()).toEqual({ checked: 19, mismatches: 0, rebuilt: false });
+});
 
 test('exact prefix chains, same-input retries, edited branches, longest coverage and immutable own turn sequence', async () => {
   const s = store(),
@@ -371,7 +679,7 @@ test('v2 restart backfill verifies evidence, preserves bytes and refs, and publi
   expect(row(restarted, b.id).parent_id).toBe(a.id);
   expect(restarted.restore(a.id)).toEqual(bytes);
   expect(restarted.integrity().mismatches).toBe(0);
-  expect(restarted.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+  expect(restarted.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   downgrade(restarted);
   restarted.db.query('UPDATE requests SET body_hash=? WHERE id=?').run('0'.repeat(64), a.id);
   restarted.close();
@@ -453,11 +761,11 @@ test('no-evidence partial attempts leave the continuation slot free and retry fl
   const partial = await put(s, input, '', { partial: true });
   expect(partial.evidence_chain).toBeNull();
   expect(partial.continuation_eligible).toBe(0);
-  expect(conv(s, p.conversation_id).has_partial).toBe(1);
+  expect(partial.completeness).toBe('partial');
   const retry = await put(s, input, 'done');
   expect(retry.retry_of_turn).toBe(partial.turn_index);
   expect(retry.conversation_id).toBe(p.conversation_id);
-  expect(conv(s, p.conversation_id).has_partial).toBe(0);
+  expect(retry.completeness).toBe('complete');
   const edited = await put(s, [user('p'), assistant('P'), user('edit')], 'edited');
   expect(edited.conversation_id).not.toBe(p.conversation_id);
   const noEvidence = await put(s, [user('root')], '', { partial: true });
@@ -535,10 +843,10 @@ test('real-user title fallback, one-time fill and latest-state retention use bou
     partial: true,
   });
   expect(conv(s, latest.conversation_id).title).toBe('first real title');
-  expect(conv(s, latest.conversation_id).has_partial).toBe(1);
+  expect(latest.completeness).toBe('partial');
   expect(conv(s, latest.conversation_id).has_error).toBe(0);
   remove(s, latest.id);
-  expect(conv(s, fill.conversation_id).has_partial).toBe(0);
+  expect(fill.completeness).toBe('complete');
   remove(s, fill.id);
   expect(conv(s, empty.conversation_id).has_error).toBe(1);
   expect(conv(s, empty.conversation_id).title).toBe('first real title');
@@ -613,7 +921,9 @@ for (const oldVersion of [3, 4] as const)
     s.close();
     stores.splice(stores.indexOf(s), 1);
     const reopened = store(c);
-    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(row(reopened, success.id).conversation_id).toBe(row(reopened, p.id).conversation_id);
     expect(row(reopened, success.id).retry_of).toBe(failed.id);
     expect(reopened.db.query(immutableSQL).all()).toEqual(original);
@@ -662,7 +972,7 @@ test('backfill command backs up schema4 before opening and explicitly rebuilds t
     { cwd: process.cwd(), env, encoding: 'utf8' },
   );
   expect(result.status).toBe(0);
-  expect(JSON.parse(result.stdout).schema).toBe(7);
+  expect(JSON.parse(result.stdout).schema).toBe(SCHEMA_VERSION);
   const before = new Database(destination, { readonly: true });
   expect(before.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
   expect(before.query('SELECT body_hash FROM requests WHERE id=?').get(record.id)).toEqual({
@@ -671,7 +981,7 @@ test('backfill command backs up schema4 before opening and explicitly rebuilds t
   before.close();
   const reopened = store(c);
   expect(reopened.restore(record.id)).toEqual(bytes);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
 });
 
 function downgradeV5(s: Ledger) {
@@ -694,12 +1004,7 @@ function downgradeV6(s: Ledger) {
     'search_links',
   ])
     s.db.exec(`DROP TABLE ${table}`);
-  for (const column of [
-    'incomplete_reason',
-    'search_session_key',
-    'search_output_hash',
-    'search_summary',
-  ])
+  for (const column of ['search_session_key', 'search_output_hash', 'search_summary'])
     s.db.exec(`ALTER TABLE requests DROP COLUMN ${column}`);
   for (const column of [
     'search_count',
@@ -778,9 +1083,6 @@ for (const version of [5, 6]) {
     s.db
       .query("UPDATE requests SET completeness='complete',stop_reason=NULL WHERE id=?")
       .run(incomplete.id);
-    s.db
-      .query('UPDATE conversations SET has_partial=0,partial_turns=0 WHERE id=?')
-      .run(row(s, incomplete.id).conversation_id);
     const bodies = s.db
       .query<{ id: number }, []>('SELECT id FROM requests ORDER BY id')
       .all()
@@ -797,9 +1099,7 @@ for (const version of [5, 6]) {
       .query('SELECT id,completeness FROM requests WHERE conversation_id IS NOT NULL ORDER BY id')
       .all();
     const flags = s.db
-      .query(
-        'SELECT id,has_error,has_partial,error_turns,partial_turns FROM conversations ORDER BY id',
-      )
+      .query('SELECT id,has_error,error_turns FROM conversations ORDER BY id')
       .all();
     const threads = s.db.query('SELECT * FROM threads ORDER BY thread_key').all();
     const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
@@ -811,7 +1111,9 @@ for (const version of [5, 6]) {
     s.close();
     stores.splice(stores.indexOf(s), 1);
     const reopened = store(c);
-    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(
       reopened.db
         .query(
@@ -826,11 +1128,7 @@ for (const version of [5, 6]) {
         .all(),
     ).toEqual(statuses);
     expect(
-      reopened.db
-        .query(
-          'SELECT id,has_error,has_partial,error_turns,partial_turns FROM conversations ORDER BY id',
-        )
-        .all(),
+      reopened.db.query('SELECT id,has_error,error_turns FROM conversations ORDER BY id').all(),
     ).toEqual(flags);
     expect(
       reopened.db
@@ -846,12 +1144,10 @@ for (const version of [5, 6]) {
       completeness: 'complete',
       conversation_id: null,
     });
-    expect(
-      reopened.db.query('SELECT incomplete_reason FROM requests WHERE id=?').get(partial.id),
-    ).toEqual({ incomplete_reason: 'truncated' });
-    expect(
-      reopened.db.query('SELECT incomplete_reason FROM requests WHERE id=?').get(interrupted.id),
-    ).toEqual({ incomplete_reason: 'no_terminal' });
+    expect(reopened.db.query('SELECT truncated FROM requests WHERE id=?').get(partial.id)).toEqual({
+      truncated: 1,
+    });
+    expect(row(reopened, interrupted.id).completeness).toBe('partial');
     expect(conv(reopened, cid)).toMatchObject({
       own_turns: 2,
       next_turn: 3,
@@ -917,7 +1213,7 @@ test('schema5 migration backfills projected statistics from evidence with retain
   stores.splice(stores.indexOf(s), 1);
 
   const reopened = store(c);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   const backupDirectory = join(dirname(c.database), 'backups');
   const backupNames = readdirSync(backupDirectory);
   expect(backupNames).toHaveLength(1);

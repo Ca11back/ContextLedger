@@ -6,7 +6,6 @@ import {
   cost,
   count,
   partialChargeNote,
-  requestIssue,
   searchOperationsSummary,
   shortId,
   when,
@@ -158,9 +157,6 @@ function FilterBar({
             }
           />
         )}
-        {!conversations && search.status === 'partial' && (
-          <Chip on label="回复不完整 ×" onClick={() => go({ ...search, status: undefined })} />
-        )}
         <Chip
           on={search.status === 'media'}
           label="含图片"
@@ -203,7 +199,6 @@ function FilterBar({
             onClick={() =>
               go({
                 tab: search.tab,
-                pane: search.pane,
                 c: search.c,
                 t: search.t,
                 r: search.r,
@@ -298,7 +293,7 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
   const query = useQuery(conversationsQuery(search, page.cursor));
   const rows = query.data?.rows ?? [];
   const target = (id: number) =>
-    validateAppSearch({ ...search, pane: undefined, c: id, t: undefined, r: undefined });
+    validateAppSearch({ ...search, c: id, t: undefined, r: undefined });
   const open = (id: number) => go(target(id));
   useRowKeys(
     rows.map((row) => row.id),
@@ -338,7 +333,7 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
                 <span className="row-meta">
                   <span>{row.user || '未知用户'}</span>
                   <span>{row.models[0] ?? '未知模型'}</span>
-                  <span>{row.ownTurns} 轮</span>
+                  <span>{row.ownTurns} 条请求</span>
                   <span>{when(row.lastAt)}</span>
                   {cost(row.charge, row.chargeUsd) && (
                     <span
@@ -363,7 +358,7 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
                   {row.subagentCount > 0 && (
                     <span className="tag lineage">{row.subagentCount} 个子代理</span>
                   )}
-                  {row.hasError && <span className="tag danger">最近一轮请求失败</span>}
+                  {row.hasError && <span className="tag danger">最新请求失败</span>}
                 </span>
               </Link>
             </li>
@@ -383,12 +378,11 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
       row.conversationId !== null
         ? {
             ...search,
-            pane: undefined,
             c: row.conversationId,
             t: row.turnIndex ?? undefined,
             r: row.recordId,
           }
-        : { ...search, pane: undefined, c: undefined, t: undefined, r: row.recordId },
+        : { ...search, c: undefined, t: undefined, r: row.recordId },
     );
   const open = (recordId: number) => {
     const row = rows.find((candidate) => candidate.recordId === recordId);
@@ -446,18 +440,14 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
                       {cost(row.charge, row.chargeUsd)}
                     </span>
                   )}
-                  {row.completeness !== 'complete' && (
-                    <span className={`tag ${row.completeness === 'error' ? 'danger' : 'warn'}`}>
-                      {requestIssue(row.completeness, row.incompleteReason)}
-                    </span>
-                  )}
+                  {row.failed && <span className="tag danger">请求失败</span>}
                   {row.search && row.search.resultCount !== null && (
                     <span>{row.search.resultCount.toLocaleString()} 条结果</span>
                   )}
                   {row.search?.linked ? (
                     <span className="tag lineage">
-                      会话 #{row.search.linked.conversationId} 第 {row.search.linked.turnIndex}{' '}
-                      轮使用
+                      会话 #{row.search.linked.conversationId} 的请求步骤{' '}
+                      {row.search.linked.turnIndex} 使用
                     </span>
                   ) : (
                     row.conversationId === null && <span className="tag quiet">不属于会话</span>

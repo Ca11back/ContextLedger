@@ -1,6 +1,5 @@
 import { type Envelope, object, type RecordMeta } from '../contracts';
 import type {
-  Completeness,
   ConversationActivity,
   ConversationActivityTurns,
   ConversationDetail,
@@ -8,6 +7,7 @@ import type {
   ConversationRow,
   Fragment,
   FragmentPage,
+  LookupResult,
   RequestList,
   RequestRow,
   SearchSummary,
@@ -20,7 +20,14 @@ import { activityBucket, activityDays, activityRange, DAY_MS } from './activity-
 import { hash } from './codec';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
-import { normalizeEnvelope } from './normalize';
+import {
+  existingInteraction,
+  interactionAnchor,
+  interactionMessages,
+  interactions,
+} from './interaction-api';
+import { interactionText } from './interaction-index';
+import { type Completeness, normalizeEnvelope } from './normalize';
 import type { NormalizedMessage } from './normalize/types';
 import {
   bad,
@@ -32,6 +39,7 @@ import {
   integer,
   numbers,
   page,
+  type TextPosition,
 } from './read-api';
 import { safeEnd, splitsSurrogate } from './record-view';
 import type { Statistics } from './statistics';
@@ -56,7 +64,6 @@ interface RequestDb extends RecordMeta, Statistics {
   stop_reason: string | null;
   retry_of_turn: number | null;
   superseded: number;
-  incomplete_reason: TurnSummary['incompleteReason'];
   search_summary: string | null;
 }
 interface ConversationDb extends Statistics {
@@ -73,7 +80,6 @@ interface ConversationDb extends Statistics {
   charge_quota: number | null;
   charge_partial: number;
   has_error: number;
-  has_partial: number;
   forked_from_conversation: number | null;
   forked_from_turn: number | null;
   branch_count: number;
@@ -87,7 +93,11 @@ interface ConversationDb extends Statistics {
 }
 const requestColumns = `id,received_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
   protocol,completeness,input_tokens,output_tokens,charge_quota,cache_read_tokens,cache_write_tokens,input_total_tokens,charge_usd,conversation_id,turn_index,link_rule,parent_id,
-  context_reset,evidence_count,parent_coverage,stop_reason,retry_of_turn,superseded,incomplete_reason,search_summary`;
+  context_reset,evidence_count,parent_coverage,stop_reason,retry_of_turn,superseded,search_summary`;
+const scopedRequestColumns = requestColumns
+  .split(',')
+  .map((c) => `r.${c.trim()}`)
+  .join(',');
 const conversationSelect = `SELECT c.*, t.subagent_of, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
   (SELECT user_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS user_label,
@@ -138,7 +148,6 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
     charge: row.charge_quota,
     chargePartial: !!row.charge_partial,
     hasError: !!row.has_error,
-    hasPartial: !!row.has_partial,
     forkedFrom:
       row.forked_from_conversation === null
         ? null
@@ -166,10 +175,9 @@ function turnView(row: RequestDb): TurnSummary {
     outputTokens: row.output_tokens,
     charge: row.charge_quota,
     durationMs: row.duration_ms,
-    completeness: row.completeness,
-    incompleteReason: row.incomplete_reason,
+    failed: row.completeness === 'error',
+    truncated: !!row.truncated,
     linkRule: row.link_rule,
-    parentOutputIncomplete: row.link_rule === 'prefix_partial',
     contextReset: row.context_reset,
     media: !!row.media,
     stopReason: row.stop_reason,
@@ -199,8 +207,7 @@ function requestView(store: Ledger, row: RequestDb): RequestRow {
     token: row.token_label,
     model: row.model,
     protocol: row.protocol,
-    completeness: row.completeness,
-    incompleteReason: row.incomplete_reason,
+    failed: row.completeness === 'error',
     truncated: !!row.truncated,
     media: !!row.media,
     durationMs: row.duration_ms,
@@ -260,24 +267,15 @@ function filters(params: URLSearchParams, conversation: boolean) {
       );
       args.push(number);
     } else if (key === 'status') {
-      if (!['complete', 'partial', 'error', 'media'].includes(value)) bad();
+      if (value !== 'error' && value !== 'media') bad();
       if (value === 'media') {
         where.push(
           conversation
             ? 'EXISTS(SELECT 1 FROM requests f WHERE f.conversation_id=c.id AND f.media=1)'
             : 'r.media=1',
         );
-        continue;
-      }
-      if (conversation && (value === 'error' || value === 'partial')) {
-        where.push(value === 'error' ? 'c.has_error=1' : 'c.has_partial=1');
       } else {
-        if (conversation)
-          where.push(
-            'EXISTS(SELECT 1 FROM requests f WHERE f.conversation_id=c.id AND f.completeness=?)',
-          );
-        else where.push('r.completeness=?');
-        args.push(value);
+        where.push(conversation ? 'c.has_error=1' : "r.completeness='error'");
       }
     } else {
       const column = {
@@ -372,12 +370,8 @@ export function requests(store: Ledger, params: URLSearchParams): RequestList {
   }
   const rows = store.db
     .query<RequestDb, Args>(
-      `SELECT ${requestColumns
-        .split(',')
-        .map((c) => `r.${c.trim()}`)
-        .join(
-          ',',
-        )} FROM requests r ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.received_at DESC,r.id DESC LIMIT ?`,
+      `SELECT ${scopedRequestColumns} FROM requests r
+       ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.received_at DESC,r.id DESC LIMIT ?`,
     )
     .all(...args, limit + 1);
   return page(
@@ -392,21 +386,17 @@ export function requests(store: Ledger, params: URLSearchParams): RequestList {
 export function requestDetail(store: Ledger, recordId: number): RequestRow {
   return boundedJson(requestView(store, existingRequest(store, recordId))) as RequestRow;
 }
-export function lookup(store: Ledger, params: URLSearchParams) {
+export function lookup(store: Ledger, params: URLSearchParams): LookupResult {
   const q = params.get('q');
   if (q === null || q.length === 0 || q.length > 512) bad();
   const candidates = store.db
-    .query<RequestDb, [string]>(
-      `SELECT ${requestColumns} FROM requests WHERE host_request_id=? ORDER BY received_at DESC,id DESC LIMIT 10`,
+    .query<LookupResult['candidates'][number], [string]>(
+      `SELECT r.id AS recordId,r.conversation_id AS conversationId,r.turn_index AS turnIndex,
+       s.group_id AS interactionId,r.source,r.received_at AS receivedAt
+       FROM requests r LEFT JOIN interaction_steps s ON s.request_id=r.id
+       WHERE r.host_request_id=? ORDER BY r.received_at DESC,r.id DESC LIMIT 10`,
     )
-    .all(q)
-    .map((r) => ({
-      recordId: r.id,
-      conversationId: r.conversation_id,
-      turnIndex: r.turn_index,
-      source: r.source,
-      receivedAt: r.received_at,
-    }));
+    .all(q);
   return { candidates };
 }
 export function relations(
@@ -619,15 +609,18 @@ interface DisplayMessage {
   message: NormalizedMessage;
   leadingHistory: boolean;
 }
-function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
+function normalizeRecord(store: Ledger, recordId: number) {
   let envelope: Envelope;
   try {
-    envelope = JSON.parse(new TextDecoder().decode(store.restore(row.id)));
+    envelope = JSON.parse(new TextDecoder().decode(store.restore(recordId)));
   } catch (error) {
     if (error instanceof LedgerError) throw error;
     throw new LedgerError(500, 'invalid_stored_json');
   }
-  const normalized = normalizeEnvelope(envelope);
+  return normalizeEnvelope(envelope);
+}
+function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
+  const normalized = normalizeRecord(store, row.id);
   const coverage = row.parent_coverage ?? 0;
   return [
     ...normalized.input.slice(coverage).map((message) => ({
@@ -640,68 +633,77 @@ function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
 function messageId(row: RequestDb, message: NormalizedMessage) {
   return `${row.id}:${message.side}:${message.index}`;
 }
-type TextPosition = [number, 'input' | 'output', number, number, number];
-function textChunk(
+function renderTextChunk(
   store: Ledger,
-  row: RequestDb,
-  message: NormalizedMessage,
-  partIndex: number,
-  offset: number,
-  maxBytes = CONTENT_BUDGET,
+  position: TextPosition,
+  text: string,
+  maxBytes: number,
 ): TextChunk {
-  const part = message.parts[partIndex];
-  if (!part) bad('invalid_continuation');
-  if (offset > part.text.length || splitsSurrogate(part.text, offset)) bad('invalid_continuation');
+  const [recordId, side, index, partIndex, offset] = position;
+  if (offset > text.length || splitsSurrogate(text, offset)) bad('invalid_continuation');
   const result: TextChunk = {
-    messageId: messageId(row, message),
+    messageId: `${recordId}:${side}:${index}`,
     partIndex,
     offset,
     text: '',
     nextOffset: null,
-    partTotal: part.text.length,
+    partTotal: text.length,
     continuation: null,
   };
   const setEnd = (end: number) => {
-    result.text = part.text.slice(offset, end);
-    result.nextOffset = end < part.text.length ? end : null;
-    result.continuation =
-      result.nextOffset === null
-        ? null
-        : encode(store, 'text', [
-            row.id,
-            message.side,
-            message.index,
-            partIndex,
-            end,
-          ] satisfies TextPosition);
+    result.text = text.slice(offset, end);
+    result.nextOffset = end < text.length ? end : null;
+    const next = [...position] as TextPosition;
+    next[4] = end;
+    result.continuation = result.nextOffset === null ? null : encode(store, 'text', next);
   };
   let low = offset,
-    high = Math.min(part.text.length, offset + TEXT_CHUNK_CHARS);
+    high = Math.min(text.length, offset + TEXT_CHUNK_CHARS);
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    setEnd(safeEnd(part.text, middle));
+    setEnd(safeEnd(text, middle));
     if (bytes(result) <= maxBytes) low = middle;
     else high = middle - 1;
   }
-  const end = safeEnd(part.text, low);
+  const end = safeEnd(text, low);
   setEnd(end);
-  if ((end === offset && offset < part.text.length) || bytes(result) > maxBytes)
+  if ((end === offset && offset < text.length) || bytes(result) > maxBytes)
     throw new LedgerError(413, 'response_too_large');
   return result;
 }
 export function textContinuation(store: Ledger, token: string): TextChunk {
   const p = decode<unknown>(store, token, 'text');
-  if (!Array.isArray(p) || p.length !== 5 || !['input', 'output'].includes(p[1]))
+  if (
+    !Array.isArray(p) ||
+    !['input', 'output'].includes(p[1]) ||
+    (p.length !== 5 && !(p.length === 6 && p[5] === 'interaction' && p[3] === 0))
+  )
     bad('invalid_continuation');
-  for (const index of [0, 2, 3, 4])
-    if (!Number.isSafeInteger(p[index]) || p[index] < 0) bad('invalid_continuation');
-  const [recordId, side, index, part, offset] = p as TextPosition;
+  for (const i of [0, 2, 3, 4])
+    if (!Number.isSafeInteger(p[i]) || p[i] < 0) bad('invalid_continuation');
+  const position = p as TextPosition;
+  const [recordId, side, index, part, , view] = position;
   const row = existingRequest(store, recordId);
+  if (view === 'interaction') {
+    if (
+      !store.db
+        .query(
+          'SELECT 1 FROM interaction_messages WHERE request_id=? AND side=? AND message_index=?',
+        )
+        .get(recordId, side, index)
+    )
+      throw new LedgerError(404, 'message_not_found');
+    const message = normalizeRecord(store, recordId)[side][index];
+    if (!message) throw new LedgerError(404, 'message_not_found');
+    return renderTextChunk(store, position, interactionText(message), CONTENT_BUDGET);
+  }
   const message = messages(store, row).find(
     (m) => m.message.side === side && m.message.index === index,
   )?.message;
   if (!message) throw new LedgerError(404, 'message_not_found');
-  return textChunk(store, row, message, part, offset);
+  const text = message.parts[part]?.text;
+  if (text === undefined) bad('invalid_continuation');
+  return renderTextChunk(store, position, text, CONTENT_BUDGET);
 }
 // Cursor position describes the NEXT descriptor. stage: 0 reset, 1 turn,
 // 2 message header, 3 first part chunk. A chunk always advances to the next part.
@@ -712,27 +714,70 @@ export function fragments(
   params: URLSearchParams,
 ): FragmentPage {
   const first = start(store, conversationId, params);
-  const scope = `fragments:${conversationId}`;
+  return fragmentPage(store, conversationId, first, params.get('cursor'));
+}
+export function interactionSteps(
+  store: Ledger,
+  conversationId: number,
+  params: URLSearchParams,
+): FragmentPage {
+  const groupId = integer(params.get('interaction'), 0, 1);
+  const first = integer(params.get('anchor'), 0, 1);
+  const cursor = params.get('cursor');
+  if (!groupId || (first && cursor !== null)) bad();
+  existingInteraction(store, conversationId, groupId);
+  if (first && interactionAnchor(store, conversationId, first).id !== groupId)
+    throw new LedgerError(404, 'turn_not_found');
+  return fragmentPage(store, conversationId, first, cursor, groupId);
+}
+
+function fragmentPage(
+  store: Ledger,
+  conversationId: number,
+  first: number,
+  cursor: string | null,
+  groupId?: number,
+): FragmentPage {
+  const scope =
+    groupId === undefined ? `fragments:${conversationId}` : `steps:${conversationId}:${groupId}`;
   let position: FragmentPosition | undefined;
-  if (params.has('cursor')) {
-    const p = decode<unknown>(store, params.get('cursor')!, scope);
+  if (cursor !== null) {
+    const p = decode<unknown>(store, cursor, scope);
     numbers(p, 5);
     const row = existingRequest(store, p[0]!);
     if (row.conversation_id !== conversationId || row.turn_index !== p[1]) bad('invalid_cursor');
+    if (groupId !== undefined && interactionAnchor(store, conversationId, p[1]!).id !== groupId)
+      bad('invalid_cursor');
     if (p[2]! > 3) bad('invalid_cursor');
     position = p as FragmentPosition;
   }
   const result: FragmentPage = { fragments: [], cursor: null };
-  const rows = store.db
-    .query<RequestDb, [number, number]>(
-      `SELECT ${requestColumns} FROM requests WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index`,
-    )
-    .iterate(conversationId, position?.[1] ?? first);
+  const lower = position?.[1] ?? first;
+  const rows =
+    groupId === undefined
+      ? store.db
+          .query<RequestDb, [number, number]>(
+            `SELECT ${requestColumns} FROM requests WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index`,
+          )
+          .iterate(conversationId, lower)
+      : store.db
+          .query<RequestDb, [number, number]>(
+            `SELECT ${scopedRequestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+             WHERE s.group_id=? AND s.turn_index>=? ORDER BY s.turn_index`,
+          )
+          .iterate(groupId, lower);
+  let restored = 0;
   for (const row of rows) {
+    // Even a page of tiny requests has a fixed upper bound on archive restores.
+    if (result.fragments.length >= 200 || (groupId !== undefined && restored >= 8)) {
+      result.cursor = encode(store, scope, [row.id, row.turn_index!, 0, 0, 0]);
+      return result;
+    }
     let stage = position?.[0] === row.id ? position[2] : 0;
     let mi = position?.[0] === row.id ? position[3] : 0;
     let pi = position?.[0] === row.id ? position[4] : 0;
     const list = messages(store, row);
+    restored++;
     while (true) {
       let fragment: Fragment;
       let nextStage = stage,
@@ -763,6 +808,9 @@ export function fragments(
             turnIndex: row.turn_index!,
             side: m.side,
             kind: m.kind,
+            ...(m.responsePhase === 'commentary' || m.responsePhase === 'final_answer'
+              ? { phase: m.responsePhase }
+              : {}),
             ...(m.role === undefined ? {} : { role: cap(m.role) }),
             ...(m.name === undefined ? {} : { name: cap(m.name) }),
             ...(m.callId === undefined ? {} : { callId: cap(m.callId) }),
@@ -786,7 +834,12 @@ export function fragments(
             fragment = {
               type: 'chunk',
               partKind: m.parts[pi]!.kind,
-              ...textChunk(store, row, m, pi, 0, remaining),
+              ...renderTextChunk(
+                store,
+                [row.id, m.side, m.index, pi, 0],
+                m.parts[pi]!.text,
+                remaining,
+              ),
             };
           } catch (error) {
             if (error instanceof LedgerError && error.status === 413 && result.fragments.length) {
@@ -821,15 +874,6 @@ export function fragments(
       }
     }
     position = undefined;
-    if (result.fragments.length >= 200) {
-      const next = store.db
-        .query<RequestDb, [number, number]>(
-          `SELECT ${requestColumns} FROM requests WHERE conversation_id=? AND turn_index>? ORDER BY turn_index LIMIT 1`,
-        )
-        .get(conversationId, row.turn_index!);
-      result.cursor = next ? encode(store, scope, [next.id, next.turn_index!, 0, 0, 0]) : null;
-      return result;
-    }
   }
   return result;
 }
@@ -839,6 +883,8 @@ export type ConversationEndpoint =
   | 'branches'
   | 'subagents'
   | 'turns'
+  | 'interactions'
+  | 'steps'
   | 'activity'
   | 'fragments'
   | 'text'
@@ -867,6 +913,14 @@ export function conversationHttp(
         break;
       case 'turns':
         result = turns(store, id(target ?? ''), params);
+        break;
+      case 'interactions':
+        result = params.has('messages')
+          ? interactionMessages(store, id(target ?? ''), params)
+          : interactions(store, id(target ?? ''), params);
+        break;
+      case 'steps':
+        result = interactionSteps(store, id(target ?? ''), params);
         break;
       case 'activity':
         result = conversationActivity(store, id(target ?? ''), params);

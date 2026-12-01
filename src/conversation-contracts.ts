@@ -1,6 +1,5 @@
 // Client-safe DTOs for the conversation API (parent contract §5). Types and constants only.
 
-export type Completeness = 'complete' | 'partial' | 'error';
 export type LinkRule = 'prev_id' | 'prefix' | 'prefix_partial' | null;
 export type ContextReset = 'window_changed' | 'no_prefix' | null;
 export type MessageKind =
@@ -25,8 +24,6 @@ export interface SearchSummary {
   operations: SearchOperation[];
   resultCount: number | null;
 }
-
-export type IncompleteReason = 'truncated' | 'no_terminal' | null;
 
 export interface ConversationRef {
   id: number;
@@ -54,7 +51,6 @@ export interface ConversationRow {
   inputTotalTokens: number | null;
   chargeUsd: number | null;
   hasError: boolean;
-  hasPartial: boolean;
   forkedFrom: { id: number; turn: number } | null;
   branchCount: number;
   subagentOf: ConversationRef | null;
@@ -93,14 +89,12 @@ export interface TurnSummary {
   outputTokens: number | null;
   charge: number | null;
   durationMs: number | null;
-  completeness: Completeness;
+  failed: boolean;
+  truncated: boolean;
   linkRule: LinkRule;
-  parentOutputIncomplete: boolean;
   contextReset: ContextReset;
   /** Model stop reason as reported (e.g. MAX_TOKENS, SAFETY, length), when known. */
   stopReason?: string | null;
-  /** Why a partial reply is partial, when the capture tells it apart; null otherwise. */
-  incompleteReason: IncompleteReason;
   /** Cache-read tokens, cache-write tokens, normalized total input, gateway charge in USD; null = unknown. */
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
@@ -115,6 +109,45 @@ export interface TurnSummary {
 
 export interface TurnList {
   turns: TurnSummary[];
+  cursor: string | null;
+}
+
+export interface InteractionMessage {
+  id: string;
+  turnIndex: number;
+  /** Order within the same request, with input before output. */
+  order: number;
+  kind: 'user' | 'assistant' | 'refusal';
+  text: string;
+  /** The gateway marked the source output as truncated. */
+  truncated: boolean;
+  media?: { label: string };
+  /** Bounded summary text continues at text.length with GET /api/text/:continuation. */
+  continuation: string | null;
+}
+
+export interface InteractionSummary {
+  id: number;
+  firstTurn: number;
+  firstAt: number;
+  lastAt: number;
+  stepCount: number;
+  /** The most recent request in this interaction recorded a failure. */
+  failed: boolean;
+  messages: InteractionMessage[];
+  messageCursor: string | null;
+}
+
+export interface InteractionList {
+  interactions: InteractionSummary[];
+  /** Earlier interactions, keeping chronological order within each page. */
+  cursor: string | null;
+  nextCursor: string | null;
+  anchor: { interactionId: number; turnIndex: number } | null;
+}
+
+export interface InteractionMessagePage {
+  messages: InteractionMessage[];
   cursor: string | null;
 }
 
@@ -140,6 +173,7 @@ export type Fragment =
       turnIndex: number;
       side: 'input' | 'output';
       kind: MessageKind;
+      phase?: 'commentary' | 'final_answer';
       role?: string;
       name?: string;
       callId?: string;
@@ -187,7 +221,7 @@ export interface RequestRow {
   token: string;
   model: string;
   protocol: string;
-  completeness: Completeness;
+  failed: boolean;
   truncated: boolean;
   media: boolean;
   durationMs: number | null;
@@ -201,7 +235,6 @@ export interface RequestRow {
   cacheWriteTokens: number | null;
   inputTotalTokens: number | null;
   chargeUsd: number | null;
-  incompleteReason: IncompleteReason;
   /** Web search projection; null for every request that is not a search. */
   search: {
     operations: SearchOperation[];
@@ -219,6 +252,7 @@ export interface LookupCandidate {
   recordId: number;
   conversationId: number | null;
   turnIndex: number | null;
+  interactionId: number | null;
   source: string;
   receivedAt: number;
 }

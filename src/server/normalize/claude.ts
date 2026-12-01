@@ -32,22 +32,28 @@ function block(value: unknown, role: string, completed = true): NormalizedMessag
     );
   if (type === 'redacted_thinking')
     return message('reasoning', { type, role }, [], { role }, completed);
-  if (type === 'tool_use' || type === 'server_tool_use')
-    return message(
+  if (type === 'tool_use' || type === 'server_tool_use') {
+    const call = message(
       'tool_call',
       { type, role, name: b.name, call_id: b.id, input: b.input },
       [b.input ?? ''],
       { role, name: b.name, callId: b.id },
       completed,
     );
-  if (type === 'tool_result' || type.endsWith('_tool_result'))
-    return message(
+    if (type === 'server_tool_use') call.serverToolId = string(b.id);
+    return call;
+  }
+  if (type === 'tool_result' || type.endsWith('_tool_result')) {
+    const result = message(
       'tool_result',
       { type, call_id: b.tool_use_id, content: b.content, is_error: b.is_error },
       [b.content ?? ''],
       { role, callId: b.tool_use_id },
       completed,
     );
+    if (type !== 'tool_result') result.serverToolId = string(b.tool_use_id);
+    return result;
+  }
   if (type === 'image' || type === 'document')
     return message(
       'media',

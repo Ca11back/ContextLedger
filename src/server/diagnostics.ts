@@ -9,6 +9,8 @@ const endpointNames = [
   'branches',
   'subagents',
   'turns',
+  'interactions',
+  'steps',
   'activity',
   'activity_overview',
   'fragments',

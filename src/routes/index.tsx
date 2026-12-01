@@ -50,6 +50,7 @@ function App() {
   const navigate = Route.useNavigate();
   const client = useQueryClient();
   const [listVersion, setListVersion] = useState(0);
+  const [readerVersion, setReaderVersion] = useState(0);
   const go = useCallback(
     (next: AppSearch) => void navigate({ search: validateAppSearch({ ...next }) }),
     [navigate],
@@ -60,12 +61,16 @@ function App() {
     for (const key of ['metrics', 'uploads']) void client.invalidateQueries({ queryKey: [key] });
     setListVersion((version) => version + 1);
   };
-  const reading = search.pane !== 'list' && (search.c !== undefined || search.r !== undefined);
   const listKey = (search.tab === 'requests' ? requestsQuery : conversationsQuery)(search)
     .queryKey[1];
   return (
-    <div className={`app${reading ? ' reading' : ''}`}>
-      <TopBar search={search} go={go} refresh={refresh} />
+    <div className="app">
+      <TopBar
+        search={search}
+        go={go}
+        refresh={refresh}
+        revisitTurn={() => setReaderVersion((version) => version + 1)}
+      />
       <div className="main">
         {search.tab === 'requests' ? (
           <RequestList key={`${listVersion}:${listKey}`} search={search} go={go} />
@@ -75,13 +80,19 @@ function App() {
         <main className="reader">
           <CatchBoundary getResetKey={() => `${search.c}:${search.r}`} errorComponent={ReaderError}>
             {search.c !== undefined ? (
-              <ConversationReader key={search.c} id={search.c} search={search} />
+              <ConversationReader
+                key={`${search.c}:${readerVersion}`}
+                id={search.c}
+                search={search}
+              />
             ) : search.r !== undefined ? (
               <RequestReader key={search.r} recordId={search.r} search={search} />
             ) : (
               <div className="reader-empty">
-                <EmptyState title="选一段会话开始阅读">
-                  也可以把 new-api 后台的请求编号粘贴到上方搜索框，直接跳到那一轮。
+                <EmptyState
+                  title={search.tab === 'requests' ? '选择一条请求' : '选一段会话开始阅读'}
+                >
+                  也可以把 new-api 后台的请求编号粘贴到上方搜索框，直接定位请求。
                 </EmptyState>
               </div>
             )}

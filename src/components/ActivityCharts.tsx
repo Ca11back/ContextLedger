@@ -9,8 +9,6 @@ import {
 } from '../client/activity';
 import { count } from '../client/format';
 
-type ActivityUnit = '轮' | '条请求';
-
 export function localDayLabel(date: string) {
   const [, month, day] = date.split('-').map(Number);
   return `${month} 月 ${day} 日`;
@@ -22,14 +20,12 @@ function CalendarMonth({
   name,
   selectedDate,
   select,
-  unit,
 }: {
   month: string;
   days: ActivityDay[];
   name: string;
   selectedDate: string;
   select: (date: string) => void;
-  unit: ActivityUnit;
 }) {
   const [year, monthNumber] = month.split('-').map(Number);
   const first = days[0];
@@ -64,7 +60,7 @@ function CalendarMonth({
                         className="sr-only"
                         name={name}
                         checked={day.date === selectedDate}
-                        aria-label={`${day.date} · ${count(day.total)} ${unit}`}
+                        aria-label={`${day.date} · ${count(day.total)} 条请求`}
                         onChange={() => select(day.date)}
                       />
                       <span className="activity-date-tile" aria-hidden="true">
@@ -86,11 +82,9 @@ function CalendarMonth({
 export function WeekdayActivity({
   weekdaysByHour,
   total,
-  unit,
 }: {
   weekdaysByHour: number[][];
   total: number;
-  unit: ActivityUnit;
 }) {
   const caption = useId();
   return (
@@ -99,9 +93,7 @@ export function WeekdayActivity({
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll the heatmap. */}
       <section className="activity-weekday-scroll" tabIndex={0} aria-labelledby={caption}>
         <table className="activity-weekday-table">
-          <caption id={caption}>
-            本时段共 {count(total)} {unit}
-          </caption>
+          <caption id={caption}>本时段共 {count(total)} 条请求</caption>
           <thead>
             <tr>
               <th scope="col">星期</th>
@@ -136,19 +128,15 @@ export function ActivityMonths({
   months,
   selectedDate,
   select,
-  unit,
 }: {
   months: Map<string, ActivityDay[]>;
   selectedDate: string;
   select: (date: string) => void;
-  unit: ActivityUnit;
 }) {
   const name = useId();
   return (
     <fieldset className="activity-months">
-      <legend className="sr-only">
-        {unit === '轮' ? '按日选择轮次' : '按日选择请求日期'}，本地时间
-      </legend>
+      <legend className="sr-only">按日选择请求日期，本地时间</legend>
       {[...months].map(([month, dates]) => (
         <CalendarMonth
           key={month}
@@ -157,7 +145,6 @@ export function ActivityMonths({
           name={name}
           selectedDate={selectedDate}
           select={select}
-          unit={unit}
         />
       ))}
     </fieldset>

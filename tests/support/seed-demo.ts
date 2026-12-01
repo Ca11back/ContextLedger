@@ -377,10 +377,77 @@ const longConversation = store.db
 const first = store.db
   .query<{ conversation_id: number }, [number]>('SELECT conversation_id FROM requests WHERE id=?')
   .get(main)!;
+// One desktop conversation with two user interactions and many gateway calls.
+const deliveryThread = 'delivery-review';
+let previousResponseId: string | undefined;
+async function deliveryStep(turnId: string, input: unknown[], output: unknown[]) {
+  const entry = env(input, output, deliveryThread);
+  entry.report.request = {
+    body: {
+      input,
+      previous_response_id: previousResponseId,
+      client_metadata: {
+        'x-codex-turn-metadata': JSON.stringify({ thread_id: deliveryThread, turn_id: turnId }),
+      },
+    },
+  };
+  previousResponseId = `demo-response-${sequence}`;
+  return add(entry);
+}
+const planPrompt = '请核对周五交付的三项验收条件，列出尚未完成的事项。';
+const checkCall = (n: number) => ({
+  type: 'function_call',
+  name: 'read_checklist',
+  call_id: `delivery-check-${n}`,
+  arguments: JSON.stringify({ section: n }),
+});
+const checkResult = (n: number) => ({
+  type: 'function_call_output',
+  call_id: `delivery-check-${n}`,
+  output: `交付检查项 ${n} 已核对。`,
+});
+const firstDeliveryStep = await deliveryStep(
+  'check',
+  [user(planPrompt)],
+  [{ ...assistant('我先核对交付清单和验收记录。'), phase: 'commentary' }, checkCall(1)],
+);
+for (let n = 2; n <= 30; n++) {
+  await deliveryStep('check', [checkResult(n - 1)], [checkCall(n)]);
+}
+await deliveryStep(
+  'check',
+  [checkResult(30)],
+  [
+    {
+      ...assistant(
+        '接口联调和数据核对已通过。交付前还需完成一次恢复演练，并由值班负责人签收演练记录。',
+      ),
+      phase: 'final_answer',
+    },
+  ],
+);
+await deliveryStep(
+  'handoff',
+  [user('把剩余事项整理成一份可交接的清单。')],
+  [
+    {
+      ...assistant(
+        '1. 运维用最近一次备份恢复到隔离环境，核对记录数和校验值。\n2. 值班负责人记录演练耗时并签收。\n3. 项目负责人确认两项记录齐备后安排交付。',
+      ),
+      phase: 'final_answer',
+    },
+  ],
+);
+const deliveryReview = store.db
+  .query<{ conversation_id: number; host_request_id: string }, [number]>(
+    'SELECT conversation_id,host_request_id FROM requests WHERE id=?',
+  )
+  .get(firstDeliveryStep)!;
 console.log(
   JSON.stringify({
     database,
     source: 'synthetic-demo',
+    deliveryReview,
     mainConversationId: first.conversation_id,
     mainRecordId: main,
     longConversationId: longConversation,

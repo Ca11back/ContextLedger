@@ -1,411 +1,28 @@
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { CatchBoundary, Link } from '@tanstack/react-router';
-import {
-  lazy,
-  type ReactNode,
-  Suspense,
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { lazy, type ReactNode, Suspense, useId, useLayoutEffect, useRef, useState } from 'react';
 import { hasActivityCalendar } from '../client/activity';
 import {
-  cacheHit,
-  clock,
   cost,
   count,
   dateTime,
   dateTimeRange,
-  duration,
   hitRate,
   partialChargeNote,
-  requestIssue,
   searchOperationsSummary,
   shortId,
-  tokens,
 } from '../client/format';
-import {
-  conversationQuery,
-  fragmentsQuery,
-  recordViewQuery,
-  requestQuery,
-} from '../client/queries';
-import { useSentinel } from '../client/reader-sentinel';
-import {
-  earlierRanges,
-  earlierStart,
-  initialStart,
-  mainStart,
-  type ReadingStart,
-  useReadingPosition,
-} from '../client/reading';
-import { type AppSearch, openAt, validateAppSearch } from '../client/search';
-import { modalOpen } from '../client/shortcuts';
-import { buildTranscript, type TurnView } from '../client/transcript';
-import type {
-  ConversationDetail,
-  ConversationRow,
-  RequestRow,
-  TurnSummary,
-} from '../conversation-contracts';
-import { EmptyState, ErrorState, Loading } from './Feedback';
+import { conversationQuery, recordViewQuery, requestQuery } from '../client/queries';
+import { initialStart, type ReadingStart } from '../client/reading';
+import { type AppSearch, openAt } from '../client/search';
+import type { ConversationDetail, ConversationRow, RequestRow } from '../conversation-contracts';
+import { ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
-import { LeadingHistory, MessageList } from './Message';
-import { RawBrowser, RawDrawer } from './RawDrawer';
+import { InteractionTranscript } from './InteractionReader';
+import { RawBrowser } from './RawDrawer';
 import { SearchOperations } from './Search';
 
-const resetText = {
-  window_changed: '上下文在这里发生了变化（客户端换了上下文窗口，常见于压缩）',
-  no_prefix: '上下文在这里发生了变化（无法和前面的内容对上）',
-} as const;
-
-// Limit the initial read even when folded history takes up several fragment pages.
-const FIRST_SCREEN_PAGE_LIMIT = 6;
-
 const ConversationActivity = lazy(() => import('./ConversationActivity'));
-
-function useFragments(
-  id: number,
-  startTurn: number | undefined,
-  untilTurn?: number,
-  mode: 'at' | 'from' = 'at',
-  windowKey?: string,
-) {
-  const options = fragmentsQuery(id, startTurn, mode);
-  const query = useInfiniteQuery({
-    ...options,
-    queryKey: windowKey === undefined ? options.queryKey : [...options.queryKey, windowKey],
-  });
-  const fragments = useMemo(
-    () => query.data?.pages.flatMap((page) => page.fragments) ?? [],
-    [query.data],
-  );
-  const { turns, lastSeen } = useMemo(() => {
-    const all = buildTranscript(fragments);
-    const lastSeen = all.at(-1)?.turn.turnIndex ?? 0;
-    return {
-      lastSeen,
-      turns: untilTurn === undefined ? all : all.filter((turn) => turn.turn.turnIndex <= untilTurn),
-    };
-  }, [fragments, untilTurn]);
-  return { query, turns, lastSeen };
-}
-
-function scrollToTurn(box: HTMLElement, turn: HTMLElement) {
-  box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top;
-}
-
-function TurnDetails({ turn }: { turn: TurnSummary }) {
-  const [copied, setCopied] = useState(false);
-  const turnCost = cost(turn.charge, turn.chargeUsd);
-  const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
-  return (
-    <details className="turn-details">
-      <summary>请求详情</summary>
-      <dl className="turn-meta">
-        {turn.requestId && (
-          <>
-            <dt>请求编号</dt>
-            <dd>
-              <span className="mono">{turn.requestId}</span>{' '}
-              <button
-                type="button"
-                className="link small"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(turn.requestId)
-                    .then(() => {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    })
-                    .catch(() => {});
-                }}
-              >
-                {copied ? '已复制' : '复制'}
-              </button>
-            </dd>
-          </>
-        )}
-        {turn.model && (
-          <>
-            <dt>模型</dt>
-            <dd>{turn.model}</dd>
-          </>
-        )}
-        <dt>收录时间</dt>
-        <dd>{dateTime(turn.receivedAt)}</dd>
-        <dt>输入 / 输出</dt>
-        <dd>{tokens(turn.inputTokens, turn.outputTokens)}</dd>
-        <dt>耗时</dt>
-        <dd>{duration(turn.durationMs)}</dd>
-        {turnCost && (
-          <>
-            <dt>网关计费</dt>
-            <dd>
-              <span className="cost" title="网关计费，非上游成本">
-                {turnCost}
-              </span>
-            </dd>
-          </>
-        )}
-        {turnCache && (
-          <>
-            <dt>输入缓存</dt>
-            <dd>
-              {turnCache}
-              {turn.cacheWriteTokens != null && ` · 写入 ${count(turn.cacheWriteTokens)} tokens`}
-              {turn.inputTotalTokens != null && ` · 总输入 ${count(turn.inputTotalTokens)} tokens`}
-            </dd>
-          </>
-        )}
-        {turn.stopReason && (
-          <>
-            <dt>停止原因</dt>
-            <dd>{turn.stopReason}</dd>
-          </>
-        )}
-      </dl>
-    </details>
-  );
-}
-
-export function TurnBlock({
-  view,
-  anchored,
-  openRaw,
-  spurs,
-  search,
-  streamOpen = false,
-}: {
-  view: TurnView;
-  anchored: boolean;
-  openRaw: (recordId: number, title: string) => void;
-  spurs: { id: number; title: string }[];
-  search: AppSearch;
-  /** The fragments stream may still continue this turn (last turn received, more pages). */
-  streamOpen?: boolean;
-}) {
-  const { turn } = view;
-  // Only the last message received can still get its first chunks; the stream is ordered.
-  const pendingId = streamOpen ? view.messages.at(-1)?.messageId : undefined;
-  const carried = view.messages.filter((message) => message.leadingHistory);
-  const own = view.messages.filter((message) => !message.leadingHistory);
-  const node = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const turn = node.current;
-    const box = turn?.closest<HTMLElement>('.transcript-scroll');
-    if (anchored && turn && box) scrollToTurn(box, turn);
-  }, [anchored]);
-  // Failed and superseded attempts fold to their head; the next turn usually resends their
-  // content. null = default (expanded only when this turn is the search hit).
-  const foldable = turn.completeness === 'error' || turn.superseded === true;
-  const [toggled, setToggled] = useState<boolean | null>(null);
-  const expanded = !foldable || (toggled ?? anchored);
-  const issue = requestIssue(turn.completeness, turn.incompleteReason);
-  return (
-    <>
-      {view.reset && (
-        <div className="reset" role="note">
-          {resetText[view.reset]}
-        </div>
-      )}
-      <article
-        ref={node}
-        id={`turn-${turn.turnIndex}`}
-        className={`turn${anchored ? ' anchored' : ''}${turn.superseded ? ' superseded' : ''}${expanded ? '' : ' collapsed'}`}
-        aria-label={`第 ${turn.turnIndex} 轮${anchored ? '，已定位' : ''}`}
-      >
-        <div className="rail" aria-hidden="true">
-          <span className="node">{turn.turnIndex}</span>
-        </div>
-        <div className="turn-body">
-          <div className="turn-head">
-            <strong className="turn-label">第 {turn.turnIndex} 轮</strong>
-            {anchored && <span className="found">已定位</span>}
-            <span>{clock(turn.receivedAt)}</span>
-            {turn.retryOf ? <span className="tag quiet">重试第 {turn.retryOf} 轮</span> : null}
-            {issue && (
-              <span className={`tag ${turn.completeness === 'error' ? 'danger' : 'warn'}`}>
-                {issue}
-              </span>
-            )}
-            {turn.superseded && !expanded && <span className="tag quiet">已被下一轮重试取代</span>}
-            {foldable && (
-              <button
-                type="button"
-                className="link small"
-                aria-expanded={expanded}
-                aria-controls={expanded ? `turn-${turn.turnIndex}-content` : undefined}
-                onClick={() => setToggled(!expanded)}
-              >
-                {expanded ? '收起' : '展开'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="link raw-link"
-              onClick={() => openRaw(turn.recordId, `第 ${turn.turnIndex} 轮的原始数据`)}
-            >
-              原始数据
-            </button>
-            <TurnDetails turn={turn} />
-          </div>
-          {expanded && (
-            <div className="turn-content" id={`turn-${turn.turnIndex}-content`}>
-              {turn.parentOutputIncomplete && (
-                <p className="note">
-                  上一轮的回复记录不完整。如果客户端在这次请求里带上了收到的回复，可以在下方开头看到，可能和上一轮重复。
-                </p>
-              )}
-              {carried.length > 0 && (
-                <LeadingHistory
-                  messages={carried}
-                  label={view.reset ? '变化后的上下文' : '首条请求携带的历史'}
-                  pendingId={pendingId}
-                  search={search}
-                />
-              )}
-              <MessageList messages={own} pendingId={pendingId} search={search} />
-              {turn.superseded ? (
-                <p className="note">
-                  {turn.completeness === 'error'
-                    ? '这次请求失败，'
-                    : turn.completeness === 'partial'
-                      ? '这次回复记录不完整，'
-                      : ''}
-                  客户端在后面用同样的内容重试了。
-                </p>
-              ) : (
-                <>
-                  {turn.completeness === 'partial' && (
-                    <p className="note">
-                      这里只显示已记录的回复。如果客户端在后续请求里带上了收到的回复，可以在后续轮次开头查看。
-                    </p>
-                  )}
-                  {turn.completeness === 'error' &&
-                    own.every((message) => message.side === 'input') && (
-                      <p className="note">这次请求失败，记录里没有回复内容。详情见原始数据。</p>
-                    )}
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      </article>
-      {spurs.map((spur) => (
-        <div className="spur" key={spur.id}>
-          <div className="rail" aria-hidden="true">
-            <span className="bend" />
-          </div>
-          <p>
-            此处分出{' '}
-            <Link
-              to="/"
-              activeOptions={{ exact: true }}
-              search={openAt(search, spur.id)}
-              className="link"
-            >
-              会话 #{spur.id}「{spur.title || '无标题'}」
-            </Link>
-          </p>
-        </div>
-      ))}
-    </>
-  );
-}
-
-function InheritedTurns({
-  detail,
-  search,
-  openRaw,
-}: {
-  detail: ConversationDetail;
-  search: AppSearch;
-  openRaw: (recordId: number, title: string) => void;
-}) {
-  const source = detail.forkedFrom;
-  const [open, setOpen] = useState(false);
-  if (!source) return null;
-  if (source.removed)
-    return (
-      <div className="inherited">
-        <span>前 {source.turn} 轮来自另一段会话，来源已被容量清理删除。</span>
-      </div>
-    );
-  return (
-    <div className="inherited-wrap">
-      <div className="inherited">
-        <span>
-          前 {source.turn} 轮来自会话 #{source.id}，已折叠（时间、用量、费用都算在会话 #{source.id}
-          ）
-        </span>
-        <span className="inherited-actions">
-          <button type="button" className="link small" onClick={() => setOpen(!open)}>
-            {open ? '收起' : `展开前 ${source.turn} 轮`}
-          </button>
-          <Link
-            to="/"
-            activeOptions={{ exact: true }}
-            search={openAt(search, source.id, source.turn)}
-            className="link small"
-          >
-            打开会话 #{source.id}
-          </Link>
-        </span>
-      </div>
-      {open && (
-        <InheritedBody id={source.id} until={source.turn} openRaw={openRaw} search={search} />
-      )}
-    </div>
-  );
-}
-
-function InheritedBody({
-  id,
-  until,
-  openRaw,
-  search,
-}: {
-  id: number;
-  until: number;
-  openRaw: (recordId: number, title: string) => void;
-  search: AppSearch;
-}) {
-  const { query, turns, lastSeen } = useFragments(id, undefined, until);
-  const { hasNextPage, isFetching, isFetchNextPageError, fetchNextPage } = query;
-  // Keep reading until a turn after `until` appears, so the last inherited turn is complete.
-  const more = lastSeen <= until && hasNextPage;
-  useEffect(() => {
-    if (more && !isFetching && !isFetchNextPageError) void fetchNextPage();
-  }, [more, isFetching, isFetchNextPageError, fetchNextPage]);
-  if (query.isPending) return <Loading label="正在载入继承的轮次…" />;
-  if (query.isError && !query.data)
-    return <ErrorState error={query.error} retry={() => void query.refetch()} />;
-  return (
-    <div className="inherited-body">
-      {turns.map((view, index) => (
-        <TurnBlock
-          key={view.turn.turnIndex}
-          view={view}
-          anchored={false}
-          openRaw={openRaw}
-          spurs={[]}
-          search={search}
-          streamOpen={more && index === turns.length - 1}
-        />
-      ))}
-      {more && isFetchNextPageError && !isFetching && (
-        <button type="button" className="link small load-more" onClick={() => void fetchNextPage()}>
-          继续载入
-        </button>
-      )}
-    </div>
-  );
-}
 
 export function ConversationHeader({
   detail,
@@ -420,14 +37,6 @@ export function ConversationHeader({
   const title = c.title || '（无标题）';
   return (
     <header className="reader-head conversation-head">
-      <Link
-        to="/"
-        activeOptions={{ exact: true }}
-        search={validateAppSearch({ ...search, pane: 'list' })}
-        className="link back"
-      >
-        <Icon name="left" size={14} /> {search.tab === 'requests' ? '请求列表' : '会话列表'}
-      </Link>
       <div className="conversation-heading">
         <h1 title={title}>{title}</h1>
         {controls}
@@ -462,7 +71,7 @@ function ConversationMetadata({
         </span>
         {c.inheritedTurns > 0 && (
           <span>
-            继承 <b>{c.inheritedTurns}</b> 轮
+            继承 <b>{c.inheritedTurns}</b> 条请求
           </span>
         )}
         <span>
@@ -489,7 +98,7 @@ function ConversationMetadata({
           </span>
         )}
         <span className="muted">
-          {dateTimeRange(c.firstAt, c.lastAt)} · {count(c.ownTurns)} 轮
+          {dateTimeRange(c.firstAt, c.lastAt)} · {count(c.ownTurns)} 条请求
         </span>
       </p>
       {detail.subagentOf && (
@@ -525,12 +134,12 @@ function ConversationMetadata({
             <Link
               to="/"
               activeOptions={{ exact: true }}
-              search={openAt(search, detail.forkedFrom.id)}
+              search={openAt(search, detail.forkedFrom.id, detail.forkedFrom.turn)}
               className="link"
             >
               会话 #{detail.forkedFrom.id}「{detail.forkedFrom.title ?? '无标题'}」
             </Link>{' '}
-            第 {detail.forkedFrom.turn} 轮分出。
+            的请求步骤 {detail.forkedFrom.turn} 分出。
           </span>
         </p>
       )}
@@ -557,60 +166,6 @@ function ConversationMetadata({
   );
 }
 
-/**
- * Earlier turns [from, until) loaded above the main stream. Reads pages until a turn at or after
- * `until` appears (so the last turn here is complete) and reports when it has everything.
- */
-function EarlierTurns({
-  id,
-  from,
-  until,
-  search,
-  openRaw,
-  spursAt,
-  onDone,
-}: {
-  id: number;
-  from: number;
-  until: number;
-  search: AppSearch;
-  openRaw: (recordId: number, title: string) => void;
-  spursAt: Map<number, { id: number; title: string }[]>;
-  onDone: (from: number, done: boolean) => void;
-}) {
-  const { query, turns, lastSeen } = useFragments(id, from, until - 1, 'from');
-  const { hasNextPage, isFetching, isFetchNextPageError, fetchNextPage } = query;
-  const more = query.data !== undefined && lastSeen < until && hasNextPage;
-  const done = query.data !== undefined && !more;
-  useEffect(() => {
-    if (more && !isFetching && !isFetchNextPageError) void fetchNextPage();
-  }, [more, isFetching, isFetchNextPageError, fetchNextPage]);
-  useEffect(() => onDone(from, done), [from, done, onDone]);
-  if (query.isPending) return <Loading label="正在载入前面的轮次…" />;
-  if (query.isError && !query.data)
-    return <ErrorState error={query.error} retry={() => void query.refetch()} />;
-  return (
-    <>
-      {turns.map((view, index) => (
-        <TurnBlock
-          key={view.turn.turnIndex}
-          view={view}
-          anchored={false}
-          openRaw={openRaw}
-          spurs={spursAt.get(view.turn.turnIndex) ?? []}
-          search={search}
-          streamOpen={more && index === turns.length - 1}
-        />
-      ))}
-      {more && isFetchNextPageError && !isFetching && (
-        <button type="button" className="link small load-more" onClick={() => void fetchNextPage()}>
-          继续载入
-        </button>
-      )}
-    </>
-  );
-}
-
 export function JumpControls({
   toTop,
   toEnd,
@@ -627,10 +182,10 @@ export function JumpControls({
           会话活动
         </button>
       )}
-      <button type="button" className="jump-button" title="从第 1 轮开始阅读" onClick={toTop}>
+      <button type="button" className="jump-button" title="从会话开头阅读" onClick={toTop}>
         ↑ 回到开头
       </button>
-      <button type="button" className="jump-button" title="跳到最新一轮" onClick={toEnd}>
+      <button type="button" className="jump-button" title="跳到最近一次交互" onClick={toEnd}>
         ↓ 最新
       </button>
     </div>
@@ -715,10 +270,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
   if (detail.isError)
     return <ErrorState error={detail.error} retry={() => void detail.refetch()} />;
   const c = detail.data.conversation;
-  const main = mainStart(view.start, detail.data.lastTurnIndex);
-  // A jump starts a fresh fragment stream at its target, even if a previously cached
-  // stream has already paged through later turns.
-  const windowKey = `${instance}:${view.revision}:${main}`;
+  const windowKey = `${instance}:${view.revision}`;
   return (
     <div className="conversation-reader">
       <ConversationHeader
@@ -736,12 +288,11 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
           />
         }
       />
-      <ConversationTranscript
+      <InteractionTranscript
         key={windowKey}
         windowKey={windowKey}
         detail={detail.data}
         start={view.start}
-        main={main}
         search={search}
       />
       {activityOpen && (
@@ -755,208 +306,6 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
         />
       )}
     </div>
-  );
-}
-
-function ConversationTranscript({
-  windowKey,
-  detail,
-  start,
-  main,
-  search,
-}: {
-  windowKey: string;
-  detail: ConversationDetail;
-  start: ReadingStart;
-  main: number;
-  search: AppSearch;
-}) {
-  const id = detail.conversation.id;
-  const anchor = start.kind === 'anchor' ? start.turn : undefined;
-  const followEnd = start.kind === 'tail';
-  const [earlier, setEarlier] = useState<number[]>([]);
-  const [done, setDone] = useState<ReadonlySet<number>>(() => new Set());
-  const { query, turns, lastSeen } = useFragments(
-    id,
-    main,
-    undefined,
-    anchor === undefined ? 'from' : 'at',
-    windowKey,
-  );
-  const { ref: threadRef, scroller, release } = useReadingPosition(followEnd);
-  const [raw, setRaw] = useState<{ recordId: number; title: string } | null>(null);
-  const openRaw = useCallback((recordId: number, title: string) => setRaw({ recordId, title }), []);
-  const closeRaw = useCallback(() => setRaw(null), []);
-  const { hasNextPage, isFetching, isFetchingNextPage, isFetchNextPageError, fetchNextPage } =
-    query;
-  const loadNext = useCallback(() => void fetchNextPage({ cancelRefetch: false }), [fetchNextPage]);
-  const canLoadNext = hasNextPage && !isFetching;
-  // Fill only the known latest window. A single response may end inside a large turn.
-  const fillTail =
-    followEnd && canLoadNext && !isFetchNextPageError && lastSeen <= (detail.lastTurnIndex ?? 0);
-  useEffect(() => {
-    if (fillTail) loadNext();
-  }, [fillTail, loadNext]);
-  const endOfContent = useRef<HTMLDivElement>(null);
-  const firstScreenFilled = useRef(false);
-  const pageCount = query.data?.pages.length ?? 0;
-  useEffect(() => {
-    const end = endOfContent.current;
-    if (
-      start.kind !== 'top' ||
-      firstScreenFilled.current ||
-      !scroller?.clientHeight ||
-      !end ||
-      !canLoadNext ||
-      isFetchNextPageError
-    )
-      return;
-
-    // The marker precedes pagination controls and bottom padding, which do not fill the screen.
-    if (
-      pageCount >= FIRST_SCREEN_PAGE_LIMIT ||
-      end.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop >=
-        scroller.clientHeight ||
-      modalOpen()
-    ) {
-      firstScreenFilled.current = true;
-      return;
-    }
-    loadNext();
-  }, [start.kind, scroller, canLoadNext, isFetchNextPageError, pageCount, loadNext]);
-  const bottom = useSentinel({
-    enabled: canLoadNext && !isFetchNextPageError && !fillTail,
-    load: loadNext,
-    root: scroller,
-    direction: 'down',
-  });
-  const lowest = earlier.at(-1) ?? main;
-  const atBeginning = lowest <= 1;
-  const earlierBusy = earlier.length > 0 && !done.has(lowest);
-  const canLoadEarlier = query.data !== undefined && !atBeginning && !earlierBusy;
-  const loadEarlier = useCallback(() => {
-    setEarlier((current) =>
-      (current.at(-1) ?? main) === lowest ? [...current, earlierStart(lowest)] : current,
-    );
-  }, [lowest, main]);
-  const onDone = useCallback(
-    (from: number, value: boolean) =>
-      setDone((previous) => {
-        if (previous.has(from) === value) return previous;
-        const next = new Set(previous);
-        if (value) next.add(from);
-        else next.delete(from);
-        return next;
-      }),
-    [],
-  );
-  const top = useSentinel({
-    enabled: canLoadEarlier,
-    load: loadEarlier,
-    root: scroller,
-    direction: 'up',
-  });
-  // [ and ] step between turns, or load at the edge of the current window.
-  useEffect(() => {
-    if (!scroller) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey
-      )
-        return;
-      if (event.key !== '[' && event.key !== ']') return;
-      if (modalOpen() || getComputedStyle(scroller).visibility !== 'visible') return;
-      if (
-        event.target instanceof Element &&
-        event.target.closest('input, textarea, select, [contenteditable]')
-      )
-        return;
-      const nodes = [...scroller.querySelectorAll<HTMLElement>('.turn')];
-      const line = scroller.getBoundingClientRect().top + 4;
-      const found = nodes.findIndex((node) => node.getBoundingClientRect().top > line);
-      const index = found === -1 ? nodes.length : found;
-      const next = nodes[event.key === ']' ? index : index - 2];
-      release();
-      if (next) scrollToTurn(scroller, next);
-      else if (event.key === '[' && canLoadEarlier) loadEarlier();
-      else if (event.key === ']' && canLoadNext) loadNext();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [scroller, release, canLoadEarlier, loadEarlier, canLoadNext, loadNext]);
-  const spursAt = useMemo(() => {
-    const map = new Map<number, { id: number; title: string }[]>();
-    for (const branch of detail.branchesPreview)
-      map.set(branch.atTurn, [...(map.get(branch.atTurn) ?? []), branch]);
-    return map;
-  }, [detail.branchesPreview]);
-  // Inherited turns precede turn 1; show them only once the beginning is loaded.
-  const beginningLoaded =
-    atBeginning && (earlier.length > 0 ? done.has(lowest) : query.data !== undefined);
-  return (
-    <>
-      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: The independent scrollport needs keyboard focus. */}
-      <section className="transcript-scroll" aria-label="会话正文" tabIndex={0}>
-        <div className="thread" ref={threadRef}>
-          {!atBeginning && query.data !== undefined && (
-            <div ref={top} className="sentinel top-sentinel">
-              {canLoadEarlier && (
-                <button type="button" className="ghost earlier" onClick={loadEarlier}>
-                  载入前面的轮次（从第 {earlierStart(lowest)} 轮开始）
-                </button>
-              )}
-            </div>
-          )}
-          {beginningLoaded && <InheritedTurns detail={detail} search={search} openRaw={openRaw} />}
-          {earlierRanges(main, earlier).map((range) => (
-            <EarlierTurns
-              key={range.from}
-              id={id}
-              from={range.from}
-              until={range.until}
-              search={search}
-              openRaw={openRaw}
-              spursAt={spursAt}
-              onDone={onDone}
-            />
-          ))}
-          {query.isPending ? (
-            <Loading label="正在载入对话内容…" />
-          ) : query.isError && !query.data ? (
-            <ErrorState error={query.error} retry={() => void query.refetch()} />
-          ) : turns.length === 0 && earlier.length === 0 ? (
-            <EmptyState title="这段会话没有可显示的内容" />
-          ) : (
-            turns.map((turnView, index) => (
-              <TurnBlock
-                key={turnView.turn.turnIndex}
-                view={turnView}
-                anchored={anchor !== undefined && anchor === turnView.turn.turnIndex}
-                openRaw={openRaw}
-                spurs={spursAt.get(turnView.turn.turnIndex) ?? []}
-                search={search}
-                streamOpen={hasNextPage && index === turns.length - 1}
-              />
-            ))
-          )}
-          <div ref={endOfContent} />
-          <div ref={bottom} className="sentinel">
-            {isFetchingNextPage && <Loading label="正在载入后面的内容…" />}
-            {canLoadNext && (
-              <button type="button" className="link small load-more" onClick={loadNext}>
-                {isFetchNextPageError ? '重试载入后面的内容' : '继续载入'}
-              </button>
-            )}
-            {!hasNextPage && turns.length > 0 && <p className="end">会话到这里结束。</p>}
-          </div>
-        </div>
-      </section>
-      {raw && <RawDrawer recordId={raw.recordId} title={raw.title} close={closeRaw} />}
-    </>
   );
 }
 
@@ -1036,7 +385,7 @@ export function SearchFacts({ info, search }: { info: RequestSearch; search: App
             search={openAt(search, info.linked.conversationId, info.linked.turnIndex)}
             className="link"
           >
-            会话 #{info.linked.conversationId} 第 {info.linked.turnIndex} 轮
+            会话 #{info.linked.conversationId} 的请求步骤 {info.linked.turnIndex}
           </Link>{' '}
           的工具结果使用，费用计入该会话。
         </p>
@@ -1054,20 +403,11 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
   const meta = root.data?.meta;
   const request = useQuery(requestQuery(recordId));
   const row = request.data;
-  const issue = row ? requestIssue(row.completeness, row.incompleteReason) : null;
   const info = row?.search ?? undefined;
   const title = info ? searchOperationsSummary(info.operations) : null;
   return (
     <>
       <section className="reader-head">
-        <Link
-          to="/"
-          activeOptions={{ exact: true }}
-          search={validateAppSearch({ ...search, pane: 'list' })}
-          className="link back"
-        >
-          <Icon name="left" size={14} /> {search.tab === 'requests' ? '请求列表' : '会话列表'}
-        </Link>
         <h1>{title ?? (meta ? meta.model || '未知模型' : '单条请求')}</h1>
         {meta && (
           <p className="facts">
@@ -1087,15 +427,22 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
                 {cost(row.charge, row.chargeUsd)}
               </span>
             )}
-            {issue && (
-              <span className={`tag ${row?.completeness === 'error' ? 'danger' : 'warn'}`}>
-                {issue}
-              </span>
-            )}
+            {row?.failed && <span className="tag danger">请求失败</span>}
           </p>
         )}
+        {row?.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
         {info ? (
           <SearchFacts info={info} search={search} />
+        ) : row?.conversationId != null && row.turnIndex != null ? (
+          <p className="note">
+            <Link
+              to="/"
+              search={openAt(search, row.conversationId, row.turnIndex)}
+              className="link"
+            >
+              在会话中定位请求步骤 {row.turnIndex}
+            </Link>
+          </p>
         ) : (
           row && (
             <p className="note">

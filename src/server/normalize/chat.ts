@@ -9,6 +9,7 @@ import {
   knownAssistantContent,
   message,
   roleKind,
+  sourceText,
   sourceUserText,
   string,
 } from './common';
@@ -46,6 +47,7 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
     );
   }
   for (const normalized of result) {
+    normalized.readerText = sourceText(item.content, role === 'assistant');
     normalized.evidence &&= knownAssistantContent(item.content);
     normalized.prefixKnown =
       item.content === null ||
@@ -65,7 +67,7 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
           ].includes(string(object(value).type)),
         ));
   }
-  if (typeof item.refusal === 'string' && item.refusal.length)
+  if (role === 'assistant' && typeof item.refusal === 'string' && item.refusal.length)
     result.push(
       message(
         'refusal',

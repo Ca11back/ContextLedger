@@ -220,7 +220,11 @@ export function estimatePartial(database: string, maxId = CUTOFF) {
         ),
         emptyTitles: scalar(stage, "SELECT count(*) FROM conversations WHERE title=''"),
         red: scalar(stage, 'SELECT count(*) FROM conversations WHERE has_error=1'),
-        partial: scalar(stage, 'SELECT count(*) FROM conversations WHERE has_partial=1'),
+        partial: scalar(
+          stage,
+          `SELECT count(*) FROM conversations c WHERE (SELECT r.completeness FROM requests r
+            WHERE r.conversation_id=c.id ORDER BY r.turn_index DESC LIMIT 1)='partial'`,
+        ),
       },
       selectedBefore,
       selectedAfter,

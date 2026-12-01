@@ -42,12 +42,16 @@ function completedPrefix(output: NormalizedMessage[]): NormalizedMessage[] {
   }
   return prefix;
 }
-export function leadingHistoryCount(input: NormalizedMessage[]): number {
+export function trailingToolResultsStart(input: readonly NormalizedMessage[]): number | null {
   // A trailing tool result follows the assistant tool call; keep all parallel results together.
   let i = input.length - 1;
   while (i >= 0 && input[i]!.kind === 'tool_result') i--;
-  if (i < input.length - 1 && i >= 0 && input[i]!.kind === 'tool_call') return i + 1;
-  for (i = input.length - 1; i >= 0; i--) if (input[i]!.kind === 'user') return i;
+  return i < input.length - 1 && i >= 0 && input[i]!.kind === 'tool_call' ? i + 1 : null;
+}
+export function leadingHistoryCount(input: NormalizedMessage[]): number {
+  const toolResults = trailingToolResultsStart(input);
+  if (toolResults !== null) return toolResults;
+  for (let i = input.length - 1; i >= 0; i--) if (input[i]!.kind === 'user') return i;
   return 0;
 }
 export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
@@ -136,14 +140,6 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
     tokenId: identityId(object(report.token).id),
     identity,
     completeness,
-    incompleteReason:
-      completeness !== 'partial'
-        ? null
-        : response.truncated === true
-          ? 'truncated'
-          : chatProtocols.has(protocol) && !adapted.terminal
-            ? 'no_terminal'
-            : null,
     announcedOutput: announcementsValid ? (adapted.announcedOutput ?? []) : [],
     announcementsValid,
     input,

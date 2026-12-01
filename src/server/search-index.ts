@@ -285,15 +285,20 @@ export const searchTables = [
   'search_links',
 ] as const;
 
-export function copyRows(source: Database, destination: Database, table: string) {
+export function copyRows(
+  source: Database,
+  destination: Database,
+  table: string,
+  omitted: string[] = [],
+) {
   for (const row of source
     .query<Record<string, SQLQueryBindings>, []>(`SELECT * FROM ${table}`)
     .iterate()) {
-    const columns = Object.keys(row);
+    const columns = Object.keys(row).filter((column) => !omitted.includes(column));
     destination
       .query(
         `INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`,
       )
-      .run(...Object.values(row));
+      .run(...columns.map((column) => row[column]));
   }
 }

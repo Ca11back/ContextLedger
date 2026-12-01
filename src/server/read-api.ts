@@ -4,6 +4,14 @@ import { LedgerError } from './errors';
 import type { Ledger } from './storage';
 
 export const CONTENT_BUDGET = API_RESPONSE_MAX_BYTES - 2048;
+export type TextPosition = [
+  recordId: number,
+  side: 'input' | 'output',
+  messageIndex: number,
+  partIndex: number,
+  offset: number,
+  view?: 'interaction',
+];
 
 export function bad(code = 'invalid_filter'): never {
   throw new LedgerError(400, code);

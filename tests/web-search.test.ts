@@ -159,9 +159,9 @@ test('Code Mode links two exact text parts on one result, including either arriv
   const linked = { conversationId: target.conversationId, turnIndex: target.turnIndex };
   for (const searchRow of [row(store, first.id), row(store, second.id)]) {
     expect(searchRow).toMatchObject({
-      completeness: 'complete',
+      failed: false,
+      truncated: false,
       conversationId: null,
-      incompleteReason: null,
       search: {
         resultCount: 1,
         linked,
@@ -478,22 +478,12 @@ test('distinguish capture truncation, missing stream terminal, and explicit mode
     body: { error: { message: 'synthetic error' } },
   };
   const failed = await ingest(store, error);
-  expect(row(store, complete.id)).toMatchObject({
-    completeness: 'complete',
-    incompleteReason: null,
-  });
-  expect(row(store, clipped.id)).toMatchObject({
-    completeness: 'partial',
-    incompleteReason: 'truncated',
-  });
-  expect(row(store, interrupted.id)).toMatchObject({
-    completeness: 'partial',
-    incompleteReason: 'no_terminal',
-  });
-  expect(row(store, ended.id)).toMatchObject({ completeness: 'partial', incompleteReason: null });
+  expect(row(store, complete.id)).toMatchObject({ failed: false, truncated: false });
+  expect(row(store, clipped.id)).toMatchObject({ failed: false, truncated: true });
+  expect(row(store, interrupted.id)).toMatchObject({ failed: false, truncated: false });
+  expect(row(store, ended.id)).toMatchObject({ failed: false, truncated: false });
   expect(turns(store, row(store, ended.id).conversationId!, params).turns.at(-1)).toMatchObject({
     stopReason: 'max_output_tokens',
-    incompleteReason: null,
   });
-  expect(row(store, failed.id)).toMatchObject({ completeness: 'error', incompleteReason: null });
+  expect(row(store, failed.id)).toMatchObject({ failed: true, truncated: false });
 });

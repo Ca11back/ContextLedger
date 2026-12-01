@@ -11,6 +11,7 @@ import {
   mediaDisplay,
   message,
   roleKind,
+  sourceText,
   sourceUserText,
   string,
 } from './common';
@@ -63,6 +64,15 @@ function normalizeResponseItem(value: unknown, completed = true): NormalizedMess
       },
       completed,
     );
+    normalized.readerText = sourceText(item.content, role === 'assistant');
+    if (role === 'assistant') {
+      if (item.phase !== undefined && item.phase !== null)
+        normalized.responsePhase =
+          item.phase === 'commentary' || item.phase === 'final_answer' ? item.phase : 'unknown';
+      normalized.refusal = array(item.content).some(
+        (part) => object(part).type === 'refusal' && string(object(part).refusal).trim().length > 0,
+      );
+    }
     normalized.evidence &&= knownAssistantContent(item.content);
     normalized.prefixKnown =
       typeof item.content === 'string' ||

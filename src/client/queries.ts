@@ -12,12 +12,15 @@ import type {
   ConversationDetail,
   ConversationList,
   FragmentPage,
+  InteractionList,
+  InteractionMessagePage,
   LookupResult,
   RequestList,
   RequestRow,
   TextChunk,
 } from '../conversation-contracts';
 import type { RecordView } from '../view-contracts';
+import type { ReadingStart } from './reading';
 import { type AppSearch, conversationFilterKeys, listParams, requestFilterKeys } from './search';
 
 export class ApiError extends Error {
@@ -78,7 +81,7 @@ export function requestsQuery(search: AppSearch, cursor?: string) {
   });
 }
 
-/** One request row, including its search projection and incomplete reason. */
+/** One request row, including its search projection and recorded failure flag. */
 export function requestQuery(id: number) {
   return queryOptions({
     queryKey: ['request', id],
@@ -184,25 +187,64 @@ export function activityOverviewHeatmapQuery(range: ActivityRange, scope: Activi
   });
 }
 
-/**
- * Fragment stream of a conversation. `at` starts exactly at `startTurn` (404 when that turn is
- * gone, for deep links); `from` starts at the first existing turn at or after it.
- */
-export function fragmentsQuery(
-  id: number,
-  startTurn: number | undefined,
-  mode: 'at' | 'from' = 'at',
-) {
-  // From turn 1 is the whole conversation; share its cache entry with the unanchored stream.
-  const turn = mode === 'from' && startTurn !== undefined && startTurn <= 1 ? undefined : startTurn;
+export function interactionsQuery(id: number, start: ReadingStart, revision: string) {
   return infiniteQueryOptions({
-    queryKey: ['fragments', id, turn ?? 0, turn === undefined ? 'at' : mode],
+    queryKey: ['interactions', id, start, revision],
     initialPageParam: null as string | null,
     gcTime: 30_000,
     queryFn: ({ signal, pageParam }) => {
       const params = new URLSearchParams();
       if (pageParam) params.set('cursor', pageParam);
-      else if (turn) params.set(mode === 'at' ? 'startTurn' : 'fromTurn', String(turn));
+      else if (start.kind === 'anchor') params.set('anchor', String(start.turn));
+      else if (start.kind === 'top') params.set('start', 'first');
+      return readJson<InteractionList>(`/api/conversations/${id}/interactions?${params}`, signal);
+    },
+    getPreviousPageParam: (page) => page.cursor,
+    getNextPageParam: (page) => page.nextCursor,
+  });
+}
+
+export function interactionMessagesQuery(id: number, interaction: number, cursor: string | null) {
+  return infiniteQueryOptions({
+    queryKey: ['interaction-messages', id, interaction, cursor],
+    initialPageParam: cursor,
+    gcTime: 30_000,
+    queryFn: ({ signal, pageParam }) => {
+      const params = new URLSearchParams({ interaction: String(interaction) });
+      if (pageParam) params.set('messages', pageParam);
+      return readJson<InteractionMessagePage>(
+        `/api/conversations/${id}/interactions?${params}`,
+        signal,
+      );
+    },
+    getNextPageParam: (page) => page.cursor,
+  });
+}
+
+export function interactionStepsQuery(id: number, interaction: number, anchor?: number) {
+  return infiniteQueryOptions({
+    queryKey: ['interaction-steps', id, interaction, anchor ?? null],
+    initialPageParam: null as string | null,
+    gcTime: 30_000,
+    queryFn: ({ signal, pageParam }) => {
+      const params = new URLSearchParams({ interaction: String(interaction) });
+      if (pageParam) params.set('cursor', pageParam);
+      else if (anchor !== undefined) params.set('anchor', String(anchor));
+      return readJson<FragmentPage>(`/api/conversations/${id}/steps?${params}`, signal);
+    },
+    getNextPageParam: (page) => page.cursor,
+  });
+}
+
+/** The retained request stream is loaded on demand for a fork's inherited history. */
+export function fragmentsQuery(id: number) {
+  return infiniteQueryOptions({
+    queryKey: ['fragments', id],
+    initialPageParam: null as string | null,
+    gcTime: 30_000,
+    queryFn: ({ signal, pageParam }) => {
+      const params = new URLSearchParams();
+      if (pageParam) params.set('cursor', pageParam);
       return readJson<FragmentPage>(`/api/conversations/${id}/fragments?${params}`, signal);
     },
     getNextPageParam: (page) => page.cursor,

@@ -42,10 +42,10 @@ function HourTurns({
   return (
     <div className="activity-turns">
       <h3>
-        {hourLabel(hour)}:00–{hourLabel(hour + 1)}:00 · {count(day.hours[hour])} 轮
+        {hourLabel(hour)}:00–{hourLabel(hour + 1)}:00 · {count(day.hours[hour])} 条请求
       </h3>
       {query.isPending ? (
-        <Loading label="正在载入这个小时的轮次…" />
+        <Loading label="正在载入这个小时的请求…" />
       ) : query.isError && !query.data ? (
         <ErrorState error={query.error} retry={() => void query.refetch()} />
       ) : query.data?.pages[0].turns.length ? (
@@ -75,13 +75,13 @@ function HourTurns({
                   <time className="mono" dateTime={new Date(receivedAt).toISOString()}>
                     {clock(receivedAt)}
                   </time>
-                  <span>第 {turnIndex} 轮</span>
+                  <span>请求步骤 {turnIndex}</span>
                 </Link>
               </li>
             ))}
         </ul>
       ) : (
-        <p className="muted small">这个小时没有保留的轮次。</p>
+        <p className="muted small">这个小时没有保留的请求。</p>
       )}
       {query.hasNextPage ? (
         <button
@@ -93,8 +93,8 @@ function HourTurns({
           {query.isFetchingNextPage
             ? '正在载入…'
             : query.isFetchNextPageError
-              ? '重试载入更多轮次'
-              : '载入更多轮次'}
+              ? '重试载入更多请求'
+              : '载入更多请求'}
         </button>
       ) : null}
     </div>
@@ -115,10 +115,10 @@ function HourlyActivity({
   return (
     <div className="activity-day-detail">
       <h2 aria-live="polite">
-        {localDayLabel(day.date)} · {count(day.total)} 轮
+        {localDayLabel(day.date)} · {count(day.total)} 条请求
       </h2>
       <fieldset className="activity-hours">
-        <legend className="sr-only">按小时选择轮次，本地时间</legend>
+        <legend className="sr-only">按小时选择请求，本地时间</legend>
         {hours.map((index) => {
           const value = day.hours[index];
           return value ? (
@@ -127,7 +127,7 @@ function HourlyActivity({
                 type="radio"
                 className="sr-only"
                 name={name}
-                aria-label={`${hourLabel(index)}:00 · ${count(value)} 轮`}
+                aria-label={`${hourLabel(index)}:00 · ${count(value)} 条请求`}
                 checked={index === hour}
                 onChange={() => setHour(index)}
               />
@@ -150,7 +150,7 @@ function HourlyActivity({
         <HourTurns context={context} day={day} hour={hour} />
       ) : (
         <p className="muted small">
-          {day.total ? '选择有活动的小时查看轮次。' : '这天没有收录轮次。'}
+          {day.total ? '选择有活动的小时查看请求。' : '这天没有收录请求。'}
         </p>
       )}
     </div>
@@ -177,10 +177,10 @@ function ActivityRange({ context }: { context: ActivityContext }) {
   if (!selected) return null;
   return (
     <>
-      <ActivityMonths months={months} selectedDate={selected.date} select={select} unit="轮" />
-      <ActivityLegend label="每日轮次" />
+      <ActivityMonths months={months} selectedDate={selected.date} select={select} />
+      <ActivityLegend label="每日请求" />
       <HourlyActivity key={selected.date} day={selected} maxHourly={maxHourly} context={context} />
-      <WeekdayActivity weekdaysByHour={weekdaysByHour} total={total} unit="轮" />
+      <WeekdayActivity weekdaysByHour={weekdaysByHour} total={total} />
     </>
   );
 }

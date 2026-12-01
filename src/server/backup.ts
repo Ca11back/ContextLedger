@@ -238,7 +238,7 @@ export function prepareDatabase(database: string, currentVersion: number) {
   }
 
   return withReadOnlySource(database, (source, version) => {
-    if (version !== currentVersion && (version < 2 || version > 6)) throw unsupportedFormat();
+    if (version < 2 || version > currentVersion) throw unsupportedFormat();
     const vacuum = source.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get();
     if (vacuum?.auto_vacuum !== 2)
       throw new Error('Database requires auto_vacuum=INCREMENTAL; migrate offline');
