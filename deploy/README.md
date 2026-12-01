@@ -176,7 +176,7 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 
 按存储上限 10 GB 估算：数据库本身、保留的两份自动备份、升级时正在写的新备份，每份都可能接近 10 GB，这几项合计约 40 GB。在此之外再给数据库升级留些余量，加上你的手动备份、日志、镜像和同一块盘上的其他服务。调低过存储上限，或者备份来自更大的旧库时，按实际文件大小算。
 
-如果遇到 SQLite 临时空间不足的错误，可以设置 `SQLITE_TMPDIR` 指向 `/data` 下一个已存在的目录，不要直接把内存里的 `/tmp` 调大。
+运行镜像默认设置 `SQLITE_TMPDIR=/data`。SQLite 迁移大量历史记录时会在此目录使用磁盘临时空间，升级前须确认数据卷有足够余量，并且容器内的 Bun 用户可写入。
 
 ## 配置
 
