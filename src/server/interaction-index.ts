@@ -52,7 +52,15 @@ export function installInteractionSchema(db: Database) {
       DELETE FROM interaction_groups WHERE id=OLD.group_id;
     END;
   `);
+  installInteractionPromptIndex(db);
   installReplyReplaySchema(db);
+}
+
+/** Add the lookup to existing ledgers using their retained prompt projections. */
+export function installInteractionPromptIndex(db: Database) {
+  db.exec(`CREATE INDEX IF NOT EXISTS interaction_messages_input_key
+    ON interaction_messages(json_extract(preview_json,'$.inputKey'))
+    WHERE side='input' AND json_extract(preview_json,'$.inputKey') IS NOT NULL`);
 }
 
 function prompt(message: NormalizedMessage): boolean {

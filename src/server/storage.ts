@@ -10,6 +10,7 @@ import { LedgerError } from './errors';
 import {
   assertInteractions,
   InteractionIndex,
+  installInteractionPromptIndex,
   installInteractionSchema,
   interactionProjectionCost,
 } from './interaction-index';
@@ -142,6 +143,8 @@ export class Ledger {
       } else if (version < SCHEMA_VERSION) {
         if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
         migrateConversationReading(this.db, (id) => this.restore(id));
+      } else {
+        installInteractionPromptIndex(this.db);
       }
       this.conversations = new ConversationIndex(this.db);
       this.interactions = new InteractionIndex(this.db, (id) => this.restore(id));

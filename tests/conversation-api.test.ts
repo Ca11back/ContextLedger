@@ -1074,6 +1074,112 @@ test('Codex history only suppresses a repeated prompt with the same source ID an
   expect(prompts()).toEqual(['Repeat', 'Repeat']);
 });
 
+test('Codex replay belongs to the first interaction in conversation order on every message page', async () => {
+  const store = fixture();
+  const prompt = { id: 'original-prompt', type: 'message', role: 'user', content: 'Repeat' };
+  const original = declaredInteraction(
+    'cross-turn-prompt',
+    'first',
+    'original',
+    [prompt],
+    [answer('final_answer', 'First answer')],
+  );
+  original.report.startedAt = 2000;
+  const first = await insert(store, original);
+  const replay = declaredInteraction(
+    'cross-turn-prompt',
+    'second',
+    'replay',
+    [
+      prompt,
+      { ...prompt, id: 'new-prompt' },
+      { ...prompt, content: 'Changed content under the original ID' },
+      { ...prompt, id: undefined, content: 'No source ID' },
+      { ...prompt, id: 'fourth', content: 'Fourth prompt' },
+      prompt,
+      { ...prompt, id: 'fifth', content: 'Fifth prompt' },
+    ],
+    [answer('final_answer', 'Second answer')],
+    'unretained-response',
+  );
+  // Group order is stable even when uploads arrive in a different start-time order.
+  replay.report.startedAt = 1000;
+  const replayBody = Buffer.from(JSON.stringify(replay));
+  const second = await insert(store, replay);
+  expect(second.conversation).toBe(first.conversation);
+  const summaries = interactions(store, first.conversation, new URLSearchParams()).interactions;
+  expect(summaries.map(({ messages }) => messages.map(({ text }) => text))).toEqual([
+    ['Repeat', 'First answer'],
+    ['Repeat', 'Changed content under the original ID', 'No source ID', 'Second answer'],
+  ]);
+  expect(summaries[1]!.messages[0]!.id).toBe(`${second.id}:input:1`);
+  const next = interactionMessages(
+    store,
+    first.conversation,
+    new URLSearchParams({ interaction: String(second.id), messages: summaries[1]!.messageCursor! }),
+  );
+  expect(next.messages.map(({ text }) => text)).toEqual(['Fourth prompt', 'Fifth prompt']);
+  expect(next.cursor).toBeNull();
+  expect(store.restore(second.id)).toEqual(replayBody);
+});
+
+test('Codex ownership is scoped to the conversation and requires a source item ID', async () => {
+  const store = fixture();
+  const prompt = { id: 'original-prompt', type: 'message', role: 'user', content: 'Repeat' };
+  const unidentified = { ...prompt, id: undefined, content: 'Without ID' };
+  const final = [answer('final_answer', 'Answer')];
+  const first = await insert(
+    store,
+    declaredInteraction('first-thread', 'first', 'first', [prompt, unidentified], final),
+  );
+  const second = await insert(
+    store,
+    declaredInteraction('first-thread', 'second', 'second', [prompt, unidentified], final, 'first'),
+  );
+  const separate = await insert(
+    store,
+    declaredInteraction('other-thread', 'first', 'separate', [prompt, unidentified], final),
+  );
+  expect(separate.conversation).not.toBe(first.conversation);
+  const prompts = ({ conversation, turn }: typeof first) =>
+    interactions(store, conversation, new URLSearchParams({ anchor: String(turn), limit: '1' }))
+      .interactions[0]!.messages.filter(({ kind }) => kind === 'user')
+      .map(({ text }) => text);
+  expect(prompts(second)).toEqual(['Without ID']);
+  expect(prompts(separate)).toEqual(['Repeat', 'Without ID']);
+  const plain = envelope([prompt], final);
+  const undeclaredFirst = await insert(store, plain);
+  const undeclaredNext = await insert(
+    store,
+    envelope([prompt], final, {
+      previous_response_id: (plain.report.response as { body: { id: string } }).body.id,
+    }),
+  );
+  expect(undeclaredNext.conversation).toBe(undeclaredFirst.conversation);
+  expect(prompts(undeclaredNext)).toEqual(['Repeat']);
+  remove(store, first.id);
+  expect(prompts(second)).toEqual(['Repeat', 'Without ID']);
+});
+
+test('Codex prompt ownership within one interaction uses starts until a retained step lacks one', async () => {
+  const store = fixture();
+  const prompt = { id: 'late-prompt', type: 'message', role: 'user', content: 'Replay' };
+  const put = (id: string, input: unknown[], startedAt?: number) => {
+    const env = declaredInteraction('prompt-order', 'same-turn', id, input, [], id);
+    if (startedAt !== undefined) env.report.startedAt = startedAt;
+    return insert(store, env);
+  };
+  const first = await put('later-start', [prompt], 2000);
+  const second = await put('earlier-start', [prompt], 1000);
+  const messageIds = () =>
+    interactions(store, first.conversation, new URLSearchParams()).interactions[0]!.messages.map(
+      ({ id }) => id,
+    );
+  expect(messageIds()).toEqual([`${second.id}:input:0`]);
+  await put('missing-start', []);
+  expect(messageIds()).toEqual([`${first.id}:input:0`]);
+});
+
 test('non-Codex streaming views honor protocol-specific answers, tools and incomplete tails', async () => {
   const store = fixture();
   const event = (type: string, data: Record<string, unknown>) => ({ event: type, data });

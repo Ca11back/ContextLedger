@@ -2042,6 +2042,42 @@ test('Codex reading uses fully evidenced gateway starts without changing exact r
   );
 });
 
+test('opening an existing schema9 ledger installs the prompt index without rewriting history', async () => {
+  const c = config();
+  const s = store(c);
+  const prompt = { ...user('original'), type: 'message', id: 'original-prompt' };
+  const first = await put(s, [prompt], 'first answer', {
+    thread: 'existing-ledger',
+    turn: 'first',
+  });
+  const second = await put(s, [prompt, user('new prompt')], 'second answer', {
+    thread: 'existing-ledger',
+    turn: 'second',
+    previous: 'unretained-response',
+  });
+  const previewRows = 'SELECT * FROM interaction_messages ORDER BY request_id,side,message_index';
+  const archived = s.db.query(previewRows).all();
+  const originalBytes = s.restore(second.id);
+  s.db.exec('DROP INDEX interaction_messages_input_key');
+  s.close();
+  stores.splice(stores.indexOf(s), 1);
+
+  const reopened = store(c);
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 9 });
+  expect(reopened.db.query(previewRows).all()).toEqual(archived);
+  expect(reopened.restore(second.id)).toEqual(originalBytes);
+  expect(readdirSync(dirname(c.database))).not.toContain('backups');
+  const { interactions: groups } = interactions(
+    reopened,
+    first.conversation_id!,
+    new URLSearchParams(),
+  );
+  expect(groups.map(({ messages }) => messages.map(({ text }) => text))).toEqual([
+    ['original', 'first answer'],
+    ['new prompt', 'second answer'],
+  ]);
+});
+
 test('a failed schema8 reading migration publishes neither projections nor a new schema version', async () => {
   const c = config();
   const s = store(c);

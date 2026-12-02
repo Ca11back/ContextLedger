@@ -41,9 +41,10 @@ type MessagePosition = [
 
 const messageFields =
   "m.*,s.turn_index,r.truncated AS capture_truncated,r.completeness='error' AS capture_failed,r.host_request_id";
-const groupMessages = `FROM interaction_steps s
+const groupMessages = `FROM interaction_groups g
+  CROSS JOIN interaction_steps s ON s.group_id=g.id
   CROSS JOIN interaction_messages m ON m.request_id=s.request_id
-  JOIN requests r ON r.id=s.request_id WHERE s.group_id=?`;
+  JOIN requests r ON r.id=s.request_id WHERE g.id=?`;
 const SUMMARY_MESSAGES = 3;
 function stepOrder(useStarts: boolean, request = 'r', step = 's') {
   return useStarts ? `${request}.report_started_at,${step}.turn_index` : `0,${step}.turn_index`;
@@ -56,16 +57,20 @@ function retainedOutcome(useStarts: boolean) {
   ))`;
 }
 function retainedPrompt(useStarts: boolean) {
+  // Use conversation order across groups and the selected message order within a group.
   return `(m.kind='prompt' AND
-    (json_extract(m.preview_json,'$.inputKey') IS NULL OR NOT EXISTS (
-      SELECT 1 FROM interaction_steps earlier
-      JOIN requests earlier_request ON earlier_request.id=earlier.request_id
-      JOIN interaction_messages seen ON seen.request_id=earlier.request_id AND seen.side='input'
-      WHERE earlier.group_id=s.group_id
-      AND (${stepOrder(useStarts, 'earlier_request', 'earlier')},seen.message_index)
-        <(${stepOrder(useStarts)},m.message_index)
+    NOT EXISTS (
+      SELECT 1 FROM interaction_messages seen
+      CROSS JOIN interaction_steps earlier ON earlier.request_id=seen.request_id
+      CROSS JOIN interaction_groups owner ON owner.id=earlier.group_id
+      ${useStarts ? 'CROSS JOIN requests earlier_request ON earlier_request.id=earlier.request_id' : ''}
+      WHERE seen.side='input'
       AND json_extract(seen.preview_json,'$.inputKey')=json_extract(m.preview_json,'$.inputKey')
-    )))`;
+      AND earlier.conversation_id=s.conversation_id
+      AND ((owner.first_turn,owner.id)<(g.first_turn,g.id) OR (owner.id=g.id
+        AND (${stepOrder(useStarts, 'earlier_request', 'earlier')},seen.message_index)
+          <(${stepOrder(useStarts)},m.message_index)))
+    ))`;
 }
 
 export function existingInteraction(store: Ledger, conversationId: number, groupId: number) {
