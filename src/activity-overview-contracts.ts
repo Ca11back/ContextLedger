@@ -31,6 +31,9 @@ export interface ActivityOverviewConversation {
   lastAt: number;
   turnIndex: number;
   requestCount: number;
+  /** Requests without both validated token components. */
+  missingUsageRequests: number;
+  /** Sum of known token components, or null if none are known or the sum is unsafe. */
   totalTokens: number | null;
 }
 

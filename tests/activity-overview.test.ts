@@ -401,6 +401,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
         lastAt: anchor.receivedAt,
         turnIndex: anchor.turnIndex,
         requestCount: 6,
+        missingUsageRequests: 0,
         totalTokens: 48,
       },
     ],
@@ -446,15 +447,16 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
       lastAt: after.receivedAt,
       turnIndex: after.turnIndex,
       requestCount: 8,
-      totalTokens: null,
+      missingUsageRequests: 1,
+      totalTokens: 53,
     },
   ]);
 });
 
-test('conversation rankings cap results and titles and keep known zero ahead of unknown token totals', async () => {
+test('conversation rankings cap results and titles and rank partial and complete token sums together', async () => {
   const store = fixture();
   const date = '2026-11-01T05:15:00.000Z';
-  const known = { promptTokens: 5, completionTokens: 5 };
+  const known = { promptTokens: 900, completionTokens: 100 };
   const oldest = await insert(store, date, { thread: 'known-older', usage: known });
   const title = '"'.repeat(119);
   const newer = await insert(store, date, { thread: 'known-newer', usage: known });
@@ -462,8 +464,8 @@ test('conversation rankings cap results and titles and keep known zero ahead of 
     .query('UPDATE conversations SET title=? WHERE id=?')
     .run(`${title}🧪${'x'.repeat(100_000)}`, newer.conversationId);
   const zero = await insert(store, date, { usage: { promptTokens: 0, completionTokens: 0 } });
-  const missingInput = await insert(store, date, { usage: { completionTokens: 1_000 } });
-  const missingOutput = await insert(store, date, { usage: { promptTokens: 1_000 } });
+  const missingInput = await insert(store, date, { usage: { completionTokens: 1_001 } });
+  const missingOutput = await insert(store, date, { usage: { promptTokens: 999 } });
   const invalidOutput = await insert(store, date, {
     usage: { promptTokens: 2_000, completionTokens: -1 },
   });
@@ -475,24 +477,61 @@ test('conversation rankings cap results and titles and keep known zero ahead of 
   const recent = await get();
   expect(await get('recent')).toEqual(recent);
   expect(
-    recent.items.map(({ conversationId, totalTokens }) => [conversationId, totalTokens]),
-  ).toEqual(
-    [empty, invalidOutput, missingOutput, missingInput, zero].map(({ conversationId }, index) => [
+    recent.items.map(({ conversationId, totalTokens, missingUsageRequests }) => [
       conversationId,
-      index === 4 ? 0 : null,
+      totalTokens,
+      missingUsageRequests,
     ]),
-  );
+  ).toEqual([
+    [empty.conversationId, null, 1],
+    [invalidOutput.conversationId, 2_000, 1],
+    [missingOutput.conversationId, 999, 1],
+    [missingInput.conversationId, 1_001, 1],
+    [zero.conversationId, 0, 0],
+  ]);
   const byTokens = await get('tokens');
   expect(
-    byTokens.items.map(({ conversationId, totalTokens }) => [conversationId, totalTokens]),
+    byTokens.items.map(({ conversationId, totalTokens, missingUsageRequests }) => [
+      conversationId,
+      totalTokens,
+      missingUsageRequests,
+    ]),
   ).toEqual([
-    [newer.conversationId, 10],
-    [oldest.conversationId, 10],
-    [zero.conversationId, 0],
-    [empty.conversationId, null],
-    [invalidOutput.conversationId, null],
+    [invalidOutput.conversationId, 2_000, 1],
+    [missingInput.conversationId, 1_001, 1],
+    [newer.conversationId, 1_000, 0],
+    [oldest.conversationId, 1_000, 0],
+    [missingOutput.conversationId, 999, 1],
   ]);
-  expect(byTokens.items[0]?.title).toBe(title);
+  expect(byTokens.items[2]?.title).toBe(title);
+});
+
+test('conversation token rankings put complete and partial zero ahead of entirely unknown usage', async () => {
+  const store = fixture();
+  const date = '2026-11-01T05:15:00.000Z';
+  const complete = await insertConversation(store, date, {
+    usage: { promptTokens: 0, completionTokens: 0 },
+  });
+  const partial = await insertConversation(store, date, {
+    usage: { promptTokens: 0, completionTokens: 0.5 },
+  });
+  const unknown = await insertConversation(store, date, {
+    usage: { promptTokens: -1, completionTokens: Number.MAX_SAFE_INTEGER + 1 },
+  });
+  const result = await boundedResponse<ActivityOverviewConversations>(
+    activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
+  );
+  expect(
+    result.items.map(({ conversationId, totalTokens, missingUsageRequests }) => [
+      conversationId,
+      totalTokens,
+      missingUsageRequests,
+    ]),
+  ).toEqual([
+    [partial.conversationId, 0, 1],
+    [complete.conversationId, 0, 0],
+    [unknown.conversationId, null, 1],
+  ]);
 });
 
 test('conversation rankings keep safely representable token sums and mark larger totals unknown', async () => {
@@ -518,18 +557,25 @@ test('conversation rankings keep safely representable token sums and mark larger
   const singleOverflow = await insertConversation(store, date, {
     usage: { inputTokensTotal: max, completionTokens: max },
   });
+  const partialOverflow = await insertConversation(store, date, {
+    thread: 'partial-overflow',
+    usage: { inputTokensTotal: max },
+  });
+  await insert(store, date, { thread: 'partial-overflow', usage: { completionTokens: 1 } });
   const result = await boundedResponse<ActivityOverviewConversations>(
     activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
   );
   expect(
-    result.items.map(({ conversationId, requestCount, totalTokens }) => [
+    result.items.map(({ conversationId, requestCount, totalTokens, missingUsageRequests }) => [
       conversationId,
       requestCount,
       totalTokens,
+      missingUsageRequests,
     ]),
   ).toEqual([
-    [boundary.conversationId, 2, max],
-    [singleOverflow.conversationId, 1, null],
-    [cumulativeOverflow.conversationId, 2, null],
+    [boundary.conversationId, 2, max, 0],
+    [partialOverflow.conversationId, 2, null, 2],
+    [singleOverflow.conversationId, 1, null, 0],
+    [cumulativeOverflow.conversationId, 2, null, 0],
   ]);
 });

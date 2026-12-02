@@ -4,7 +4,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { calendarDate, customDates, recentDays } from '../client/dates';
 import {
   cost,
-  count,
+  exactTokens,
+  formatTokens,
   partialChargeNote,
   searchOperationsSummary,
   shortId,
@@ -430,8 +431,10 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
                   <span>{when(row.receivedAt)}</span>
                   <span>{row.user || '未知用户'}</span>
                   <span>{row.model || '未知模型'}</span>
-                  <span>
-                    {count(row.inputTokens)} → {count(row.outputTokens)}
+                  <span
+                    title={`${exactTokens(row.inputTokens) ?? '未知'} → ${exactTokens(row.outputTokens) ?? '未知'}`}
+                  >
+                    {formatTokens(row.inputTokens)} → {formatTokens(row.outputTokens)}
                   </span>
                   {cost(row.charge, row.chargeUsd) && (
                     <span className="cost" title="网关计费，非上游成本">

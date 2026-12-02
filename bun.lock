@@ -9,6 +9,7 @@
         "@tanstack/react-query": "5.108.4",
         "@tanstack/react-router": "1.170.46",
         "@tanstack/react-start": "1.170.0",
+        "interestfor": "1.0.14",
         "markdown-it": "15.0.3",
         "react": "19.3.1",
         "react-dom": "19.3.1",
@@ -284,6 +285,8 @@
     "fetchdts": ["fetchdts@0.2.2", "https://registry.npmmirror.com/fetchdts/-/fetchdts-0.2.2.tgz", {}, "sha512-K1uYQ9JMv2/r7gCMC+J8uX1YfRqakhgq0/38nvlDNgJf0DUif/Qhu+Za8j+cH2JMauziN0YO2QfcoVvSdfzgzQ=="],
 
     "gensync": ["gensync@1.0.0-beta.2", "https://registry.npmmirror.com/gensync/-/gensync-1.0.0-beta.2.tgz", {}, "sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg=="],
+
+    "interestfor": ["interestfor@1.0.14", "https://registry.npmmirror.com/interestfor/-/interestfor-1.0.14.tgz", {}, "sha512-EVSz6IH9dmbicI+wt51ve5Sylq3aKAFF2ex8c1uM+2J6jf4L4PqWNNcCDu2IogZy1makQWZx/f6kY455JpmxTQ=="],
 
     "isbot": ["isbot@5.2.5", "https://registry.npmmirror.com/isbot/-/isbot-5.2.5.tgz", {}, "sha512-gspMa/NLiRYqjwiqbvtnUdqNTkeERrELY3L8ZmVmpqiX0k28zyu9mrMYNNQACbhUhIVaD4kVlTmoCIb0/9FUFA=="],
 

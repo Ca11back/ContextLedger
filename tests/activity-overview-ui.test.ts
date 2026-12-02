@@ -113,6 +113,7 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         turnIndex: 4,
         requestCount: 2,
         totalTokens: null,
+        missingUsageRequests: 2,
       },
       {
         conversationId: 45,
@@ -121,6 +122,16 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         turnIndex: 1,
         requestCount: 4,
         totalTokens: 0,
+        missingUsageRequests: 0,
+      },
+      {
+        conversationId: 52,
+        title: 'Partial',
+        lastAt: range.from,
+        turnIndex: 23,
+        requestCount: 571,
+        totalTokens: 132233469,
+        missingUsageRequests: 5,
       },
     ],
   });
@@ -151,8 +162,13 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
     );
     expect(ranking).toContain('href="/?c=12&amp;t=4">Review &lt;latest&gt;</a>');
     expect(ranking).toContain('href="/?c=45&amp;t=1">Known zero</a>');
-    expect(ranking).toContain('<td class="small muted">未知</td>');
-    expect(ranking).toContain('<td class="mono">0</td>');
+    expect(ranking).toContain('>未知</span>');
+    expect(ranking).toContain('2 条请求缺少用量。');
+    expect(ranking).toContain('至少 132.23M');
+    expect(ranking).toContain('已知合计 132,233,469 Token；5 条请求缺少用量。');
+    expect(ranking?.match(/role="tooltip"/g)).toHaveLength(2);
+    expect(ranking).toContain('popover="hint"');
+    expect(ranking).toContain('<span title="0">0</span>');
     expect(html).toContain('整个时段');
     expect(html).not.toContain('返回整个时段');
   } finally {
@@ -176,6 +192,7 @@ test('an empty day uses its own token order and does not render previous range r
         turnIndex: 4,
         requestCount: 2,
         totalTokens: 600,
+        missingUsageRequests: 0,
       },
     ],
   });

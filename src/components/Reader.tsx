@@ -7,6 +7,8 @@ import {
   count,
   dateTime,
   dateTimeRange,
+  exactTokens,
+  formatTokens,
   hitRate,
   partialChargeNote,
   searchOperationsSummary,
@@ -77,7 +79,8 @@ function ConversationMetadata({
           </span>
         )}
         <span>
-          输入 <b>{count(c.inputTokens)}</b> · 输出 <b>{count(c.outputTokens)}</b> tokens
+          输入 <b title={exactTokens(c.inputTokens)}>{formatTokens(c.inputTokens)}</b> · 输出{' '}
+          <b title={exactTokens(c.outputTokens)}>{formatTokens(c.outputTokens)}</b> tokens
         </span>
         {totalCost ? (
           <span className="cost" title="网关计费，非上游成本">
@@ -89,8 +92,12 @@ function ConversationMetadata({
         {totalCost && c.chargePartial && <span className="muted">{partialChargeNote}</span>}
         {(c.cacheReadTokens != null || c.cacheWriteTokens != null) && (
           <span>
-            缓存读取 <b>{count(c.cacheReadTokens ?? null)}</b> · 写入{' '}
-            <b>{count(c.cacheWriteTokens ?? null)}</b>
+            缓存读取{' '}
+            <b title={exactTokens(c.cacheReadTokens)}>{formatTokens(c.cacheReadTokens ?? null)}</b>{' '}
+            · 写入{' '}
+            <b title={exactTokens(c.cacheWriteTokens)}>
+              {formatTokens(c.cacheWriteTokens ?? null)}
+            </b>
             {rate && ` · 命中率 ${rate}`}
           </span>
         )}

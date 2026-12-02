@@ -1014,6 +1014,40 @@ label.activity-hour:hover .activity-hour-plot {
   visibility: visible;
 }
 
+.usage-hint-trigger {
+  display: inline-grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-inline-start: 0.35rem;
+  padding: 0;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font: 600 0.75rem / 1 var(--mono);
+  color: var(--muted);
+  cursor: help;
+}
+.usage-hint {
+  max-inline-size: 24rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+  font: 0.8rem / 1.5 var(--sans);
+  text-align: start;
+  white-space: normal;
+}
+@supports (position-area: block-start) {
+  .usage-hint {
+    inset: auto;
+    margin: 0;
+    position-area: block-start span-inline-start;
+    justify-self: end;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
 .facts {
   display: flex;
   flex-wrap: wrap;

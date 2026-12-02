@@ -35,8 +35,36 @@ export function count(n: number | null) {
   return n === null ? '未知' : n.toLocaleString();
 }
 
+function isTokenCount(n: number | null | undefined): n is number {
+  return n != null && Number.isSafeInteger(n) && n >= 0;
+}
+
+export function exactTokens(n: number | null | undefined): string | undefined {
+  return isTokenCount(n) ? String(n) : undefined;
+}
+
+/** Compact decimal token count, truncated to two fractional digits. */
+export function formatTokens(n: number | null): string {
+  if (!isTokenCount(n)) return '未知';
+  if (n <= 1000) return String(n);
+
+  // Integer arithmetic keeps the display at or below the exact token count.
+  const value = BigInt(n);
+  const [unit, suffix]: [bigint, string] =
+    value >= 1_000_000_000n
+      ? [1_000_000_000n, 'B']
+      : value >= 1_000_000n
+        ? [1_000_000n, 'M']
+        : [1000n, 'K'];
+  const whole = value / unit;
+  const hundredths = ((value % unit) * 100n) / unit;
+  if (hundredths === 0n) return `${whole}${suffix}`;
+  const fraction = hundredths.toString().padStart(2, '0').replace(/0$/, '');
+  return `${whole}.${fraction}${suffix}`;
+}
+
 export function tokens(input: number | null, output: number | null) {
-  return `${count(input)} → ${count(output)} tokens`;
+  return `${formatTokens(input)} → ${formatTokens(output)} tokens`;
 }
 
 export function duration(ms: number | null) {
@@ -91,11 +119,11 @@ export function hitRate(read: number | null | undefined, total: number | null | 
   return `${Math.round(share)}%`;
 }
 
-/** "缓存命中 142,000（95%）"; null when cache reads are unknown. */
+/** "缓存命中 142K（95%）"; null when cache reads are unknown. */
 export function cacheHit(read: number | null | undefined, total: number | null | undefined) {
-  if (read === null || read === undefined) return null;
+  if (!isTokenCount(read)) return null;
   const rate = hitRate(read, total);
-  return `缓存命中 ${read.toLocaleString()}${rate ? `（${rate}）` : ''}`;
+  return `缓存命中 ${formatTokens(read)}${rate ? `（${rate}）` : ''}`;
 }
 
 /** Middle ellipsis for long ids; the full value stays in title / copy. */

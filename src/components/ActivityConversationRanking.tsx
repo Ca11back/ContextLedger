@@ -1,9 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useId, useRef } from 'react';
-import type { ActivityOverviewSort } from '../activity-overview-contracts';
+import { useEffect, useId, useRef, useState } from 'react';
+import type {
+  ActivityOverviewConversation,
+  ActivityOverviewSort,
+} from '../activity-overview-contracts';
 import { overviewDayRange } from '../client/activity-overview';
-import { count, dateTime } from '../client/format';
+import { count, dateTime, formatTokens } from '../client/format';
 import {
   type ActivityRange,
   type ActivityScope,
@@ -11,6 +14,62 @@ import {
 } from '../client/queries';
 import { openAt } from '../client/search';
 import { ErrorState, Loading } from './Feedback';
+
+function UsageHint({ description }: { description: string }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!('interestForElement' in HTMLButtonElement.prototype)) void import('interestfor');
+  }, []);
+  return (
+    <>
+      <button
+        type="button"
+        className="usage-hint-trigger"
+        aria-label="Token 用量说明"
+        aria-expanded={open}
+        aria-describedby={id}
+        {...{ interestfor: id }}
+        popoverTarget={id}
+        popoverTargetAction="show"
+      >
+        ?
+      </button>
+      <span
+        id={id}
+        role="tooltip"
+        popover="hint"
+        className="usage-hint"
+        onBeforeToggle={(event) => {
+          if (event.newState === 'open' && event.currentTarget.popover === 'manual') {
+            event.currentTarget.popover = 'auto';
+          }
+        }}
+        onToggle={(event) => setOpen(event.newState === 'open')}
+      >
+        {description}
+      </span>
+    </>
+  );
+}
+
+function RankedUsage({ item }: { item: ActivityOverviewConversation }) {
+  const { totalTokens, missingUsageRequests } = item;
+  const partial = totalTokens !== null && missingUsageRequests > 0;
+  return (
+    <td className={totalTokens === null ? 'small muted' : 'mono'}>
+      <span title={totalTokens !== null && !partial ? count(totalTokens) : undefined}>
+        {partial ? '至少 ' : ''}
+        {formatTokens(totalTokens)}
+      </span>
+      {missingUsageRequests > 0 && (
+        <UsageHint
+          description={`${partial ? `已知合计 ${count(totalTokens)} Token；` : ''}${count(missingUsageRequests)} 条请求缺少用量。`}
+        />
+      )}
+    </td>
+  );
+}
 
 function SortHeading({
   label,
@@ -119,9 +178,7 @@ export function ActivityConversationRanking({
                     </time>
                   </td>
                   <td className="mono">{count(item.requestCount)}</td>
-                  <td className={item.totalTokens === null ? 'small muted' : 'mono'}>
-                    {count(item.totalTokens)}
-                  </td>
+                  <RankedUsage item={item} />
                 </tr>
               ))
             ) : (

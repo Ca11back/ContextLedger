@@ -8,7 +8,15 @@ import {
   RouterContextProvider,
 } from '@tanstack/react-router';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { cacheHit, charge, cost, hitRate, usd } from '../src/client/format';
+import {
+  cacheHit,
+  charge,
+  cost,
+  exactTokens,
+  formatTokens,
+  hitRate,
+  usd,
+} from '../src/client/format';
 import {
   conversationsQuery,
   createDashboardQueryClient,
@@ -525,6 +533,34 @@ test('fork spurs are links that keep the current filters', () => {
   expect(html).toContain('<a class="link" href="/?c=9&amp;user=alice">');
 });
 
+test('token counts truncate at two decimal places without crossing a unit boundary', () => {
+  const cases = [
+    [null, '未知'],
+    [-1, '未知'],
+    [1000.5, '未知'],
+    [0, '0'],
+    [999, '999'],
+    [1000, '1000'],
+    [1001, '1K'],
+    [1019, '1.01K'],
+    [1100, '1.1K'],
+    [1130, '1.13K'],
+    [999_999, '999.99K'],
+    [1_000_000, '1M'],
+    [1_239_999, '1.23M'],
+    [999_999_999, '999.99M'],
+    [1_000_000_000, '1B'],
+    [1_019_999_999, '1.01B'],
+    [9_007_199_249_999_999, '9007199.24B'],
+    [9_007_199_250_000_000, '9007199.25B'],
+    [Number.MAX_SAFE_INTEGER, '9007199.25B'],
+    [Number.MAX_SAFE_INTEGER + 1, '未知'],
+  ] as const;
+  for (const [value, expected] of cases) expect(formatTokens(value)).toBe(expected);
+  expect(exactTokens(Number.MAX_SAFE_INTEGER)).toBe('9007199254740991');
+  expect(exactTokens(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
+});
+
 test('cost and cache formatting never shows unknown values as zero', () => {
   expect(usd(0.12)).toBe('$0.12');
   expect(usd(0.5)).toBe('$0.50');
@@ -541,7 +577,7 @@ test('cost and cache formatting never shows unknown values as zero', () => {
   expect(cost(null, 0.5)).toBe('$0.50');
   expect(cost(0, 0)).toBe('$0.00 · 0 quota');
   expect(cost(null, undefined)).toBeNull();
-  expect(cacheHit(142000, 149000)).toBe('缓存命中 142,000（95%）');
+  expect(cacheHit(142000, 149000)).toBe('缓存命中 142K（95%）');
   expect(cacheHit(0, 1000)).toBe('缓存命中 0（0%）');
   expect(cacheHit(1, 1000)).toBe('缓存命中 1（<1%）');
   expect(cacheHit(5, null)).toBe('缓存命中 5');
@@ -557,7 +593,10 @@ test('turn details show cost and cache only when known', () => {
       charge: 12000,
       chargeUsd: 0.024,
       cacheReadTokens: 142000,
+      cacheWriteTokens: 1234,
       inputTotalTokens: 149000,
+      inputTokens: 1_235_999,
+      outputTokens: 1000,
     }),
     [reply],
   );
@@ -569,7 +608,10 @@ test('turn details show cost and cache only when known', () => {
   const usdOnly = renderTurnView(summaryOf({ charge: null, chargeUsd: 0.5 }), [reply]);
   expect(usdOnly).toContain('>$0.50</span>');
   expect(usdOnly).not.toContain('quota');
-  expect(known).toContain('缓存命中 142,000（95%）');
+  expect(known).toContain('<dd title="1235999 → 1000 tokens">1.23M → 1000 tokens</dd>');
+  expect(known).toContain('<span title="142000">缓存命中 142K（95%）</span>');
+  expect(known).toContain('<span title="1234"> · 写入 1.23K tokens</span>');
+  expect(known).toContain('<span title="149000"> · 总输入 149K tokens</span>');
   const unknown = renderTurnView(
     summaryOf({ charge: null, chargeUsd: null, cacheReadTokens: null, inputTotalTokens: null }),
     [reply],
@@ -694,14 +736,21 @@ test('conversation header totals cost, quota and cache with the gateway note', (
     charge: 30000,
     chargeUsd: 0.06,
     chargePartial: true,
-    cacheReadTokens: 900,
-    cacheWriteTokens: 100,
-    inputTotalTokens: 1000,
+    inputTokens: 1_999_999,
+    outputTokens: 1011,
+    cacheReadTokens: 9000,
+    cacheWriteTokens: 1234,
+    inputTotalTokens: 10_000,
   });
   expect(html).toContain('<b>$0.060 · 30,000 quota</b>');
   expect(html).not.toContain('至少');
   expect(html).toContain('<span class="muted">部分请求费用未知</span>');
-  expect(html).toContain('缓存读取 <b>900</b> · 写入 <b>100</b> · 命中率 90%');
+  expect(html).toContain(
+    '输入 <b title="1999999">1.99M</b> · 输出 <b title="1011">1.01K</b> tokens',
+  );
+  expect(html).toContain(
+    '缓存读取 <b title="9000">9K</b> · 写入 <b title="1234">1.23K</b> · 命中率 90%',
+  );
   expect(html).toContain('网关计费，非上游成本');
   const complete = renderHeader({ charge: 30000, chargeUsd: 0.06 });
   expect(complete).not.toContain('部分请求费用未知');
@@ -719,7 +768,7 @@ test('conversation header totals cost, quota and cache with the gateway note', (
   expect(unknown).not.toContain('$');
   expect(unknown).not.toContain('缓存读取');
   const noTotal = renderHeader({ cacheReadTokens: 0, cacheWriteTokens: null, inputTotalTokens: 0 });
-  expect(noTotal).toContain('缓存读取 <b>0</b> · 写入 <b>未知</b>');
+  expect(noTotal).toContain('缓存读取 <b title="0">0</b> · 写入 <b>未知</b>');
   expect(noTotal).not.toContain('命中率');
 });
 
@@ -852,7 +901,12 @@ test('request rows summarise searches and flag recorded failures', () => {
       searchRow,
       requestRow({ recordId: 50, requestId: 'req-cut', truncated: true }),
       requestRow({ recordId: 51, requestId: 'req-error', failed: true }),
-      requestRow({ recordId: 52, requestId: 'req-plain' }),
+      requestRow({
+        recordId: 52,
+        requestId: 'req-plain',
+        inputTokens: 1201,
+        outputTokens: 0,
+      }),
     ],
     cursor: null,
   });
@@ -867,6 +921,7 @@ test('request rows summarise searches and flag recorded failures', () => {
     expect(html).toContain('联网搜索</span> 搜索「&lt;b&gt;bun sqlite&lt;/b&gt; wal」 等 3 项');
     expect(html).toContain('7 条结果');
     expect(html).toContain('会话 #5 的请求步骤 12 使用');
+    expect(html).toContain('<span title="1201 → 0">1.2K → 0</span>');
     expect(html).not.toContain('>完整</span>');
     expect(html).toContain('>请求失败</button>');
     expect(html).toContain('>请求失败</span>');

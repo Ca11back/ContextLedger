@@ -147,22 +147,23 @@ function overviewConversations(
 ): ActivityOverviewConversations {
   const recentOrder = 'lastAt DESC, requestId DESC';
   const order = sort === 'tokens' ? `totalTokens DESC NULLS LAST, ${recentOrder}` : recentOrder;
-  // Aggregate and locate the latest step from one scoped scan. TOTAL avoids integer overflow.
+  // Summing as REAL avoids SQLite integer overflow. Safe integer totals remain exact.
   const items = store.db
     .query<ActivityOverviewConversation, Args>(
       `WITH matching AS (
         SELECT conversation_id AS conversationId, id AS requestId,
           received_at AS lastAt, turn_index AS turnIndex,
+          input_total_tokens AS inputTokens,
           CASE WHEN output_tokens BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
             AND output_tokens=CAST(output_tokens AS INTEGER)
-            THEN input_total_tokens+output_tokens END AS tokens
+            THEN output_tokens END AS outputTokens
         FROM ${REQUESTS_IN_RANGE}
         WHERE ${where} AND conversation_id IS NOT NULL AND turn_index IS NOT NULL
       ), ranked AS (
         SELECT conversationId, requestId, lastAt, turnIndex, COUNT(*) OVER own AS requestCount,
-          CASE WHEN COUNT(tokens) OVER own=COUNT(*) OVER own
-            AND TOTAL(tokens) OVER own<=${Number.MAX_SAFE_INTEGER}
-            THEN TOTAL(tokens) OVER own END AS totalTokens,
+          COUNT(*) OVER own - COUNT(inputTokens + outputTokens) OVER own AS missingUsageRequests,
+          SUM(CAST(COALESCE(inputTokens + outputTokens, inputTokens, outputTokens) AS REAL))
+            OVER own AS knownTokens,
           ROW_NUMBER() OVER own AS position
         FROM matching
         WINDOW own AS (
@@ -170,10 +171,11 @@ function overviewConversations(
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         )
       ), leaders AS (
-        SELECT conversationId, requestId, lastAt, turnIndex, requestCount, totalTokens
+        SELECT conversationId, requestId, lastAt, turnIndex, requestCount, missingUsageRequests,
+          CASE WHEN knownTokens<=${Number.MAX_SAFE_INTEGER} THEN knownTokens END AS totalTokens
         FROM ranked WHERE position=1 ORDER BY ${order} LIMIT ?
       )
-      SELECT conversationId, title, lastAt, turnIndex, requestCount, totalTokens
+      SELECT conversationId, title, lastAt, turnIndex, requestCount, missingUsageRequests, totalTokens
       FROM leaders JOIN conversations ON conversations.id=conversationId ORDER BY ${order}`,
     )
     .all(...args, CONVERSATION_LIMIT);

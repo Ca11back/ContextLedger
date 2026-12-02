@@ -1,6 +1,15 @@
 import { Link } from '@tanstack/react-router';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { cacheHit, clock, cost, count, dateTime, duration, tokens } from '../client/format';
+import {
+  cacheHit,
+  clock,
+  cost,
+  dateTime,
+  duration,
+  exactTokens,
+  formatTokens,
+  tokens,
+} from '../client/format';
 import { scrollToReaderItem } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
 import type { TurnView } from '../client/transcript';
@@ -52,7 +61,11 @@ function TurnDetails({ turn, anchored }: { turn: TurnSummary; anchored: boolean 
         <dt>收录时间</dt>
         <dd>{dateTime(turn.receivedAt)}</dd>
         <dt>输入 / 输出</dt>
-        <dd>{tokens(turn.inputTokens, turn.outputTokens)}</dd>
+        <dd
+          title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
+        >
+          {tokens(turn.inputTokens, turn.outputTokens)}
+        </dd>
         <dt>耗时</dt>
         <dd>{duration(turn.durationMs)}</dd>
         {turnCost && (
@@ -69,9 +82,19 @@ function TurnDetails({ turn, anchored }: { turn: TurnSummary; anchored: boolean 
           <>
             <dt>输入缓存</dt>
             <dd>
-              {turnCache}
-              {turn.cacheWriteTokens != null && ` · 写入 ${count(turn.cacheWriteTokens)} tokens`}
-              {turn.inputTotalTokens != null && ` · 总输入 ${count(turn.inputTotalTokens)} tokens`}
+              <span title={exactTokens(turn.cacheReadTokens)}>{turnCache}</span>
+              {turn.cacheWriteTokens != null && (
+                <span title={exactTokens(turn.cacheWriteTokens)}>
+                  {' · 写入 '}
+                  {formatTokens(turn.cacheWriteTokens)} tokens
+                </span>
+              )}
+              {turn.inputTotalTokens != null && (
+                <span title={exactTokens(turn.inputTotalTokens)}>
+                  {' · 总输入 '}
+                  {formatTokens(turn.inputTotalTokens)} tokens
+                </span>
+              )}
             </dd>
           </>
         )}
