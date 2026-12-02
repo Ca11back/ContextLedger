@@ -1,7 +1,9 @@
 import { infiniteQueryOptions, QueryClient, queryOptions } from '@tanstack/react-query';
 import type {
+  ActivityOverviewConversations,
   ActivityOverviewHeatmap,
   ActivityOverviewKeys,
+  ActivityOverviewSort,
   ActivityOverviewUser,
   ActivityOverviewUsers,
 } from '../activity-overview-contracts';
@@ -149,11 +151,11 @@ export function conversationActivityTurnsQuery(
 export const activityOverviewQueryKey = ['activity-overview'] as const;
 
 type ActivityUser = Pick<ActivityOverviewUser, 'source' | 'userId'>;
-type ActivityScope = ActivityUser & { tokenId?: string | null };
+export type ActivityScope = ActivityUser & { tokenId?: string | null };
 
 function overviewParams(
   range: ActivityRange,
-  view: 'users' | 'keys' | 'heatmap',
+  view: 'users' | 'keys' | 'heatmap' | 'conversations',
   scope?: ActivityScope,
 ) {
   const params = activityParams(range);
@@ -195,6 +197,20 @@ export function activityOverviewHeatmapQuery(range: ActivityRange, scope: Activi
   return queryOptions({
     queryKey: [...activityOverviewQueryKey, params.toString()],
     queryFn: ({ signal }) => readJson<ActivityOverviewHeatmap>(`/api/activity?${params}`, signal),
+  });
+}
+
+export function activityOverviewConversationsQuery(
+  range: ActivityRange,
+  scope: ActivityScope,
+  sort: ActivityOverviewSort,
+) {
+  const params = overviewParams(range, 'conversations', scope);
+  params.set('sort', sort);
+  return queryOptions({
+    queryKey: [...activityOverviewQueryKey, params.toString()],
+    queryFn: ({ signal }) =>
+      readJson<ActivityOverviewConversations>(`/api/activity?${params}`, signal),
   });
 }
 

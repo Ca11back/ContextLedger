@@ -22,3 +22,18 @@ export interface ActivityOverviewKeys {
 }
 
 export type ActivityOverviewHeatmap = ConversationActivity;
+
+export type ActivityOverviewSort = 'recent' | 'tokens';
+
+export interface ActivityOverviewConversation {
+  conversationId: number;
+  title: string;
+  lastAt: number;
+  turnIndex: number;
+  requestCount: number;
+  totalTokens: number | null;
+}
+
+export interface ActivityOverviewConversations {
+  items: ActivityOverviewConversation[];
+}

@@ -944,6 +944,72 @@ label.activity-hour:hover .activity-hour-plot {
 .overview-activity .activity-weekday-table th:where(:first-child, :last-child) {
   inline-size: 48px;
 }
+.overview-ranking-scope {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+.overview-ranking-scroll {
+  overflow-x: auto;
+  margin-block-start: 5px;
+}
+.overview-ranking {
+  inline-size: 100%;
+  min-inline-size: 32rem;
+  border-collapse: collapse;
+  text-align: start;
+}
+.overview-ranking :where(th, td) {
+  border-block-end: 1px solid var(--rule);
+  padding: 6px 10px;
+  text-align: end;
+}
+.overview-ranking :where(th:first-child, td:first-child) {
+  text-align: start;
+}
+.overview-ranking :where(tbody tr:last-child > *) {
+  border-block-end: 0;
+}
+.overview-ranking :where(tbody th) {
+  inline-size: 100%;
+  min-inline-size: 14rem;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.overview-ranking :where(tbody td) {
+  white-space: nowrap;
+}
+.overview-ranking :where(thead th) {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.overview-ranking :where(thead th:has(> button)) {
+  padding: 0;
+}
+.overview-ranking :where(thead button) {
+  inline-size: 100%;
+  min-block-size: 28px;
+  padding-inline: 10px;
+  border-radius: 5px;
+  text-align: end;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.overview-ranking :where(thead button span) {
+  visibility: hidden;
+}
+.overview-ranking :where(thead button:hover) {
+  background: var(--paper);
+}
+.overview-ranking :where([aria-sort] button) {
+  color: var(--lineage-ink);
+  background: var(--lineage-soft);
+}
+.overview-ranking :where([aria-sort] button span) {
+  visibility: visible;
+}
 
 .facts {
   display: flex;

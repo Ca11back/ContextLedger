@@ -1,6 +1,9 @@
 import type {
+  ActivityOverviewConversation,
+  ActivityOverviewConversations,
   ActivityOverviewHeatmap,
   ActivityOverviewKeys,
+  ActivityOverviewSort,
   ActivityOverviewUsers,
 } from '../activity-overview-contracts';
 import { activityDays, activityRange } from './activity-time';
@@ -8,9 +11,11 @@ import { hash } from './codec';
 import { adminHttp } from './http';
 import { identityId } from './identity';
 import { bad, boundedJson, decode, numbers, page } from './read-api';
+import { safeEnd } from './record-view';
 import type { Ledger } from './storage';
 
 const PAGE_SIZE = 50;
+const CONVERSATION_LIMIT = 5;
 const DATE_RANGE = 'received_at BETWEEN ? AND ?';
 const USER_MATCH = 'source=? AND user_id IS ?';
 const REQUESTS_IN_RANGE = 'requests INDEXED BY requests_time';
@@ -18,11 +23,12 @@ type Args = (number | string | null)[];
 
 function overviewView(params: URLSearchParams) {
   const view = params.get('view');
-  if (view !== 'users' && view !== 'keys' && view !== 'heatmap') bad();
+  if (view !== 'users' && view !== 'keys' && view !== 'heatmap' && view !== 'conversations') bad();
   const allowed = ['view', 'from', 'to', 'zone'];
-  if (view !== 'heatmap') allowed.push('cursor');
+  if (view === 'users' || view === 'keys') allowed.push('cursor');
   if (view !== 'users') allowed.push('source', 'userId');
-  if (view === 'heatmap') allowed.push('tokenId');
+  if (view === 'heatmap' || view === 'conversations') allowed.push('tokenId');
+  if (view === 'conversations') allowed.push('sort');
   for (const key of params.keys()) {
     if (!allowed.includes(key) || params.getAll(key).length !== 1) bad();
   }
@@ -133,6 +139,49 @@ function overviewHeatmap(
   return activityDays(clock, rows.iterate(...args));
 }
 
+function overviewConversations(
+  store: Ledger,
+  where: string,
+  args: Args,
+  sort: ActivityOverviewSort,
+): ActivityOverviewConversations {
+  const recentOrder = 'lastAt DESC, requestId DESC';
+  const order = sort === 'tokens' ? `totalTokens DESC NULLS LAST, ${recentOrder}` : recentOrder;
+  // Aggregate and locate the latest step from one scoped scan. TOTAL avoids integer overflow.
+  const items = store.db
+    .query<ActivityOverviewConversation, Args>(
+      `WITH matching AS (
+        SELECT conversation_id AS conversationId, id AS requestId,
+          received_at AS lastAt, turn_index AS turnIndex,
+          CASE WHEN output_tokens BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+            AND output_tokens=CAST(output_tokens AS INTEGER)
+            THEN input_total_tokens+output_tokens END AS tokens
+        FROM ${REQUESTS_IN_RANGE}
+        WHERE ${where} AND conversation_id IS NOT NULL AND turn_index IS NOT NULL
+      ), ranked AS (
+        SELECT conversationId, requestId, lastAt, turnIndex, COUNT(*) OVER own AS requestCount,
+          CASE WHEN COUNT(tokens) OVER own=COUNT(*) OVER own
+            AND TOTAL(tokens) OVER own<=${Number.MAX_SAFE_INTEGER}
+            THEN TOTAL(tokens) OVER own END AS totalTokens,
+          ROW_NUMBER() OVER own AS position
+        FROM matching
+        WINDOW own AS (
+          PARTITION BY conversationId ORDER BY lastAt DESC, requestId DESC
+          ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        )
+      ), leaders AS (
+        SELECT conversationId, requestId, lastAt, turnIndex, requestCount, totalTokens
+        FROM ranked WHERE position=1 ORDER BY ${order} LIMIT ?
+      )
+      SELECT conversationId, title, lastAt, turnIndex, requestCount, totalTokens
+      FROM leaders JOIN conversations ON conversations.id=conversationId ORDER BY ${order}`,
+    )
+    .all(...args, CONVERSATION_LIMIT);
+  return {
+    items: items.map((item) => ({ ...item, title: item.title.slice(0, safeEnd(item.title, 120)) })),
+  };
+}
+
 function activityOverview(store: Ledger, params: URLSearchParams) {
   const view = overviewView(params);
   const { from, to, zone, clock } = activityRange(params);
@@ -150,6 +199,11 @@ function activityOverview(store: Ledger, params: URLSearchParams) {
   if (params.has('tokenId')) {
     where += ' AND token_id IS ?';
     args.push(gatewayId(params.get('tokenId')));
+  }
+  if (view === 'conversations') {
+    const sort = params.get('sort') ?? 'recent';
+    if (sort !== 'recent' && sort !== 'tokens') bad();
+    return overviewConversations(store, where, args, sort);
   }
   return overviewHeatmap(store, where, args, clock);
 }

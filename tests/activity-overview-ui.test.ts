@@ -2,15 +2,18 @@ import { expect, test } from 'bun:test';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { overviewDates } from '../src/client/activity-overview';
+import { overviewDates, overviewDayRange } from '../src/client/activity-overview';
 import { calendarDate, recentDays } from '../src/client/dates';
 import {
+  activityOverviewConversationsQuery,
   activityOverviewHeatmapQuery,
   activityOverviewKeysQuery,
   activityOverviewUsersQuery,
   createDashboardQueryClient,
 } from '../src/client/queries';
+import { ActivityConversationRanking } from '../src/components/ActivityConversationRanking';
 import { ActivityOverview } from '../src/components/ActivityOverview';
+import { WithRouter } from './support/router';
 
 test('overview dates include both complete local days and enforce a 92-calendar-day limit', () => {
   expect(overviewDates('2026-03-07', '2026-03-09')).toEqual({
@@ -26,19 +29,55 @@ test('overview dates include both complete local days and enforce a 92-calendar-
   expect(overviewDates('10000-01-01', '10000-01-01')).toBeNull();
 });
 
-test('activity selectors and heatmap share the stable identity and date scope', () => {
+test('single-day ranking uses browser-local day bounds and clips to the selected range', () => {
+  const previousZone = process.env.TZ;
+  const zone = 'America/New_York';
+  process.env.TZ = zone;
+  try {
+    const range = { from: Date.UTC(2026, 2, 7), to: Date.UTC(2026, 10, 3), zone };
+    expect(overviewDayRange(range, '2026-03-08')).toEqual({
+      from: Date.UTC(2026, 2, 8, 5),
+      to: Date.UTC(2026, 2, 9, 4) - 1,
+      zone,
+    });
+    expect(overviewDayRange(range, '2026-11-01')).toEqual({
+      from: Date.UTC(2026, 10, 1, 4),
+      to: Date.UTC(2026, 10, 2, 5) - 1,
+      zone,
+    });
+    const clipped = { from: Date.UTC(2026, 2, 8, 10), to: Date.UTC(2026, 2, 8, 12), zone };
+    expect(overviewDayRange(clipped, '2026-03-08')).toEqual(clipped);
+    expect(overviewDayRange(clipped, '2026-03-09')).toBeNull();
+    expect(overviewDayRange(clipped, '2026-02-30')).toBeNull();
+  } finally {
+    if (previousZone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousZone;
+  }
+});
+
+test('activity selectors, heatmap and ranking share the stable identity and date scope', () => {
   const range = { from: 40, to: 100, zone: 'Asia/Shanghai' };
   const user = { source: 'gateway-a', userId: '7' };
   const all = new URLSearchParams(activityOverviewHeatmapQuery(range, user).queryKey[1]);
   const scope = { ...user, tokenId: null };
   const keys = new URLSearchParams(activityOverviewKeysQuery(range, user).queryKey[1]);
   const heatmap = new URLSearchParams(activityOverviewHeatmapQuery(range, scope).queryKey[1]);
+  const allRecent = activityOverviewConversationsQuery(range, user, 'recent').queryKey;
+  const nullRecent = activityOverviewConversationsQuery(range, scope, 'recent').queryKey;
+  const nullTokens = activityOverviewConversationsQuery(range, scope, 'tokens').queryKey;
+  const conversations = new URLSearchParams(nullTokens[1]);
   for (const selector of ['from', 'to', 'zone', 'source', 'userId']) {
     expect(keys.get(selector)).toBe(all.get(selector));
     expect(heatmap.get(selector)).toBe(all.get(selector));
+    expect(conversations.get(selector)).toBe(all.get(selector));
   }
   expect(all.has('tokenId')).toBe(false);
   expect(heatmap.get('tokenId')).toBe('');
+  expect(conversations.get('tokenId')).toBe('');
+  expect(conversations.get('view')).toBe('conversations');
+  expect(conversations.get('sort')).toBe('tokens');
+  expect(allRecent).not.toEqual(nullRecent);
+  expect(nullTokens).not.toEqual(nullRecent);
   expect(activityOverviewKeysQuery(range, undefined).enabled).toBe(false);
 });
 
@@ -65,9 +104,33 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
       { date: latest, hours: values(2) },
     ],
   });
+  client.setQueryData(activityOverviewConversationsQuery(range, user, 'recent').queryKey, {
+    items: [
+      {
+        conversationId: 12,
+        title: 'Review <latest>',
+        lastAt: recentDays(2).from,
+        turnIndex: 4,
+        requestCount: 2,
+        totalTokens: null,
+      },
+      {
+        conversationId: 45,
+        title: 'Known zero',
+        lastAt: range.from,
+        turnIndex: 1,
+        requestCount: 4,
+        totalTokens: 0,
+      },
+    ],
+  });
   try {
     const html = renderToStaticMarkup(
-      createElement(QueryClientProvider, { client }, createElement(ActivityOverview)),
+      createElement(
+        WithRouter,
+        null,
+        createElement(QueryClientProvider, { client }, createElement(ActivityOverview)),
+      ),
     );
     expect(html.match(/type="radio"/g)).toHaveLength(30);
     expect(html).toContain(`aria-label="${empty} · 0 条请求"`);
@@ -81,6 +144,71 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
       '<details class="activity-weekdays"><summary>按星期和小时查看</summary>',
     );
     expect(html).toContain('本时段共 6 条请求');
+    const ranking = html.match(/<table class="overview-ranking">([\s\S]*?)<\/table>/)?.[1];
+    expect(ranking?.match(/aria-sort="descending"/g)).toHaveLength(1);
+    expect(ranking).toContain(
+      'aria-sort="descending"><button type="button" aria-description="可排序">最近活跃',
+    );
+    expect(ranking).toContain('href="/?c=12&amp;t=4">Review &lt;latest&gt;</a>');
+    expect(ranking).toContain('href="/?c=45&amp;t=1">Known zero</a>');
+    expect(ranking).toContain('<td class="small muted">未知</td>');
+    expect(ranking).toContain('<td class="mono">0</td>');
+    expect(html).toContain('整个时段');
+    expect(html).not.toContain('返回整个时段');
+  } finally {
+    client.clear();
+  }
+});
+
+test('an empty day uses its own token order and does not render previous range results', () => {
+  const client = createDashboardQueryClient();
+  const range = { ...recentDays(30), zone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  const scope = { source: 'demo-gateway', userId: '7' };
+  const date = calendarDate(range.to);
+  const day = overviewDayRange(range, date);
+  if (!day) throw new Error('Expected the selected date to be inside the range');
+  client.setQueryData(activityOverviewConversationsQuery(range, scope, 'tokens').queryKey, {
+    items: [
+      {
+        conversationId: 12,
+        title: 'Outside selected day',
+        lastAt: range.from,
+        turnIndex: 4,
+        requestCount: 2,
+        totalTokens: 600,
+      },
+    ],
+  });
+  client.setQueryData(activityOverviewConversationsQuery(day, scope, 'tokens').queryKey, {
+    items: [],
+  });
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        WithRouter,
+        null,
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(ActivityConversationRanking, {
+            range,
+            date,
+            scope,
+            sort: 'tokens',
+            setSort: () => {},
+            clearDate: () => {},
+          }),
+        ),
+      ),
+    );
+    expect(html).toContain(date);
+    expect(html).toContain('返回整个时段');
+    expect(html).toContain('当前筛选下没有会话。');
+    expect(html).not.toContain('Outside selected day');
+    expect(html.match(/aria-sort="descending"/g)).toHaveLength(1);
+    expect(html).toContain(
+      'aria-sort="descending"><button type="button" aria-description="可排序">Token 用量',
+    );
   } finally {
     client.clear();
   }

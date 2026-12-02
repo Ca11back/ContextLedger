@@ -3,13 +3,19 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
+  ActivityOverviewConversations,
   ActivityOverviewHeatmap,
   ActivityOverviewKeys,
   ActivityOverviewUsers,
 } from '../src/activity-overview-contracts';
-import type { Envelope } from '../src/contracts';
-import { API_RESPONSE_MAX_BYTES, MAX_ACTIVITY_TIMESTAMP } from '../src/conversation-contracts';
+import type { Envelope, JsonObject } from '../src/contracts';
+import {
+  API_RESPONSE_MAX_BYTES,
+  type InteractionList,
+  MAX_ACTIVITY_TIMESTAMP,
+} from '../src/conversation-contracts';
 import { activityOverviewHttp } from '../src/server/activity-overview';
+import { conversationHttp } from '../src/server/conversation-api';
 import { Ledger } from '../src/server/storage';
 
 const fixtures: { store: Ledger; directory: string }[] = [];
@@ -43,6 +49,9 @@ interface RequestOptions {
   username?: string;
   tokenId?: string | null;
   keyName?: string;
+  thread?: string;
+  question?: string;
+  usage?: JsonObject;
   format?: string;
 }
 
@@ -55,9 +64,14 @@ async function insert(
     username = 'Same name',
     tokenId = '20',
     keyName = 'Same Key',
-    format = 'openai',
+    thread,
+    question = 'question',
+    usage,
+    format = thread ? 'openai_responses' : 'openai',
   }: RequestOptions = {},
 ) {
+  const message = { role: 'user', content: question };
+  const receivedAt = Date.parse(iso);
   const envelope: Envelope = {
     version: 1,
     upload_id: crypto.randomUUID(),
@@ -67,17 +81,50 @@ async function insert(
       requestId: crypto.randomUUID(),
       user: { id: userId, username },
       token: { id: tokenId, name: keyName, key: 'raw-gateway-key-must-not-appear' },
-      request: { body: { messages: [{ role: 'user', content: 'question' }] } },
+      usage,
+      request: {
+        body: thread
+          ? {
+              input: [message],
+              client_metadata: {
+                'x-codex-turn-metadata': JSON.stringify({
+                  thread_id: thread,
+                  turn_id: crypto.randomUUID(),
+                }),
+              },
+            }
+          : { messages: [message] },
+      },
       response: {
         status: 200,
-        body: {
-          choices: [{ message: { role: 'assistant', content: 'answer' }, finish_reason: 'stop' }],
-        },
+        body: thread
+          ? {
+              id: crypto.randomUUID(),
+              status: 'completed',
+              output: [{ role: 'assistant', type: 'message', content: 'answer' }],
+            }
+          : {
+              choices: [
+                { message: { role: 'assistant', content: 'answer' }, finish_reason: 'stop' },
+              ],
+            },
       },
     },
   };
   store.config.source = source;
-  await store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt: Date.parse(iso) });
+  const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt });
+  const row = store.db
+    .query<{ conversationId: number | null; turnIndex: number | null }, [number]>(
+      'SELECT conversation_id AS conversationId,turn_index AS turnIndex FROM requests WHERE id=?',
+    )
+    .get(id)!;
+  return { ...row, receivedAt };
+}
+
+async function insertConversation(store: Ledger, iso: string, options?: RequestOptions) {
+  const { conversationId, turnIndex, receivedAt } = await insert(store, iso, options);
+  if (conversationId === null || turnIndex === null) throw new Error('Expected a request step');
+  return { conversationId, turnIndex, receivedAt };
 }
 
 const range = {
@@ -86,16 +133,20 @@ const range = {
   zone: 'America/New_York',
 };
 const user = { source: 'primary', userId: '10' };
+const adminHeaders = {
+  authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
+};
 
-function activity(store: Ledger, params: Record<string, string>, authenticated = true) {
-  const headers = authenticated
-    ? {
-        authorization: `Basic ${Buffer.from(`${store.config.adminUser}:${store.config.adminPassword}`).toString('base64')}`,
-      }
-    : undefined;
+function activity(
+  store: Ledger,
+  params: Record<string, string> | URLSearchParams,
+  authenticated = true,
+) {
+  const query =
+    params instanceof URLSearchParams ? params : new URLSearchParams({ ...range, ...params });
   return activityOverviewHttp(
-    new Request(`http://local/api/activity?${new URLSearchParams({ ...range, ...params })}`, {
-      headers,
+    new Request(`http://local/api/activity?${query}`, {
+      headers: authenticated ? adminHeaders : undefined,
     }),
     store,
   );
@@ -237,7 +288,7 @@ test('overview selector pages stay within the JSON budget and retain exact posit
 
 test('overview authenticates all views and rejects invalid filters', async () => {
   const store = fixture();
-  for (const view of ['users', 'keys', 'heatmap']) {
+  for (const view of ['users', 'keys', 'heatmap', 'conversations']) {
     const response = activity(store, { view }, false);
     expect(response.status).toBe(401);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -261,7 +312,16 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     { view: 'heatmap', ...user, weekday: '0' },
     { view: 'heatmap', ...user, hour: '9' },
     { view: 'heatmap', ...user, limit: '2' },
+    { view: 'heatmap', ...user, sort: 'recent' },
     { view: 'requests', ...user, weekday: '0', hour: '9' },
+    { view: 'conversations', userId: '10' },
+    { view: 'conversations', source: 'primary' },
+    { view: 'conversations', ...user, userId: ' ' },
+    { view: 'conversations', ...user, tokenId: ' ' },
+    { view: 'conversations', ...user, sort: 'cost' },
+    { view: 'conversations', ...user, sort: '' },
+    { view: 'conversations', ...user, cursor: 'invalid' },
+    { view: 'conversations', ...user, limit: '1' },
     {
       view: 'heatmap',
       ...user,
@@ -274,6 +334,14 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     expect(response.status).toBe(400);
     expect(response.headers.get('cache-control')).toBe('no-store');
   }
+  const duplicateSort = new URLSearchParams({
+    ...range,
+    view: 'conversations',
+    ...user,
+    sort: 'recent',
+  });
+  duplicateSort.append('sort', 'tokens');
+  expect(activity(store, duplicateSort).status).toBe(400);
   const empty = await boundedResponse<ActivityOverviewHeatmap>(
     activity(store, {
       view: 'heatmap',
@@ -283,4 +351,185 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     }),
   );
   expect(empty).toEqual({ days: [] });
+});
+
+test('conversation rankings apply inclusive receipt bounds, identity and Key filters and locate the latest match', async () => {
+  const store = fixture();
+  const first = '2026-11-01T04:00:00.000Z';
+  const last = '2026-11-02T04:59:59.999Z';
+  const usage = { promptTokens: 2, completionTokens: 3 };
+  const root = await insertConversation(store, '2026-11-01T03:59:59.999Z', {
+    thread: 'main',
+    question: 'Conversation title',
+    usage,
+  });
+  await insert(store, first, {
+    thread: 'main',
+    usage: { ...usage, inputTokensTotal: 20 },
+  });
+  await insert(store, '2026-11-01T05:15:00.000Z', { thread: 'main', usage });
+  await insert(store, '2026-11-01T06:15:00.000Z', { thread: 'main', usage });
+  await insert(store, last, { thread: 'main', usage });
+  const anchor = await insertConversation(store, last, { thread: 'main', usage });
+  await insert(store, '2026-11-01T08:00:00.000Z', { thread: 'main', usage });
+  const after = await insertConversation(store, '2026-11-02T05:00:00.000Z', { thread: 'main' });
+  const otherKey = await insertConversation(store, last, { thread: 'main', tokenId: '21', usage });
+  const otherUser = await insertConversation(store, last, { thread: 'main', userId: '11', usage });
+  const otherSource = await insertConversation(store, last, {
+    thread: 'main',
+    source: 'secondary',
+    usage,
+  });
+  const unknownUser = await insertConversation(store, last, { userId: null, usage });
+  const unknownKey = await insertConversation(store, last, { tokenId: null, usage });
+  const standalone = await insert(store, last, { tokenId: null, format: 'image', usage });
+  expect(standalone).toMatchObject({ conversationId: null, turnIndex: null });
+  store.restore = () => {
+    throw new Error('rankings must only read indexed request metadata');
+  };
+  const date = { from: String(Date.parse(first)), to: String(Date.parse(last)) };
+  const get = (scope: Record<string, string> = {}) =>
+    boundedResponse<ActivityOverviewConversations>(
+      activity(store, { view: 'conversations', ...user, ...date, ...scope }),
+    );
+  const keyScoped = await get({ tokenId: '20' });
+  expect(keyScoped).toEqual({
+    items: [
+      {
+        conversationId: root.conversationId,
+        title: 'Conversation title',
+        lastAt: anchor.receivedAt,
+        turnIndex: anchor.turnIndex,
+        requestCount: 6,
+        totalTokens: 48,
+      },
+    ],
+  });
+  const reading = keyScoped.items[0]!;
+  const interactions = await boundedResponse<InteractionList>(
+    conversationHttp(
+      new Request(
+        `http://local/api/conversations/${reading.conversationId}/interactions?anchor=${reading.turnIndex}`,
+        { headers: adminHeaders },
+      ),
+      store,
+      'interactions',
+      String(reading.conversationId),
+    ),
+  );
+  expect(interactions.anchor?.turnIndex).toBe(anchor.turnIndex);
+  expect((await get()).items.map(({ conversationId }) => conversationId)).toEqual([
+    unknownKey.conversationId,
+    otherKey.conversationId,
+    root.conversationId,
+  ]);
+  expect((await get({ userId: '11' })).items[0]?.conversationId).toBe(otherUser.conversationId);
+  expect((await get({ source: 'secondary' })).items[0]?.conversationId).toBe(
+    otherSource.conversationId,
+  );
+  expect((await get({ userId: '' })).items.map(({ conversationId }) => conversationId)).toEqual([
+    unknownUser.conversationId,
+  ]);
+  expect((await get({ tokenId: '' })).items.map(({ conversationId }) => conversationId)).toEqual([
+    unknownKey.conversationId,
+  ]);
+  expect(await get({ tokenId: 'invalid' })).toEqual({ items: [] });
+  expect(
+    await boundedResponse<ActivityOverviewHeatmap>(
+      activity(store, { view: 'heatmap', ...user, ...date, tokenId: '' }),
+    ),
+  ).toEqual({ days: [activityDay('2026-11-01', [23, 2])] });
+  const full = await get({ from: range.from, to: range.to, tokenId: '20' });
+  expect(full.items).toEqual([
+    {
+      ...reading,
+      lastAt: after.receivedAt,
+      turnIndex: after.turnIndex,
+      requestCount: 8,
+      totalTokens: null,
+    },
+  ]);
+});
+
+test('conversation rankings cap results and titles and keep known zero ahead of unknown token totals', async () => {
+  const store = fixture();
+  const date = '2026-11-01T05:15:00.000Z';
+  const known = { promptTokens: 5, completionTokens: 5 };
+  const oldest = await insert(store, date, { thread: 'known-older', usage: known });
+  const title = '"'.repeat(119);
+  const newer = await insert(store, date, { thread: 'known-newer', usage: known });
+  store.db
+    .query('UPDATE conversations SET title=? WHERE id=?')
+    .run(`${title}🧪${'x'.repeat(100_000)}`, newer.conversationId);
+  const zero = await insert(store, date, { usage: { promptTokens: 0, completionTokens: 0 } });
+  const missingInput = await insert(store, date, { usage: { completionTokens: 1_000 } });
+  const missingOutput = await insert(store, date, { usage: { promptTokens: 1_000 } });
+  const invalidOutput = await insert(store, date, {
+    usage: { promptTokens: 2_000, completionTokens: -1 },
+  });
+  const empty = await insert(store, date);
+  const get = (sort?: string) =>
+    boundedResponse<ActivityOverviewConversations>(
+      activity(store, { view: 'conversations', ...user, ...(sort ? { sort } : {}) }),
+    );
+  const recent = await get();
+  expect(await get('recent')).toEqual(recent);
+  expect(
+    recent.items.map(({ conversationId, totalTokens }) => [conversationId, totalTokens]),
+  ).toEqual(
+    [empty, invalidOutput, missingOutput, missingInput, zero].map(({ conversationId }, index) => [
+      conversationId,
+      index === 4 ? 0 : null,
+    ]),
+  );
+  const byTokens = await get('tokens');
+  expect(
+    byTokens.items.map(({ conversationId, totalTokens }) => [conversationId, totalTokens]),
+  ).toEqual([
+    [newer.conversationId, 10],
+    [oldest.conversationId, 10],
+    [zero.conversationId, 0],
+    [empty.conversationId, null],
+    [invalidOutput.conversationId, null],
+  ]);
+  expect(byTokens.items[0]?.title).toBe(title);
+});
+
+test('conversation rankings keep safely representable token sums and mark larger totals unknown', async () => {
+  const store = fixture();
+  const date = '2026-11-01T05:15:00.000Z';
+  const max = Number.MAX_SAFE_INTEGER;
+  const boundary = await insertConversation(store, date, {
+    thread: 'safe-boundary',
+    usage: { inputTokensTotal: max - 1, completionTokens: 0 },
+  });
+  await insert(store, date, {
+    thread: 'safe-boundary',
+    usage: { inputTokensTotal: 0, completionTokens: 1 },
+  });
+  const cumulativeOverflow = await insertConversation(store, date, {
+    thread: 'cumulative-overflow',
+    usage: { inputTokensTotal: max - 1, completionTokens: 0 },
+  });
+  await insert(store, date, {
+    thread: 'cumulative-overflow',
+    usage: { inputTokensTotal: 0, completionTokens: 2 },
+  });
+  const singleOverflow = await insertConversation(store, date, {
+    usage: { inputTokensTotal: max, completionTokens: max },
+  });
+  const result = await boundedResponse<ActivityOverviewConversations>(
+    activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
+  );
+  expect(
+    result.items.map(({ conversationId, requestCount, totalTokens }) => [
+      conversationId,
+      requestCount,
+      totalTokens,
+    ]),
+  ).toEqual([
+    [boundary.conversationId, 2, max],
+    [singleOverflow.conversationId, 1, null],
+    [cumulativeOverflow.conversationId, 2, null],
+  ]);
 });

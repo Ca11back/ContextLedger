@@ -20,12 +20,14 @@ function CalendarMonth({
   name,
   selectedDate,
   select,
+  reselect,
 }: {
   month: string;
   days: ActivityDay[];
   name: string;
   selectedDate: string;
   select: (date: string) => void;
+  reselect?: boolean;
 }) {
   const [year, monthNumber] = month.split('-').map(Number);
   const first = days[0];
@@ -61,6 +63,9 @@ function CalendarMonth({
                         name={name}
                         checked={day.date === selectedDate}
                         aria-label={`${day.date} · ${count(day.total)} 条请求`}
+                        onClick={
+                          reselect && day.date === selectedDate ? () => select(day.date) : undefined
+                        }
                         onChange={() => select(day.date)}
                       />
                       <span className="activity-date-tile" aria-hidden="true">
@@ -128,10 +133,12 @@ export function ActivityMonths({
   months,
   selectedDate,
   select,
+  reselect,
 }: {
   months: Map<string, ActivityDay[]>;
   selectedDate: string;
   select: (date: string) => void;
+  reselect?: boolean;
 }) {
   const name = useId();
   return (
@@ -145,6 +152,7 @@ export function ActivityMonths({
           name={name}
           selectedDate={selectedDate}
           select={select}
+          reselect={reselect}
         />
       ))}
     </fieldset>

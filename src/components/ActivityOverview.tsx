@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useId, useRef, useState } from 'react';
 import type {
+  ActivityOverviewSort,
   ActivityOverviewKey as Key,
   ActivityOverviewUser as User,
 } from '../activity-overview-contracts';
@@ -21,6 +22,7 @@ import {
   localDayLabel,
   WeekdayActivity,
 } from './ActivityCharts';
+import { ActivityConversationRanking } from './ActivityConversationRanking';
 import { ErrorState, Loading } from './Feedback';
 
 type DateBounds = Pick<ActivityRange, 'from' | 'to'>;
@@ -197,12 +199,17 @@ function ScopedActivity({
   range,
   user,
   selectedKey,
+  sort,
+  setSort,
 }: {
   range: ActivityRange;
   user: User;
   selectedKey: Key | undefined;
+  sort: ActivityOverviewSort;
+  setSort: (sort: ActivityOverviewSort) => void;
 }) {
   const [date, selectDate] = useState<string>();
+  const [rankByDay, setRankByDay] = useState(false);
   const scope = { source: user.source, userId: user.userId, tokenId: selectedKey?.tokenId };
   const query = useQuery(activityOverviewHeatmapQuery(range, scope));
   const calendar = query.data && activityCalendar(range.from, range.to, query.data);
@@ -212,38 +219,52 @@ function ScopedActivity({
       calendar.latestActive ??
       calendar.days.at(-1));
   return (
-    <section className="overview-card overview-activity">
-      <div className="overview-card-heading">
-        <h2>请求活动日历</h2>
-        {calendar ? <strong>{count(calendar.total)} 条请求</strong> : null}
-      </div>
-      <p className="overview-scope muted small">
-        {userLabel(user)} / {selectedKey ? keyLabel(selectedKey) : '全部 Key'}
-      </p>
-      {query.isPending ? <Loading label="正在统计请求…" /> : null}
-      {query.isError && !calendar ? (
-        <ErrorState error={query.error} retry={() => void query.refetch()} />
-      ) : null}
-      {calendar && selected ? (
-        <>
-          <ActivityMonths
-            months={calendar.months}
-            selectedDate={selected.date}
-            select={selectDate}
-          />
-          <div className="overview-heatmap-footer">
-            <p className="muted small">
-              {calendar.total
-                ? '选择日期查看当天各小时的请求量。'
-                : '这个时间范围内没有保留的请求。'}
-            </p>
-            <ActivityLegend label="每日请求数" />
-          </div>
-          <HourlyRequests day={selected} maxHourly={calendar.maxHourly} />
-          <WeekdayActivity weekdaysByHour={calendar.weekdays} total={calendar.total} />
-        </>
-      ) : null}
-    </section>
+    <>
+      <section className="overview-card overview-activity">
+        <div className="overview-card-heading">
+          <h2>请求活动日历</h2>
+          {calendar ? <strong>{count(calendar.total)} 条请求</strong> : null}
+        </div>
+        <p className="overview-scope muted small">
+          {userLabel(user)} / {selectedKey ? keyLabel(selectedKey) : '全部 Key'}
+        </p>
+        {query.isPending ? <Loading label="正在统计请求…" /> : null}
+        {query.isError && !calendar ? (
+          <ErrorState error={query.error} retry={() => void query.refetch()} />
+        ) : null}
+        {calendar && selected ? (
+          <>
+            <ActivityMonths
+              months={calendar.months}
+              selectedDate={selected.date}
+              reselect
+              select={(day) => {
+                selectDate(day);
+                setRankByDay(true);
+              }}
+            />
+            <div className="overview-heatmap-footer">
+              <p className="muted small">
+                {calendar.total
+                  ? '选择日期查看当天的每小时请求量和会话排行。'
+                  : '这个时间范围内没有保留的请求。'}
+              </p>
+              <ActivityLegend label="每日请求数" />
+            </div>
+            <HourlyRequests day={selected} maxHourly={calendar.maxHourly} />
+            <WeekdayActivity weekdaysByHour={calendar.weekdays} total={calendar.total} />
+          </>
+        ) : null}
+      </section>
+      <ActivityConversationRanking
+        range={range}
+        date={rankByDay ? date : undefined}
+        scope={scope}
+        sort={sort}
+        setSort={setSort}
+        clearDate={() => setRankByDay(false)}
+      />
+    </>
   );
 }
 
@@ -254,6 +275,7 @@ export function ActivityOverview() {
   }));
   const [chosenUser, setUser] = useState<User>();
   const [chosenKey, setKey] = useState<Key>();
+  const [sort, setSort] = useState<ActivityOverviewSort>('recent');
   const usersQuery = useInfiniteQuery(activityOverviewUsersQuery(range));
   const users = keepSelected(
     usersQuery.data?.pages.flatMap((page) => page.items) ?? [],
@@ -352,6 +374,8 @@ export function ActivityOverview() {
           range={range}
           user={user}
           selectedKey={key}
+          sort={sort}
+          setSort={setSort}
         />
       ) : usersQuery.isSuccess ? (
         <section className="overview-card muted">这个时间范围内没有保留的用户请求。</section>
