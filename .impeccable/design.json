@@ -1,0 +1,381 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-02T10:07:22Z",
+  "title": "Design System: ContextLedger",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "灰靛蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0233 271)",
+          "oklch(26% 0.0408 271)",
+          "oklch(38% 0.0597 271)",
+          "oklch(50% 0.0728 271)",
+          "oklch(62% 0.0684 271)",
+          "oklch(74% 0.0553 271)",
+          "oklch(86% 0.0342 271)",
+          "oklch(95% 0.0146 271)"
+        ]
+      },
+      "lineage-ink": {
+        "role": "primary",
+        "displayName": "深靛蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0218 271)",
+          "oklch(26% 0.0382 271)",
+          "oklch(38% 0.0560 271)",
+          "oklch(50% 0.0682 271)",
+          "oklch(62% 0.0641 271)",
+          "oklch(74% 0.0519 271)",
+          "oklch(86% 0.0321 271)",
+          "oklch(95% 0.0136 271)"
+        ]
+      },
+      "lineage-soft": {
+        "role": "primary",
+        "displayName": "浅靛蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0032 267)",
+          "oklch(26% 0.0056 267)",
+          "oklch(38% 0.0082 267)",
+          "oklch(50% 0.0100 267)",
+          "oklch(62% 0.0094 267)",
+          "oklch(74% 0.0076 267)",
+          "oklch(86% 0.0047 267)",
+          "oklch(95% 0.0020 267)"
+        ]
+      },
+      "canvas": {
+        "role": "neutral",
+        "displayName": "画布浅灰",
+        "tonalRamp": [
+          "oklch(15% 0.0009 265)",
+          "oklch(26% 0.0016 265)",
+          "oklch(38% 0.0023 265)",
+          "oklch(50% 0.0029 265)",
+          "oklch(62% 0.0027 265)",
+          "oklch(74% 0.0022 265)",
+          "oklch(86% 0.0013 265)",
+          "oklch(95% 0.0006 265)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "纸面白",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0)",
+          "oklch(26% 0.0000 0)",
+          "oklch(38% 0.0000 0)",
+          "oklch(50% 0.0000 0)",
+          "oklch(62% 0.0000 0)",
+          "oklch(74% 0.0000 0)",
+          "oklch(86% 0.0000 0)",
+          "oklch(95% 0.0000 0)"
+        ]
+      },
+      "navigation": {
+        "role": "neutral",
+        "displayName": "导航浅灰",
+        "tonalRamp": [
+          "oklch(15% 0.0009 265)",
+          "oklch(26% 0.0016 265)",
+          "oklch(38% 0.0024 265)",
+          "oklch(50% 0.0029 265)",
+          "oklch(62% 0.0027 265)",
+          "oklch(74% 0.0022 265)",
+          "oklch(86% 0.0014 265)",
+          "oklch(95% 0.0006 265)"
+        ]
+      },
+      "navigation-hover": {
+        "role": "neutral",
+        "displayName": "导航悬停灰",
+        "tonalRamp": [
+          "oklch(15% 0.0019 265)",
+          "oklch(26% 0.0033 265)",
+          "oklch(38% 0.0048 265)",
+          "oklch(50% 0.0058 265)",
+          "oklch(62% 0.0055 265)",
+          "oklch(74% 0.0044 265)",
+          "oklch(86% 0.0027 265)",
+          "oklch(95% 0.0012 265)"
+        ]
+      },
+      "navigation-selected": {
+        "role": "neutral",
+        "displayName": "导航选中灰",
+        "tonalRamp": [
+          "oklch(15% 0.0032 267)",
+          "oklch(26% 0.0056 267)",
+          "oklch(38% 0.0082 267)",
+          "oklch(50% 0.0100 267)",
+          "oklch(62% 0.0094 267)",
+          "oklch(74% 0.0076 267)",
+          "oklch(86% 0.0047 267)",
+          "oklch(95% 0.0020 267)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "深灰",
+        "tonalRamp": [
+          "oklch(15% 0.0043 267)",
+          "oklch(26% 0.0076 267)",
+          "oklch(38% 0.0111 267)",
+          "oklch(50% 0.0135 267)",
+          "oklch(62% 0.0127 267)",
+          "oklch(74% 0.0102 267)",
+          "oklch(86% 0.0063 267)",
+          "oklch(95% 0.0027 267)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "石板灰",
+        "tonalRamp": [
+          "oklch(15% 0.0065 264)",
+          "oklch(26% 0.0114 264)",
+          "oklch(38% 0.0167 264)",
+          "oklch(50% 0.0204 264)",
+          "oklch(62% 0.0192 264)",
+          "oklch(74% 0.0155 264)",
+          "oklch(86% 0.0096 264)",
+          "oklch(95% 0.0041 264)"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "细灰线",
+        "tonalRamp": [
+          "oklch(15% 0.0024 261)",
+          "oklch(26% 0.0042 261)",
+          "oklch(38% 0.0062 261)",
+          "oklch(50% 0.0075 261)",
+          "oklch(62% 0.0071 261)",
+          "oklch(74% 0.0057 261)",
+          "oklch(86% 0.0035 261)",
+          "oklch(95% 0.0015 261)"
+        ]
+      },
+      "control-border": {
+        "role": "neutral",
+        "displayName": "控件边线",
+        "tonalRamp": [
+          "oklch(15% 0.0033 267)",
+          "oklch(26% 0.0057 267)",
+          "oklch(38% 0.0084 267)",
+          "oklch(50% 0.0102 267)",
+          "oklch(62% 0.0096 267)",
+          "oklch(74% 0.0078 267)",
+          "oklch(86% 0.0048 267)",
+          "oklch(95% 0.0020 267)"
+        ]
+      },
+      "danger": {
+        "role": "status",
+        "displayName": "砖红",
+        "tonalRamp": [
+          "oklch(15% 0.0539 32)",
+          "oklch(26% 0.0944 32)",
+          "oklch(38% 0.1382 32)",
+          "oklch(50% 0.1685 32)",
+          "oklch(62% 0.1584 32)",
+          "oklch(74% 0.1281 32)",
+          "oklch(86% 0.0792 32)",
+          "oklch(95% 0.0337 32)"
+        ]
+      },
+      "danger-surface": {
+        "role": "status",
+        "displayName": "浅红",
+        "tonalRamp": [
+          "oklch(15% 0.0076 30)",
+          "oklch(26% 0.0133 30)",
+          "oklch(38% 0.0194 30)",
+          "oklch(50% 0.0237 30)",
+          "oklch(62% 0.0222 30)",
+          "oklch(74% 0.0180 30)",
+          "oklch(86% 0.0111 30)",
+          "oklch(95% 0.0047 30)"
+        ]
+      },
+      "warning": {
+        "role": "status",
+        "displayName": "琥珀色",
+        "tonalRamp": [
+          "oklch(15% 0.0350 67)",
+          "oklch(26% 0.0612 67)",
+          "oklch(38% 0.0896 67)",
+          "oklch(50% 0.1093 67)",
+          "oklch(62% 0.1027 67)",
+          "oklch(74% 0.0830 67)",
+          "oklch(86% 0.0513 67)",
+          "oklch(95% 0.0219 67)"
+        ]
+      },
+      "warning-surface": {
+        "role": "status",
+        "displayName": "浅琥珀",
+        "tonalRamp": [
+          "oklch(15% 0.0123 84)",
+          "oklch(26% 0.0215 84)",
+          "oklch(38% 0.0315 84)",
+          "oklch(50% 0.0384 84)",
+          "oklch(62% 0.0361 84)",
+          "oklch(74% 0.0292 84)",
+          "oklch(86% 0.0181 84)",
+          "oklch(95% 0.0077 84)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "heading": {
+        "displayName": "会话标题",
+        "purpose": "正文上方的会话名称。"
+      },
+      "body": {
+        "displayName": "界面正文",
+        "purpose": "界面文字与通用内容。"
+      },
+      "transcript": {
+        "displayName": "会话正文",
+        "purpose": "长段提问与答复。"
+      },
+      "list-title": {
+        "displayName": "会话列表标题",
+        "purpose": "目录中需要快速扫读的标题。"
+      },
+      "navigation": {
+        "displayName": "侧栏文字",
+        "purpose": "侧栏展开时的菜单名称。"
+      },
+      "caption": {
+        "displayName": "辅助信息",
+        "purpose": "身份、时间与请求数。"
+      },
+      "mono": {
+        "displayName": "等宽文字",
+        "purpose": "技术标识符等固定宽度内容。"
+      }
+    },
+    "shadows": [
+      {
+        "name": "toolbar-popover",
+        "value": "0 10px 30px #181c3324",
+        "purpose": "搜索结果与采集提示。"
+      },
+      {
+        "name": "workspace-popover",
+        "value": "0 8px 24px #242a3c22",
+        "purpose": "会话筛选与会话属性。"
+      },
+      {
+        "name": "activity-dialog",
+        "value": "0 16px 54px #181c3340",
+        "purpose": "会话活动对话框。"
+      },
+      {
+        "name": "raw-drawer",
+        "value": "-10px 0 30px #181c3324",
+        "purpose": "从右侧打开的原始证据抽屉。"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "activity-overview-columns",
+        "value": "1180px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "常规按钮",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "用于应用筛选或其它辅助操作。",
+      "html": "<button type=\"button\" class=\"ds-ghost\">应用日期</button>",
+      "css": ".ds-ghost { border: 1px solid var(--rule, #dfe2e7); border-radius: 8px; padding: 5px 12px; background: var(--sheet, #ffffff); color: var(--ink, #282b32); font: inherit; cursor: pointer; } .ds-ghost:hover { border-color: var(--muted, #606672); } .ds-ghost:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; } .ds-ghost:disabled { cursor: default; opacity: 0.55; }"
+    },
+    {
+      "name": "图标按钮",
+      "kind": "button",
+      "refersTo": "button-icon",
+      "description": "32px 的工具栏操作，使用可访问名称。",
+      "html": "<button type=\"button\" class=\"ds-icon-button\" aria-label=\"刷新\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M20 7v5h-5 M20 12a8 8 0 1 0-2.34 5.66\"/></svg></button>",
+      "css": ".ds-icon-button { display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted, #606672); cursor: pointer; } .ds-icon-button:hover { background: var(--paper, #f7f8fa); color: var(--ink, #282b32); } .ds-icon-button:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; }"
+    },
+    {
+      "name": "侧栏菜单",
+      "kind": "nav",
+      "refersTo": "nav-item",
+      "description": "展开时有图标与名称，当前入口以灰底和字重突显。",
+      "html": "<nav class=\"ds-nav\" aria-label=\"工作台\"><a href=\"#recent\" aria-current=\"page\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 4h16v12H9l-5 4z M8 8h8 M8 11h5\"/></svg><span>最近会话</span></a><a href=\"#activity\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 19h16 M7 15v-4 M12 15V5 M17 15V8\"/></svg><span>活动总览</span></a></nav>",
+      "css": ".ds-nav { display: grid; gap: 3px; width: 146px; background: var(--tool, #f1f2f4); } .ds-nav a { display: flex; align-items: center; gap: 9px; min-height: 32px; box-sizing: border-box; padding: 5px 9px; border-radius: 5px; text-decoration: none; white-space: nowrap; color: var(--muted, #606672); font-size: 13px; } .ds-nav a:hover { background: #e7e9ed; color: var(--ink, #282b32); } .ds-nav a[aria-current] { background: #dfe2e9; color: var(--ink, #282b32); font-weight: 600; } .ds-nav a:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; }"
+    },
+    {
+      "name": "全局搜索",
+      "kind": "input",
+      "refersTo": "search-field",
+      "description": "位于共享工具栏中央，可搜索会话、用户、Key 或请求。",
+      "html": "<div class=\"ds-search-field\"><input type=\"search\" aria-label=\"搜索会话和请求\" placeholder=\"搜索会话、用户、Key 或请求编号\"><kbd>/</kbd><button type=\"button\" aria-label=\"搜索\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14 M20 20l-3.5-3.5\"/></svg></button></div>",
+      "css": ".ds-search-field { display: flex; align-items: center; gap: 8px; box-sizing: border-box; height: 32px; width: min(100%, 430px); margin-inline: auto; padding: 0 10px; border: 1px solid var(--rule, #dfe2e7); border-radius: 6px; background: var(--paper, #f7f8fa); color: var(--muted, #606672); } .ds-search-field:focus-within { border-color: var(--lineage, #505d89); background: var(--sheet, #ffffff); } .ds-search-field input { flex: 1; min-width: 0; border: 0; outline: none; background: none; color: var(--ink, #282b32); font: inherit; } .ds-search-field kbd { font: 11px var(--mono, ui-monospace); border: 1px solid var(--rule, #dfe2e7); border-radius: 4px; padding: 0 5px; } .ds-search-field button { display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; margin-right: -6px; padding: 0; border: 0; border-radius: 8px; color: inherit; background: none; cursor: pointer; } .ds-search-field button:hover { background: var(--paper, #f7f8fa); color: var(--ink, #282b32); } .ds-search-field button:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; }"
+    },
+    {
+      "name": "请求筛选",
+      "kind": "chip",
+      "refersTo": "filter-chip",
+      "description": "胶囊形筛选项，选中时加深边线与文字。",
+      "html": "<button type=\"button\" class=\"ds-chip\" aria-pressed=\"true\">最近 7 天</button>",
+      "css": ".ds-chip { border: 1px solid var(--rule, #dfe2e7); border-radius: 999px; padding: 1px 10px; background: transparent; color: var(--muted, #606672); font: inherit; font-size: 12px; cursor: pointer; } .ds-chip[aria-pressed=true] { border-color: var(--ink, #282b32); color: var(--ink, #282b32); } .ds-chip:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; }"
+    },
+    {
+      "name": "总览卡片",
+      "kind": "card",
+      "refersTo": "overview-card",
+      "description": "白底与细边框包围一组统计内容。",
+      "html": "<section class=\"ds-overview-card\"><header class=\"ds-card-head\"><h2>请求活动日历</h2><strong>9 条请求</strong></header><p>许南 · 全部 Key</p></section>",
+      "css": ".ds-overview-card { background: var(--sheet, #ffffff); color: var(--ink, #282b32); border: 1px solid var(--rule, #dfe2e7); border-radius: 10px; padding: 12px 16px; } .ds-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; } .ds-card-head h2 { margin: 0; font-size: 16px; } .ds-card-head strong { color: var(--lineage-ink, #424e76); font-size: 14px; white-space: nowrap; } .ds-overview-card p { margin: 1px 0 0; color: var(--muted, #606672); font-size: 12px; }"
+    },
+    {
+      "name": "会话目录行",
+      "kind": "custom",
+      "refersTo": "conversation-row",
+      "description": "标题、身份与活跃时间分列，当前会话用浅靛蓝底和左边标记。",
+      "html": "<div class=\"ds-conversation-index\"><a href=\"#conversation\" class=\"ds-conversation-row\" aria-current=\"true\"><strong class=\"ds-row-title\">核对上线交付清单</strong><span class=\"ds-identity\"><span>林澈</span><span><svg width=\"11\" height=\"11\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M14 4a5 5 0 1 1-3 9l-7 7H2v-3l7-7a5 5 0 0 1 5-6z M15 8h.1\"/></svg><span>studio-prod</span></span></span><time datetime=\"17:10\">17:10</time></a></div>",
+      "css": ".ds-conversation-index { container: ds-index / inline-size; } .ds-conversation-row { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(min(24cqi, 9rem)) max-content; align-items: start; column-gap: 8px; padding: 8px 12px; background: var(--sheet, #ffffff); color: var(--ink, #282b32); border-bottom: 1px solid var(--rule, #dfe2e7); text-decoration: none; } .ds-conversation-row:hover { background: var(--paper, #f7f8fa); } .ds-conversation-row[aria-current] { background: var(--lineage-soft, #e9ecf3); box-shadow: inset 3px 0 var(--lineage, #505d89); } .ds-conversation-row:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: -2px; } .ds-row-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.45; } .ds-identity > span { min-inline-size: 0; } .ds-identity { max-inline-size: min(24cqi, 9rem); display: grid; grid-template-columns: minmax(0, 1fr); min-inline-size: 0; } .ds-identity > span:last-child { display: flex; align-items: center; gap: 4px; } .ds-identity > span:first-child, .ds-identity > span > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .ds-identity svg { flex: none; } .ds-identity, .ds-conversation-row time { color: var(--muted, #606672); font-size: 12px; line-height: 1.45; } .ds-conversation-row time { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; } @container ds-index (max-width: 330px) { .ds-row-title { grid-column: 1 / -1; } .ds-identity { grid-column: 1 / 3; display: flex; gap: 8px; max-inline-size: none; } .ds-identity > span { max-inline-size: 70%; } .ds-identity, .ds-conversation-row time { margin-block-start: 3px; } }"
+    },
+    {
+      "name": "执行过程",
+      "kind": "custom",
+      "refersTo": "process-disclosure",
+      "description": "在会话轮次中按需查看请求步骤。",
+      "html": "<details class=\"ds-process\"><summary><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"m6 9 6 6 6-6\"/></svg><span>执行过程</span><span class=\"ds-process-count\">2 条请求</span></summary><p>请求步骤</p></details>",
+      "css": ".ds-process { margin-block: 7px; color: var(--ink, #282b32); } .ds-process summary { display: flex; align-items: center; gap: 6px; box-sizing: border-box; inline-size: fit-content; max-inline-size: 100%; min-block-size: 25px; padding: 3px 7px; border-radius: 5px; background: var(--paper, #f7f8fa); color: var(--muted, #606672); font-size: 12px; font-weight: 550; cursor: pointer; list-style: none; } .ds-process summary::-webkit-details-marker { display: none; } .ds-process summary:hover, .ds-process[open] > summary { background: var(--tool, #f1f2f4); color: var(--ink, #282b32); } .ds-process summary:focus-visible { outline: 2px solid var(--lineage, #505d89); outline-offset: 2px; } .ds-process-count { margin-inline-start: 2px; font-weight: 400; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "低饱和灰色工作台",
+    "overview": "浅灰侧栏和白色阅读面形成稳定的桌面工作区。列表优先呈现记录标题，把用户、Key 和时间排进各自的列。会话正文与表格留出阅读空间，把较密集的请求步骤收在每轮内部。",
+    "keyCharacteristics": [
+      "展开时图标与文字共同标识菜单，收起时保留图标和名称提示。",
+      "列表中的标题、身份和活跃时间可沿列扫读。",
+      "会话、活动总览和请求记录共用搜索与运行状态栏。"
+    ],
+    "rules": [
+      {
+        "name": "The Status Color Rule",
+        "body": "状态颜色配合文字指明含义。活动日历用色深展示请求量，并在日期格和图例中保留计数或范围。",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do 在长中文标题与长 Key 同时出现时核对目录列宽及时间对齐，并验证展开和收起侧栏后的键盘焦点与滚动。",
+      "Do 在对应的请求和执行步骤上呈现失败状态，并保留请求失败筛选。"
+    ],
+    "donts": [
+      "Don't 添加装饰性分隔线、无业务含义的徽章或大面积品牌色背景。",
+      "Don't 给标题引入衬线展示字体。"
+    ]
+  }
+}

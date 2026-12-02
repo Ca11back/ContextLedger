@@ -1,22 +1,21 @@
 /* ContextLedger — conversation-first UI. Tokens from the frontend design doc. */
 :root {
-  --paper: #f5f6fa;
+  --paper: #f7f8fa;
   --sheet: #ffffff;
-  --ink: #181c33;
-  --muted: #6b7090;
-  --rule: #dcdfea;
-  --rail: #c3c8da;
-  --tool: #eef0f6;
-  --lineage: #6b4bf5;
-  --lineage-ink: #3b2a9e;
-  --lineage-soft: #ece8ff;
-  --mark: #d7f75b;
+  --ink: #282b32;
+  --muted: #606672;
+  --rule: #dfe2e7;
+  --rail: #c8cbd2;
+  --tool: #f1f2f4;
+  --lineage: #505d89;
+  --lineage-ink: #424e76;
+  --lineage-soft: #e9ecf3;
+  --mark: #dce1ef;
   --danger: #c2412d;
   --warn-bg: #fff1d6;
   --warn-ink: #8a5300;
   --sans:
-    "PingFang SC", "Noto Sans SC", "Microsoft YaHei", -apple-system, "Segoe UI", system-ui,
-    sans-serif;
+    system-ui, "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
   color-scheme: light;
   font-family: var(--sans);
@@ -129,31 +128,91 @@ ul {
 
 /* ---------- shell ---------- */
 .app {
-  height: 100vh;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template: "nav toolbar" auto "nav work" minmax(0, 1fr) / auto minmax(0, 1fr);
+  block-size: 100dvh;
 }
-.topbar {
+.sidebar {
+  grid-area: nav;
+  inline-size: 162px;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 18px;
-  padding: 10px 20px;
-  min-height: 56px;
-  background: var(--sheet);
-  border-bottom: 1px solid var(--rule);
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0 8px 10px;
+  background: var(--tool);
+  border-inline-end: 1px solid var(--rule);
+}
+.sidebar[data-collapsed="true"] {
+  inline-size: 52px;
 }
 .brand {
   display: flex;
+  min-height: 48px;
   align-items: center;
-  gap: 10px;
-  font-weight: 650;
-  color: inherit;
+  gap: 8px;
+  padding-inline: 5px;
   text-decoration: none;
+  color: var(--ink);
+  font-weight: 650;
+  letter-spacing: -0.02em;
 }
 .brand img {
-  border-radius: 7px;
-  display: block;
+  flex: none;
+  border-radius: 5px;
+}
+.workspace-nav {
+  display: grid;
+  gap: 3px;
+  margin-top: 8px;
+}
+.workspace-nav a,
+.sidebar-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  padding: 5px 9px;
+  border-radius: 5px;
+  text-decoration: none;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 13px;
+}
+.workspace-nav a:hover,
+.sidebar-toggle:hover {
+  background: #e7e9ed;
+  color: var(--ink);
+}
+.workspace-nav a[data-selected="true"] {
+  background: #dfe2e9;
+  color: var(--ink);
+  font-weight: 600;
+}
+.sidebar-toggle {
+  margin-block-start: auto;
+}
+.sidebar[data-collapsed="true"] :is(.brand, .workspace-nav a, .sidebar-toggle) {
+  justify-content: center;
+  padding-inline: 0;
+}
+.sidebar[data-collapsed="true"] :is(.brand, .workspace-nav a, .sidebar-toggle) span {
+  display: none;
+}
+.topbar {
+  grid-area: toolbar;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(40%, 430px) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 7px 15px;
+  min-height: 48px;
+  z-index: 5;
+  background: var(--sheet);
+  border-bottom: 1px solid var(--rule);
+}
+.main,
+.activity-overview {
+  grid-area: work;
 }
 fieldset {
   border: 0;
@@ -169,39 +228,19 @@ fieldset {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
-.tabs {
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--paper);
-}
-.tabs a {
-  padding: 4px 14px;
-  border-radius: 7px;
-  color: var(--muted);
-  white-space: nowrap;
-  text-decoration: none;
-}
-.tabs a[aria-current="page"] {
-  background: var(--sheet);
-  color: var(--ink);
-  box-shadow: 0 1px 2px #181c3320;
-}
 .search {
   position: relative;
-  flex: 1 1 16rem;
+  grid-column: 2;
   min-width: 0;
-  max-width: 560px;
 }
 .search-field {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 36px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid var(--rule);
-  border-radius: 9px;
+  border-radius: 6px;
   background: var(--paper);
   color: var(--muted);
 }
@@ -255,7 +294,9 @@ fieldset {
   background: var(--paper);
 }
 .top-status {
-  margin-left: auto;
+  grid-column: 3;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -306,14 +347,56 @@ fieldset {
 .main {
   display: grid;
   min-inline-size: 568px;
-  grid-template-columns: clamp(248px, 27vw, 380px) minmax(320px, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
+}
+
+.workspace-list-pane {
+  display: grid;
+  min-inline-size: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.workspace-divider {
+  position: relative;
+  margin: 0;
+  border: 0;
+  cursor: col-resize;
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  background: linear-gradient(var(--rule), var(--rule)) center / 1px 100% no-repeat;
+}
+
+.workspace-divider::after {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  inline-size: 3px;
+  block-size: 24px;
+  border-inline-start: 3px solid var(--muted);
+  border-radius: 2px;
+  content: "";
+}
+
+.workspace-divider:is(:hover, :focus-visible),
+:where(.main)[data-resizing="true"] .workspace-divider {
+  background: var(--lineage-soft);
+}
+
+.workspace-divider:focus-visible {
+  outline-offset: -2px;
+}
+
+.main[data-resizing="true"] {
+  cursor: col-resize;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* ---------- lists ---------- */
 .list {
   background: var(--sheet);
-  border-right: 1px solid var(--rule);
   overflow: auto;
 }
 .list-controls {
@@ -512,6 +595,7 @@ fieldset {
   row-gap: 4px;
 }
 .transcript-scroll {
+  position: relative;
   min-inline-size: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -595,7 +679,7 @@ dialog.conversation-activity::backdrop {
 .activity-month {
   inline-size: 100%;
   table-layout: fixed;
-  border-spacing: 3px;
+  border-spacing: 1px;
   text-align: center;
 }
 .activity-month caption {
@@ -795,9 +879,6 @@ label.activity-hour:hover .activity-hour-plot {
 }
 
 /* ---------- activity overview ---------- */
-.activity-app {
-  grid-template-rows: auto minmax(0, 1fr);
-}
 .activity-overview {
   display: grid;
   align-content: start;
@@ -815,7 +896,7 @@ label.activity-hour:hover .activity-hour-plot {
   gap: 4px 16px;
 }
 .overview-title h1 {
-  font-size: 26px;
+  font-size: 18px;
   line-height: 1.25;
 }
 .overview-card {
@@ -843,32 +924,20 @@ label.activity-hour:hover .activity-hour-plot {
   flex: 1 1 175px;
   min-inline-size: 0;
 }
-.overview-dates {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  column-gap: 8px;
-}
-.overview-picker label,
-.overview-dates label {
+.overview-picker label {
   display: grid;
   gap: 3px;
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;
 }
-.overview-picker select,
-.overview-dates input,
-.overview-dates button {
+.overview-picker select {
   block-size: 34px;
   border: 1px solid var(--rail);
   border-radius: 7px;
   font: inherit;
   font-size: 14px;
   font-weight: 400;
-}
-.overview-picker select,
-.overview-dates input {
   inline-size: 100%;
   min-inline-size: 0;
   padding-inline: 9px;
@@ -878,14 +947,6 @@ label.activity-hour:hover .activity-hour-plot {
 .overview-picker select:disabled {
   color: var(--muted);
   background: var(--paper);
-}
-.overview-dates button {
-  margin-block-start: calc(1.6 * 12px + 3px);
-  white-space: nowrap;
-}
-.overview-date-error {
-  flex-basis: 100%;
-  margin-block-start: 4px;
 }
 .overview-scope {
   margin-block-start: 1px;
@@ -909,9 +970,9 @@ label.activity-hour:hover .activity-hour-plot {
 }
 .overview-hours {
   inline-size: 100%;
-  min-inline-size: 46rem;
+  min-inline-size: 25rem;
   table-layout: fixed;
-  border-spacing: 3px;
+  border-spacing: 1px;
   text-align: center;
 }
 .overview-hours :is(th, td) {
@@ -1687,4 +1748,22 @@ dialog.drawer::backdrop {
 .interaction-pager {
   margin: 0 0 14px;
   text-align: center;
+}
+
+@media (min-width: 1180px) {
+  .activity-overview {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+  .overview-title,
+  .overview-filters,
+  .activity-overview > :not(.overview-card) {
+    grid-column: 1 / -1;
+  }
+  .overview-activity {
+    grid-area: 3 / 2;
+  }
+  .overview-activity + .overview-card {
+    grid-area: 3 / 1;
+    align-self: start;
+  }
 }

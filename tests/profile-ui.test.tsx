@@ -791,23 +791,26 @@ function renderConversationList(search: AppSearch, rows: ConversationRow[]) {
   }
 }
 
-test('conversation list rows show both cost units and the sort toggle follows the URL', () => {
+test('conversation list shows cost on demand through the URL sort', () => {
   const rows = [
     rowOf({ id: 1, charge: 12000, chargeUsd: 0.024 }),
     rowOf({ id: 2, charge: 500, chargeUsd: null, chargePartial: true }),
     rowOf({ id: 3 }),
   ];
   const recent = renderConversationList({}, rows);
-  expect(recent).toContain('aria-pressed="true">最近</button>');
-  expect(recent).toContain('aria-pressed="false">Quota 从高到低</button>');
+  expect(recent).toContain('aria-pressed="true">最近活跃</button>');
+  expect(recent).toContain('aria-pressed="false">费用从高到低</button>');
   expect(recent).not.toContain('>请求失败</button>');
-  expect(recent).toContain('title="网关计费，非上游成本">$0.024 · 12,000 quota</span>');
-  expect(recent).toContain('title="网关计费，非上游成本；部分请求费用未知">500 quota</span>');
-  expect(recent).not.toContain('至少');
-  expect(recent.match(/class="cost"/g)?.length).toBe(2);
+  expect(recent).not.toContain('class="cost"');
   const byCost = renderConversationList({ sort: 'cost' }, rows);
-  expect(byCost).toContain('aria-pressed="false">最近</button>');
-  expect(byCost).toContain('aria-pressed="true">Quota 从高到低</button>');
+  expect(byCost).toContain('aria-pressed="false">最近活跃</button>');
+  expect(byCost).toContain('aria-pressed="true">费用从高到低</button>');
+  expect(byCost).toContain('aria-label="移除费用从高到低"');
+  expect(byCost).toContain('title="网关计费，非上游成本">$0.024 · 12,000 quota</span>');
+  expect(byCost).toContain('title="网关计费，非上游成本；部分请求费用未知">500 quota</span>');
+  expect(byCost).toContain('费用未知');
+  expect(byCost).not.toContain('至少');
+  expect(byCost.match(/class="cost"/g)?.length).toBe(2);
 });
 
 const searchOps = [
@@ -1215,10 +1218,10 @@ test('management navigation marks one current page, including links with obsolet
   const routeTree = root.addChildren([index, activityRoute]);
   const client = createDashboardQueryClient();
   const cases: [string, AppSearch, string][] = [
-    ['/', {}, '会话'],
-    ['/?c=16', { c: 16 }, '会话'],
-    ['/?tab=requests&c=16&t=3', { tab: 'requests', c: 16, t: 3 }, '请求'],
-    ['/?tab=requests&status=partial', { tab: 'requests' }, '请求'],
+    ['/', {}, '最近会话'],
+    ['/?c=16', { c: 16 }, '最近会话'],
+    ['/?tab=requests&c=16&t=3', { tab: 'requests', c: 16, t: 3 }, '请求记录'],
+    ['/?tab=requests&status=partial', { tab: 'requests' }, '请求记录'],
     ['/activity?old=1', {}, '活动总览'],
   ];
   try {
@@ -1239,9 +1242,13 @@ test('management navigation marks one current page, including links with obsolet
           </RouterContextProvider>
         </QueryClientProvider>,
       );
-      const nav = html.match(/<nav class="tabs"[^>]*>(.*?)<\/nav>/s)?.[1] ?? '';
-      const marked = [...nav.matchAll(/<a[^>]*aria-current="page"[^>]*>([^<]+)<\/a>/g)];
-      expect(marked.map((link) => link[1])).toEqual([current]);
+      const sidebar = html.match(/<aside[^>]*class="sidebar"[^>]*>(.*?)<\/aside>/s)?.[1] ?? '';
+      expect(sidebar).toContain('aria-expanded="true"');
+      expect(sidebar).not.toContain('<search');
+      expect(html).toMatch(/<header class="topbar">\s*<search/);
+      const nav = sidebar.match(/<nav[^>]*aria-label="管理视图"[^>]*>(.*?)<\/nav>/s)?.[1] ?? '';
+      const marked = [...nav.matchAll(/<a\b[^>]*aria-current="page"[^>]*>/g)];
+      expect(marked.map(([link]) => link.match(/aria-label="([^"]+)"/)?.[1])).toEqual([current]);
     }
   } finally {
     client.clear();

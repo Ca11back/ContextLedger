@@ -1,0 +1,495 @@
+.workspace-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-block-size: 28px;
+  padding-inline: 7px;
+  border-radius: 5px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  list-style: none;
+  white-space: nowrap;
+}
+
+.workspace-disclosure::-webkit-details-marker {
+  display: none;
+}
+
+.workspace-disclosure:hover,
+details[open] > .workspace-disclosure {
+  background: var(--tool);
+  color: var(--ink);
+}
+
+.conversation-index,
+.conversation-index .list-controls {
+  background: var(--paper);
+}
+
+.conversation-index {
+  container: conversation-index / inline-size;
+}
+
+.conversation-index-rows {
+  --identity-limit: min(22cqi, 8rem);
+  --row-columns: minmax(0, 1fr) fit-content(var(--identity-limit)) max-content;
+}
+
+.conversation-index-toolbar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 8px;
+  padding: 6px 10px 6px 12px;
+}
+
+.conversation-index-toolbar h2 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.conversation-index-toolbar :where(h2) .icon {
+  color: var(--muted);
+}
+
+.conversation-filter-trigger {
+  margin-inline-start: auto;
+}
+
+.conversation-filter-trigger[data-filtered] {
+  background: var(--lineage-soft);
+  color: var(--lineage-ink);
+}
+
+.conversation-filter-trigger[aria-expanded="true"] {
+  background: var(--tool);
+  color: var(--ink);
+}
+
+.conversation-filter-panel {
+  max-block-size: min(26rem, 52dvh);
+  margin: 0 8px 6px;
+  padding: 9px 10px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+  box-shadow: 0 3px 10px #242a3c15;
+}
+
+.conversation-filter-panel:not([hidden]) {
+  display: grid;
+  gap: 8px;
+}
+
+.conversation-filter-panel fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.conversation-filter-panel legend {
+  margin-block-end: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.conversation-filter-panel .chip {
+  min-block-size: 24px;
+}
+
+.conversation-filter-panel .chip[aria-pressed="true"] {
+  border-color: var(--lineage);
+  background: var(--lineage-soft);
+  color: var(--lineage-ink);
+}
+
+.clear-conversation-filters {
+  justify-self: start;
+}
+
+.applied-conversation-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 0 10px 6px 12px;
+}
+
+.applied-conversation-filters li {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.applied-conversation-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: 100%;
+  min-block-size: 25px;
+  padding-inline: 8px;
+  border: 1px solid var(--lineage-soft);
+  border-radius: 999px;
+  background: var(--lineage-soft);
+  color: var(--lineage-ink);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.applied-conversation-filter:hover {
+  border-color: var(--lineage);
+}
+
+.applied-conversation-filter > span:where(:first-child) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conversation-properties .conversation-metadata-content {
+  position: absolute;
+  z-index: 2;
+  max-block-size: min(24rem, 50dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+  box-shadow: 0 8px 24px #242a3c22;
+}
+
+.conversation-index .list-pager {
+  padding-inline: 12px;
+}
+
+.conversation-index-date {
+  padding: 5px 12px;
+  border-block-end: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.conversation-index-row {
+  display: grid;
+  grid-template-columns: var(--row-columns);
+  align-items: start;
+  column-gap: 8px;
+  padding: 8px 12px;
+  background: var(--sheet);
+}
+
+@supports (grid-template-columns: subgrid) {
+  .conversation-index-rows {
+    display: grid;
+    grid-template-columns: var(--row-columns);
+    column-gap: 8px;
+  }
+
+  .conversation-index-rows > li,
+  .conversation-index-row {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+  }
+
+  .conversation-index-date {
+    grid-column: 1 / -1;
+  }
+}
+
+.conversation-index-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.conversation-index-row[aria-current] {
+  background: var(--lineage-soft);
+  box-shadow: inset 3px 0 var(--lineage);
+}
+
+.conversation-index-row .row-title {
+  display: -webkit-box;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.conversation-index-identity,
+.conversation-index-time {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.conversation-index-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+  max-inline-size: var(--identity-limit);
+}
+
+.conversation-index-identity > span {
+  min-inline-size: 0;
+}
+
+.conversation-index-identity > span:where(:last-child),
+.conversation-byline > span:where(:has(.icon)) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.conversation-index-identity > span:where(:first-child),
+.conversation-byline > span,
+.conversation-index-identity > span > :where(span),
+.conversation-byline > span > :where(span) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-index-identity .icon,
+.conversation-byline .icon {
+  flex: none;
+}
+
+.conversation-index-time {
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.conversation-index-row .row-meta {
+  grid-column: 1 / -1;
+  gap: 2px 8px;
+  margin-block-start: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.conversation-index-row .row-meta .tag {
+  white-space: normal;
+}
+
+.conversation-index-row .row-meta:empty {
+  display: none;
+}
+
+@container conversation-index (max-width: 330px) {
+  .conversation-index-row .row-title {
+    grid-column: 1 / -1;
+  }
+
+  .conversation-index-identity {
+    display: flex;
+    grid-column: 1 / 3;
+    gap: 8px;
+    max-inline-size: none;
+    margin-block-start: 3px;
+  }
+
+  .conversation-index-identity > span {
+    max-inline-size: 70%;
+  }
+
+  .conversation-index-time {
+    margin-block-start: 3px;
+  }
+}
+
+.conversation-head {
+  position: relative;
+  z-index: 1;
+  gap: 5px;
+  padding: 10px clamp(14px, 2.2vw, 28px);
+}
+
+.conversation-reference {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.conversation-heading h1 {
+  flex-basis: 15rem;
+  font-size: 17px;
+}
+
+.conversation-heading .reader-jumps {
+  gap: 4px;
+  max-inline-size: 100%;
+}
+
+.conversation-heading .jump-button {
+  border-radius: 5px;
+  padding: 3px 7px;
+}
+
+.conversation-summary {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 9px;
+}
+
+.conversation-byline {
+  display: flex;
+  flex: 1 1 14rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 12px;
+  min-inline-size: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conversation-byline > span {
+  max-inline-size: min(100%, 28ch);
+}
+
+.conversation-properties {
+  margin-inline-start: auto;
+}
+
+.conversation-properties[open] > summary .icon {
+  rotate: 180deg;
+}
+
+.conversation-properties .conversation-metadata-content {
+  inset-block-start: 100%;
+  inset-inline-end: 0;
+  inline-size: min(32rem, 100%);
+  padding: 12px;
+}
+
+.conversation-properties .facts {
+  gap: 4px 12px;
+}
+
+.conversation-reader,
+.conversation-reader > .conversation-head {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.interaction-thread {
+  max-inline-size: 64rem;
+  padding: 10px clamp(14px, 2.2vw, 28px) 20px;
+}
+
+.interaction-thread .interaction {
+  --interaction-inset: clamp(12px, 1.8vw, 20px);
+  margin-block-end: 16px;
+  border-radius: 0;
+}
+
+.interaction-thread .interaction-head {
+  padding: 7px var(--interaction-inset);
+}
+
+.interaction-thread .interaction-head h2 {
+  font: 550 12px / 1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.interaction-thread .interaction-reading {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px var(--interaction-inset);
+}
+
+.interaction-thread .interaction-message {
+  inline-size: min(100%, 80ch);
+}
+
+.interaction-thread .message-heading {
+  align-items: center;
+  margin-block-end: 5px;
+}
+
+.interaction-thread .interaction-message .who {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: var(--ink);
+  letter-spacing: normal;
+}
+
+.interaction-thread .interaction-message .text {
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.interaction-thread .interaction-message-user {
+  justify-self: end;
+  inline-size: fit-content;
+  max-inline-size: min(100%, 66ch);
+  padding: 9px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--tool);
+  text-align: start;
+}
+
+.interaction-thread .interaction-message-user .text {
+  padding: 0;
+  background: none;
+}
+
+.interaction-thread .message-source-toggle {
+  margin-block-end: 0;
+  font-size: 12px;
+}
+
+.interaction-thread .interaction-process {
+  margin-inline: var(--interaction-inset);
+  border: 0;
+}
+
+.interaction-thread .interaction-head + .interaction-process {
+  margin-block-start: 12px;
+}
+
+.interaction-thread .interaction-process > summary {
+  flex-wrap: wrap;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  min-block-size: 28px;
+  gap: 2px 7px;
+  padding: 3px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.interaction-thread .interaction-process > summary:hover,
+.interaction-thread .interaction-process[open] > summary {
+  border-color: var(--rail);
+  background: var(--tool);
+  color: var(--ink);
+}
+
+.interaction-thread .interaction-steps {
+  padding: 8px 0 0;
+}
+
+.interaction-thread .interaction-count {
+  margin-inline-start: 2px;
+}

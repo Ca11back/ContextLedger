@@ -1,4 +1,12 @@
 const paths = {
+  sessions: 'M4 4h16v12H9l-5 4z M8 8h8 M8 11h5',
+  chart: 'M4 19h16 M7 15v-4 M12 15V5 M17 15V8',
+  requests: 'M7 3h8l4 4v14H7z M14 3v5h5 M10 12h6 M10 16h5',
+  collapse: 'M3 4h18v16H3z M9 4v16 M16 9l-3 3 3 3',
+  expand: 'M3 4h18v16H3z M9 4v16 M14 9l3 3-3 3',
+  filter: 'M3 7h10m4 0h4 M3 17h4m4 0h10 M13 4v6 M8 14v6',
+  human: 'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-2a8 8 0 0 1 16 0v2',
+  key: 'M14 4a5 5 0 1 1-3 9l-7 7H2v-3l7-7a5 5 0 0 1 5-6z M15 8h.1',
   refresh: 'M20 7v5h-5 M20 12a8 8 0 1 0-2.34 5.66',
   down: 'm6 9 6 6 6-6',
   right: 'm9 5 7 7-7 7',

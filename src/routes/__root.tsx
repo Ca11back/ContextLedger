@@ -4,6 +4,7 @@ import brandMark from '../assets/brand/contextledger-mark-128.png';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-600.css';
 import '../styles.css';
+import '../workspace-content.css';
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   head: () => ({
     links: [

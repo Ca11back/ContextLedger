@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { useId, useRef, useState } from 'react';
+import { useId, useState } from 'react';
 import type {
   ActivityOverviewSort,
   ActivityOverviewKey as Key,
@@ -7,7 +7,7 @@ import type {
 } from '../activity-overview-contracts';
 import { type ActivityDay, activityCalendar, hourLabel, hours } from '../client/activity';
 import { overviewDates, overviewMaxDays } from '../client/activity-overview';
-import { calendarDate, recentDays } from '../client/dates';
+import { dateRangeLabel, recentDays } from '../client/dates';
 import { count } from '../client/format';
 import {
   type ActivityRange,
@@ -23,9 +23,8 @@ import {
   WeekdayActivity,
 } from './ActivityCharts';
 import { ActivityConversationRanking } from './ActivityConversationRanking';
+import { DateRangePicker } from './DateRangePicker';
 import { ErrorState, Loading } from './Feedback';
-
-type DateBounds = Pick<ActivityRange, 'from' | 'to'>;
 
 const userValue = ({ source, userId }: User) => JSON.stringify([source, userId]);
 const keyValue = ({ tokenId }: Key) => JSON.stringify(tokenId);
@@ -73,77 +72,6 @@ function MoreButton({
   );
 }
 
-function DateFilter({
-  bounds,
-  apply,
-}: {
-  bounds: DateBounds;
-  apply: (bounds: DateBounds) => void;
-}) {
-  const helpId = useId();
-  const endInput = useRef<HTMLInputElement>(null);
-  const [start, setStart] = useState(() => calendarDate(bounds.from));
-  const [end, setEnd] = useState(() => calendarDate(bounds.to));
-  const [error, setError] = useState(false);
-  return (
-    <form
-      className="overview-dates"
-      action="/activity"
-      method="get"
-      aria-label="活动日期范围"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const next = overviewDates(start, end);
-        setError(next === null);
-        if (next) apply(next);
-        else endInput.current?.focus();
-      }}
-    >
-      <label>
-        <span>开始日期</span>
-        <input
-          name="start"
-          type="date"
-          required
-          value={start}
-          onChange={(event) => {
-            setStart(event.currentTarget.value);
-            setError(false);
-          }}
-        />
-      </label>
-      <label>
-        <span>结束日期</span>
-        <input
-          ref={endInput}
-          name="end"
-          type="date"
-          required
-          min={start || undefined}
-          value={end}
-          aria-invalid={error || undefined}
-          aria-describedby={helpId}
-          onChange={(event) => {
-            setEnd(event.currentTarget.value);
-            setError(false);
-          }}
-        />
-      </label>
-      <button className="ghost" type="submit">
-        应用日期
-      </button>
-      <p
-        id={helpId}
-        className={error ? 'overview-date-error small danger' : 'sr-only'}
-        role={error ? 'alert' : undefined}
-      >
-        {error ? '请选择有效的日期范围，最多 ' : '日期范围最多 '}
-        {overviewMaxDays} 天。
-      </p>
-    </form>
-  );
-}
-
 function HourlyRequests({ day, maxHourly }: { day: ActivityDay; maxHourly: number }) {
   const caption = useId();
   return (
@@ -153,7 +81,14 @@ function HourlyRequests({ day, maxHourly }: { day: ActivityDay; maxHourly: numbe
       </h3>
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll all 24 hours if needed. */}
       <section className="overview-hours-scroll" tabIndex={0} aria-labelledby={caption}>
-        <table className="overview-hours">
+        <table
+          className="overview-hours"
+          style={
+            maxHourly >= 100
+              ? { minInlineSize: `calc(24 * (${count(maxHourly).length}ch + 3px))` }
+              : undefined
+          }
+        >
           <caption id={caption} className="sr-only">
             按小时统计请求数量，本地时间
           </caption>
@@ -296,8 +231,8 @@ export function ActivityOverview() {
     <main className="activity-overview">
       <header className="overview-title">
         <h1>活动总览</h1>
-        <p className="muted small">
-          {calendarDate(range.from)} 至 {calendarDate(range.to)} · 本地时间 ({range.zone})
+        <p className="muted small" role="status">
+          {dateRangeLabel(range)} · 本地时间 ({range.zone})
         </p>
       </header>
       <section className="overview-card overview-filters" aria-label="活动筛选">
@@ -356,8 +291,10 @@ export function ActivityOverview() {
             </button>
           ) : null}
         </div>
-        <DateFilter
-          bounds={range}
+        <DateRangePicker
+          range={{ from: range.from, to: range.to }}
+          validateCustom={overviewDates}
+          maxDays={overviewMaxDays}
           apply={(bounds) => {
             setUser(user);
             setRange({ ...bounds, zone: range.zone });

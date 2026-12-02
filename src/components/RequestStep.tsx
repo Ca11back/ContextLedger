@@ -136,7 +136,10 @@ export function TurnBlock({
     const turn = node.current;
     const box = turn?.closest<HTMLElement>('.transcript-scroll');
     if (anchored && turn && box) {
-      turn.focus({ preventScroll: true });
+      // The anchor can arrive after the user has started editing the list filters.
+      if (!document.activeElement?.closest('[data-editing-conversation-filters]')) {
+        turn.focus({ preventScroll: true });
+      }
       scrollToReaderItem(box, turn);
     }
   }, [anchored]);

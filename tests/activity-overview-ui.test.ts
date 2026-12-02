@@ -143,6 +143,11 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         createElement(QueryClientProvider, { client }, createElement(ActivityOverview)),
       ),
     );
+    expect(html).toContain('aria-pressed="true">最近 30 天</button>');
+    expect(html).toContain('aria-pressed="false">最近 7 天</button>');
+    expect(html).toContain('aria-pressed="false">今天</button>');
+    expect(html).toContain('自定义日期</summary>');
+    expect(html).toContain(`${earlier} 至 ${empty} · 本地时间 (${range.zone})`);
     expect(html.match(/type="radio"/g)).toHaveLength(30);
     expect(html).toContain(`aria-label="${empty} · 0 条请求"`);
     const selected = html.match(new RegExp(`<input[^>]*aria-label="${latest} · 2 条请求"[^>]*>`));

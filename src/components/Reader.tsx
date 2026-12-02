@@ -37,13 +37,43 @@ export function ConversationHeader({
 }) {
   const c = detail.conversation;
   const title = c.title || '（无标题）';
+  const user = c.user || '未知用户';
+  const token = c.token || '未知 Key';
+  const models = c.models.join('、') || '未知模型';
   return (
     <header className="reader-head conversation-head">
+      <p className="conversation-reference">
+        <Icon name="sessions" size={14} />
+        会话 #{c.id}
+      </p>
       <div className="conversation-heading">
         <h1 title={title}>{title}</h1>
         {controls}
       </div>
-      <ConversationMetadata detail={detail} search={search} />
+      <div className="conversation-summary">
+        <p className="conversation-byline">
+          <span title={user}>
+            <Icon name="human" size={14} />
+            <span>{user}</span>
+          </span>
+          <span title={token}>
+            <Icon name="key" size={14} />
+            <span>{token}</span>
+          </span>
+          <span title={models}>
+            {models}
+            {c.moreModels ? ' 等' : ''}
+          </span>
+          <span>{count(c.ownTurns)} 条请求</span>
+        </p>
+        <details className="conversation-properties">
+          <summary className="workspace-disclosure">
+            会话属性
+            <Icon name="down" size={13} />
+          </summary>
+          <ConversationMetadata detail={detail} search={search} />
+        </details>
+      </div>
     </header>
   );
 }

@@ -81,15 +81,10 @@ function SearchBox({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (
-        event.key === '/' &&
-        !event.isComposing &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !isTyping(event.target) &&
-        !modalOpen()
-      ) {
+      const slash =
+        event.key === '/' && !event.ctrlKey && !event.metaKey && !isTyping(event.target);
+      const command = event.key.toLowerCase() === 'k' && (event.ctrlKey || event.metaKey);
+      if ((slash || command) && !event.isComposing && !event.altKey && !modalOpen()) {
         event.preventDefault();
         input.current?.focus();
       }
@@ -204,13 +199,13 @@ function SearchBox({
           }}
           onFocus={() => setExpanded(true)}
           onClick={() => setExpanded(true)}
-          placeholder="搜索会话标题或粘贴请求编号"
+          placeholder="搜索会话、用户、Key 或请求编号"
           aria-controls={showPanel ? `${id}-options` : undefined}
           maxLength={512}
           spellCheck={false}
           autoComplete="off"
         />
-        <kbd title="按 / 键聚焦搜索">/</kbd>
+        <kbd title="按 /、Ctrl+K 或 ⌘K 聚焦搜索">/</kbd>
         <button type="submit" className="search-submit icon-button" aria-label="搜索">
           <Icon name="search" size={15} />
         </button>
@@ -314,63 +309,110 @@ export function TopBar({
 }) {
   const metrics = useQuery(metricsQuery);
   const stats = metrics.data;
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem('cl.sidebar.collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const navId = useId();
+  const toggleLabel = collapsed ? '展开侧栏' : '收起侧栏';
+  const toggleSidebar = () => {
+    setCollapsed(!collapsed);
+    try {
+      window.localStorage.setItem('cl.sidebar.collapsed', String(!collapsed));
+    } catch {
+      /* The control still works when browser storage is unavailable. */
+    }
+  };
+  const inRequests = !activity && search.tab === 'requests';
+  const navItems = [
+    {
+      label: '最近会话',
+      icon: 'sessions',
+      to: '/',
+      current: !activity && !inRequests,
+      search: inRequests ? validateAppSearch({ ...search, tab: undefined, r: undefined }) : search,
+    },
+    { label: '活动总览', icon: 'chart', to: '/activity', current: activity, search: {} },
+    {
+      label: '请求记录',
+      icon: 'requests',
+      to: '/',
+      current: inRequests,
+      search: validateAppSearch({ ...search, tab: 'requests' }),
+    },
+  ] as const;
   return (
-    <header className="topbar">
-      <Link
-        to="/"
-        activeOptions={{ exact: true }}
-        search={{}}
-        className="brand"
-        aria-label="ContextLedger 首页"
-      >
-        <img src={brandMark} alt="" width={28} height={28} />
-        <span>ContextLedger</span>
-      </Link>
-      <nav className="tabs" aria-label="管理视图">
+    <>
+      <aside className="sidebar" data-collapsed={collapsed}>
         <Link
           to="/"
-          search={validateAppSearch({ ...search, tab: undefined })}
-          activeOptions={{ exact: true }}
-          inactiveProps={{
-            'aria-current': !activity && search.tab !== 'requests' ? 'page' : undefined,
-          }}
+          search={{}}
+          className="brand"
+          aria-label="ContextLedger 首页"
+          title="ContextLedger 首页"
         >
-          会话
+          <img src={brandMark} alt="" width={24} height={24} />
+          <span>ContextLedger</span>
         </Link>
-        <Link
-          to="/"
-          search={validateAppSearch({ ...search, tab: 'requests' })}
-          activeOptions={{ exact: true }}
-          inactiveProps={{
-            'aria-current': !activity && search.tab === 'requests' ? 'page' : undefined,
-          }}
-        >
-          请求
-        </Link>
-        <Link to="/activity" activeOptions={{ exact: true, includeSearch: false }}>
-          活动总览
-        </Link>
-      </nav>
-      <SearchBox search={search} go={go} revisitTurn={revisitTurn} />
-      <div className="top-status">
-        <UploadIndicator />
-        {stats && (
-          <span className="quota" title={`共 ${stats.records.toLocaleString()} 条记录`}>
-            {bytes(stats.allocated)} / {bytes(stats.max)}
-            <meter min={0} max={stats.max} value={Math.min(stats.allocated, stats.max)} />
-          </span>
-        )}
-        {stats?.pressure && <span className="danger small">空间紧张，新记录可能被拒绝</span>}
+        <nav id={navId} className="workspace-nav" aria-label="管理视图">
+          {navItems.map((item) => {
+            const current = { 'aria-current': item.current ? ('page' as const) : undefined };
+            return (
+              <Link
+                key={item.icon}
+                to={item.to}
+                search={item.search}
+                activeOptions={{ exact: true, includeSearch: true }}
+                activeProps={current}
+                inactiveProps={current}
+                aria-label={item.label}
+                title={collapsed ? item.label : undefined}
+                data-selected={item.current}
+              >
+                <Icon name={item.icon} size={16} />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </nav>
         <button
           type="button"
-          className="icon-button"
-          aria-label={activity ? '刷新活动总览' : '刷新列表'}
-          title={activity ? '刷新活动总览' : '刷新列表并回到第一页'}
-          onClick={refresh}
+          className="sidebar-toggle"
+          aria-label={toggleLabel}
+          aria-controls={navId}
+          aria-expanded={!collapsed}
+          onClick={toggleSidebar}
+          title={toggleLabel}
         >
-          <Icon name="refresh" />
+          <Icon name={collapsed ? 'expand' : 'collapse'} size={17} />
+          <span>{toggleLabel}</span>
         </button>
-      </div>
-    </header>
+      </aside>
+      <header className="topbar">
+        <SearchBox search={search} go={go} revisitTurn={revisitTurn} />
+        <div className="top-status">
+          <UploadIndicator />
+          {stats && (
+            <span className="quota" title={`共 ${stats.records.toLocaleString()} 条记录`}>
+              {bytes(stats.allocated)} / {bytes(stats.max)}
+              <meter min={0} max={stats.max} value={Math.min(stats.allocated, stats.max)} />
+            </span>
+          )}
+          {stats?.pressure && <span className="danger small">空间紧张，新记录可能被拒绝</span>}
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={activity ? '刷新活动总览' : '刷新列表'}
+            title={activity ? '刷新活动总览' : '刷新列表并回到第一页'}
+            onClick={refresh}
+          >
+            <Icon name="refresh" />
+          </button>
+        </div>
+      </header>
+    </>
   );
 }

@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { InfiniteQueryObserver } from '@tanstack/react-query';
-import { calendarDate, customDates, recentDays } from '../src/client/dates';
+import { appliedConversationFilters } from '../src/client/conversation-filters';
+import { calendarDate, customDates, dateRangeLabel, recentDays } from '../src/client/dates';
 import {
   conversationsQuery,
   createDashboardQueryClient,
@@ -115,10 +116,52 @@ test('date presets use local calendar days and custom ranges include the entire 
   expect(calendarDate(today.from)).toBe('2026-01-03');
   expect(calendarDate(week.from)).toBe('2025-12-28');
   expect(week.to).toBe(new Date(2026, 0, 4).getTime() - 1);
+  expect(dateRangeLabel({})).toBe('全部时间');
+  expect(dateRangeLabel(today)).toBe('2026-01-03');
+  expect(dateRangeLabel(week)).toBe('2025-12-28 至 2026-01-03');
+  expect(dateRangeLabel({ to: week.to })).toBe('不限开始 至 2026-01-03');
+  expect(dateRangeLabel({ from: week.from })).toBe('2025-12-28 至 不限结束');
   expect(customDates('2025-12-28', '2026-01-03')).toEqual(week);
   expect(customDates('', '2026-01-03')).toEqual({ to: week.to, from: undefined });
   expect(customDates('2026-01-03', '2026-01-01')).toBeNull();
   expect(customDates('2026-02-29', '')).toBeNull();
+});
+
+test('conversation chips describe each criterion and remove only that criterion', () => {
+  const now = new Date(2026, 0, 3, 12);
+  const search = validateAppSearch({
+    ...recentDays(7, now),
+    kind: 'subagent',
+    title: '部署记录',
+    user: 'demo',
+    token: 'audit',
+    model: 'review',
+    sort: 'cost',
+    c: 12,
+    t: 3,
+  });
+  const filters = appliedConversationFilters(search, now);
+  expect(filters.map(({ label }) => label)).toEqual([
+    '最近 7 天',
+    '子代理',
+    '用户：demo',
+    '令牌：audit',
+    '模型：review',
+    '标题：部署记录',
+    '费用从高到低',
+  ]);
+  expect(filters[0]?.detail).toBe('2025-12-28 至 2026-01-03');
+  for (const { key, remove } of filters) {
+    const next = validateAppSearch({ ...search, ...remove });
+    expect([next.c, next.t]).toEqual([12, 3]);
+    expect(appliedConversationFilters(next, now)).toEqual(
+      filters.filter((filter) => filter.key !== key),
+    );
+  }
+  expect(appliedConversationFilters({ to: search.to }, now).map(({ label }) => label)).toEqual([
+    '日期：不限开始 至 2026-01-03',
+  ]);
+  expect(appliedConversationFilters({ c: 12, t: 3 }, now)).toEqual([]);
 });
 
 test('a clock change at local midnight stays within each selected calendar day', () => {

@@ -1,4 +1,15 @@
-type DateRange = { from?: number; to?: number };
+export type DateRange = { from?: number; to?: number };
+
+export const datePresets = [
+  { days: 1, label: '今天' },
+  { days: 7, label: '最近 7 天' },
+  { days: 30, label: '最近 30 天' },
+] as const;
+
+export function matchesDatePreset({ from, to }: DateRange, days: number, now?: Date) {
+  const bounds = recentDays(days, now);
+  return bounds.from === from && bounds.to === to;
+}
 
 /** Browser-local calendar days, including across daylight-saving changes. */
 export function recentDays(days: number, now = new Date()): Required<DateRange> {
@@ -18,6 +29,14 @@ export function calendarDate(value: number | undefined) {
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+export function dateRangeLabel({ from, to }: DateRange) {
+  if (from === undefined && to === undefined) return '全部时间';
+  const start = calendarDate(from);
+  const end = calendarDate(to);
+  if (start && start === end) return start;
+  return `${start || '不限开始'} 至 ${end || '不限结束'}`;
 }
 
 function dateBound(value: string, end: boolean) {

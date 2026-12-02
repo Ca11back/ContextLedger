@@ -1,0 +1,37 @@
+.range-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.range-picker:has(> .date-filter[open]) {
+  flex-basis: 100%;
+}
+
+.range-picker .chip {
+  min-block-size: 24px;
+}
+
+.range-picker .chip[aria-pressed="true"],
+.range-picker .chip[data-custom-active] {
+  border-color: var(--lineage);
+  background: var(--lineage-soft);
+  color: var(--lineage-ink);
+}
+
+.range-picker .date-fields p {
+  flex-basis: 100%;
+}
+
+.range-picker .date-fields input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.active-date-range {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}

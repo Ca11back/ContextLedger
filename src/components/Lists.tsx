@@ -1,9 +1,11 @@
 import { useQuery } from '@tanstack/react-query';
-import { Link } from '@tanstack/react-router';
-import { useEffect, useId, useRef, useState } from 'react';
-import { calendarDate, customDates, recentDays } from '../client/dates';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { metadataFilterFields } from '../client/conversation-filters';
+import { calendarDate, customDates } from '../client/dates';
 import {
   cost,
+  dateTime,
   exactTokens,
   formatTokens,
   partialChargeNote,
@@ -12,15 +14,35 @@ import {
   when,
 } from '../client/format';
 import { conversationsQuery, requestsQuery } from '../client/queries';
-import { type AppSearch, hasFilters, validateAppSearch } from '../client/search';
+import { type AppSearch, hasFilters, openAt, validateAppSearch } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
+import { ConversationFilters } from './ConversationFilters';
+import { DateRangePicker } from './DateRangePicker';
 import { EmptyState, ErrorState, Loading } from './Feedback';
+import { Icon } from './Icon';
 
 type Navigate = (next: AppSearch) => void;
 
-const kindLabels = { main: '主会话', subagent: '子代理' } as const;
-const fieldLabels = { user: '用户', token: '令牌', model: '模型' } as const;
-const filterFields = ['user', 'token', 'model'] as const;
+const listClock = new Intl.DateTimeFormat('zh-CN', {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const listDate = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+});
+
+function canOpenLatest(search: AppSearch) {
+  return (
+    search.tab === undefined &&
+    search.c === undefined &&
+    search.r === undefined &&
+    search.sort === undefined &&
+    !hasFilters(search)
+  );
+}
 
 function Chip({ on, label, onClick }: { on: boolean; label: string; onClick: () => void }) {
   return (
@@ -36,154 +58,29 @@ function Chip({ on, label, onClick }: { on: boolean; label: string; onClick: () 
   );
 }
 
-function DateFilters({ search, go }: { search: AppSearch; go: Navigate }) {
-  const id = useId();
-  const [invalid, setInvalid] = useState(false);
-  const rangeSet = search.from !== undefined || search.to !== undefined;
-  const from = calendarDate(search.from);
-  const to = calendarDate(search.to);
-  return (
-    <>
-      {([1, 7] as const).map((days) => {
-        const range = recentDays(days);
-        const on = search.from === range.from && search.to === range.to;
-        return (
-          <Chip
-            key={days}
-            label={days === 1 ? '今天' : '最近 7 天'}
-            on={on}
-            onClick={() =>
-              go({ ...search, ...(on ? { from: undefined, to: undefined } : recentDays(days)) })
-            }
-          />
-        );
-      })}
-      <details className="date-filter">
-        <summary id={`${id}-label`} className="chip">
-          自定义日期
-        </summary>
-        <form
-          method="get"
-          action="/"
-          aria-labelledby={`${id}-label`}
-          className="date-fields"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const form = event.currentTarget;
-            const fields = new FormData(form);
-            const range = customDates(String(fields.get('start')), String(fields.get('end')));
-            if (!range) {
-              setInvalid(true);
-              return;
-            }
-            setInvalid(false);
-            form.closest('details')?.removeAttribute('open');
-            go({ ...search, ...range });
-          }}
-        >
-          <div>
-            <label htmlFor={`${id}-start`}>开始日期</label>
-            <input id={`${id}-start`} type="date" name="start" defaultValue={from} />
-          </div>
-          <div>
-            <label htmlFor={`${id}-end`}>结束日期</label>
-            <input id={`${id}-end`} type="date" name="end" defaultValue={to} />
-          </div>
-          <button className="ghost small" type="submit">
-            应用
-          </button>
-          {invalid && (
-            <p className="danger small" role="alert">
-              请输入有效日期，结束日期须等于或晚于开始日期。
-            </p>
-          )}
-        </form>
-      </details>
-      {rangeSet && (
-        <Chip
-          on
-          label={`${from || '不限开始'} 至 ${to || '不限结束'} ×`}
-          onClick={() => go({ ...search, from: undefined, to: undefined })}
-        />
-      )}
-    </>
-  );
-}
-
-function FilterBar({
-  search,
-  go,
-  conversations,
-}: {
-  search: AppSearch;
-  go: Navigate;
-  conversations: boolean;
-}) {
-  const title = conversations ? search.title : undefined;
+function RequestFilters({ search, go }: { search: AppSearch; go: Navigate }) {
   return (
     <search aria-label="筛选列表">
       <fieldset className="filters">
         <legend className="sr-only">筛选</legend>
-        {conversations && (
-          <fieldset className="sort">
-            <legend className="sr-only">排序</legend>
-            <Chip
-              on={search.sort === undefined}
-              label="最近"
-              onClick={() => go({ ...search, sort: undefined })}
-            />
-            <Chip
-              on={search.sort === 'cost'}
-              label="Quota 从高到低"
-              onClick={() => go({ ...search, sort: 'cost' })}
-            />
-          </fieldset>
-        )}
-        <DateFilters search={search} go={go} />
-        {conversations &&
-          (['main', 'subagent'] as const).map((kind) => (
-            <Chip
-              key={kind}
-              on={search.kind === kind}
-              label={kindLabels[kind]}
-              onClick={() => go({ ...search, kind: search.kind === kind ? undefined : kind })}
-            />
-          ))}
-        {!conversations && (
-          <Chip
-            on={search.status === 'error'}
-            label="请求失败"
-            onClick={() =>
-              go({ ...search, status: search.status === 'error' ? undefined : 'error' })
-            }
-          />
-        )}
-        {title && (
-          <Chip on label={`标题：${title} ×`} onClick={() => go({ ...search, title: undefined })} />
-        )}
-        {title && title.length <= 256 && (
-          <details className="metadata-filter">
-            <summary className="chip">改按其他字段</summary>
-            <div className="metadata-options">
-              {filterFields.map((key) => (
-                <button
-                  type="button"
-                  key={key}
-                  className="link small"
-                  onClick={() => go({ ...search, title: undefined, [key]: title })}
-                >
-                  {fieldLabels[key]}
-                </button>
-              ))}
-            </div>
-          </details>
-        )}
-        {filterFields.map((key) =>
+        <DateRangePicker
+          range={search}
+          validateCustom={customDates}
+          apply={(range) => go({ ...search, ...range })}
+          clear={() => go({ ...search, from: undefined, to: undefined })}
+          showRange
+        />
+        <Chip
+          on={search.status === 'error'}
+          label="请求失败"
+          onClick={() => go({ ...search, status: search.status === 'error' ? undefined : 'error' })}
+        />
+        {metadataFilterFields.map(({ key, label }) =>
           search[key] ? (
             <Chip
               key={key}
               on
-              label={`${fieldLabels[key]}：${search[key]} ×`}
+              label={`${label}：${search[key]} ×`}
               onClick={() => go({ ...search, [key]: undefined })}
             />
           ) : null,
@@ -210,13 +107,18 @@ function FilterBar({
   );
 }
 
-function useListPage() {
-  const [cursors, setCursors] = useState<string[]>([]);
+function useListPage(resetKey?: string) {
+  const [page, setPage] = useState({ resetKey, cursors: [] as string[] });
   const ref = useRef<HTMLElement>(null);
+  if (page.resetKey !== resetKey) setPage({ resetKey, cursors: [] });
+  useLayoutEffect(() => {
+    if (resetKey !== undefined) ref.current?.scrollTo({ top: 0 });
+  }, [resetKey]);
   const open = (next: string[]) => {
-    setCursors(next);
+    setPage({ resetKey, cursors: next });
     ref.current?.scrollTo({ top: 0 });
   };
+  const { cursors } = page;
   return { cursors, cursor: cursors.at(-1), ref, open };
 }
 
@@ -284,22 +186,44 @@ function useRowKeys(ids: number[], current: number | undefined, open: (id: numbe
   }, [ids, current, open]);
 }
 
-export function ConversationList({ search, go }: { search: AppSearch; go: Navigate }) {
-  const page = useListPage();
+export function ConversationList({
+  search,
+  go,
+  resetKey,
+}: {
+  search: AppSearch;
+  go: Navigate;
+  resetKey?: string;
+}) {
+  const page = useListPage(resetKey);
   const query = useQuery(conversationsQuery(search, page.cursor));
+  const navigate = useNavigate({ from: '/' });
   const rows = query.data?.rows ?? [];
-  const target = (id: number) =>
-    validateAppSearch({ ...search, c: id, t: undefined, r: undefined });
+  const filtered = hasFilters(search);
+  const target = (id: number) => openAt(search, id);
   const open = (id: number) => go(target(id));
+  const latest = page.cursor === undefined && query.isSuccess ? rows[0]?.id : undefined;
+  const openLatest = canOpenLatest(search);
+  useEffect(() => {
+    if (!openLatest || latest === undefined) return;
+    void navigate({
+      to: '/',
+      replace: true,
+      resetScroll: false,
+      search: (current) => (canOpenLatest(current) ? openAt(current, latest) : current),
+    });
+  }, [latest, navigate, openLatest]);
   useRowKeys(
     rows.map((row) => row.id),
     search.c,
     open,
   );
+  const now = Date.now();
+  const today = calendarDate(now);
   return (
-    <nav ref={page.ref} className="list" aria-label="会话列表">
+    <nav ref={page.ref} className="list conversation-index" aria-label="会话列表">
       <div className="list-controls">
-        <FilterBar search={search} go={go} conversations />
+        <ConversationFilters search={search} />
         <ListPager page={page} next={query.data?.cursor} />
       </div>
       {query.isPending ? (
@@ -307,7 +231,7 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
       ) : query.isError && !query.data ? (
         <ErrorState error={query.error} retry={() => void query.refetch()} />
       ) : rows.length === 0 ? (
-        hasFilters(search) ? (
+        filtered ? (
           <EmptyState title="没有符合条件的会话">换个筛选条件，或清除筛选。</EmptyState>
         ) : (
           <EmptyState title="还没有收到记录">
@@ -315,61 +239,101 @@ export function ConversationList({ search, go }: { search: AppSearch; go: Naviga
           </EmptyState>
         )
       ) : (
-        <ul className="rows">
-          {rows.map((row) => (
-            <li key={row.id}>
-              <Link
-                to="/"
-                activeOptions={{ exact: true }}
-                search={target(row.id)}
-                className="row"
-                aria-current={search.c === row.id ? 'true' : undefined}
-              >
-                <span className="row-title">{row.title || '（无标题）'}</span>
-                <span className="row-meta">
-                  <span>{row.user || '未知用户'}</span>
-                  <span>{row.models[0] ?? '未知模型'}</span>
-                  <span>{row.ownTurns} 条请求</span>
-                  <span>{when(row.lastAt)}</span>
-                  {cost(row.charge, row.chargeUsd) && (
-                    <span
-                      className="cost"
-                      title={`网关计费，非上游成本${row.chargePartial ? `；${partialChargeNote}` : ''}`}
-                    >
-                      {cost(row.charge, row.chargeUsd)}
+        <ul className="rows conversation-index-rows">
+          {rows.map((row, index) => {
+            const day = calendarDate(row.lastAt);
+            const showDay =
+              search.sort === undefined && calendarDate(rows[index - 1]?.lastAt) !== day;
+            const title = row.title || '（无标题）';
+            const user = row.user || '未知用户';
+            const token = row.token || '未知 Key';
+            const totalCost = search.sort === 'cost' ? cost(row.charge, row.chargeUsd) : null;
+            return (
+              <li key={row.id}>
+                {showDay && (
+                  <h3 className="conversation-index-date">
+                    <time dateTime={day}>
+                      {day === today ? '今天' : listDate.format(row.lastAt)}
+                    </time>
+                  </h3>
+                )}
+                <Link
+                  to="/"
+                  activeOptions={{ exact: true }}
+                  search={target(row.id)}
+                  resetScroll={false}
+                  className="row conversation-index-row"
+                  aria-current={search.c === row.id ? 'true' : undefined}
+                >
+                  <span className="row-title" title={title}>
+                    {title}
+                  </span>
+                  <span className="conversation-index-identity">
+                    <span title={user}>{user}</span>
+                    <span title={token}>
+                      <Icon name="key" size={12} />
+                      <span>{token}</span>
                     </span>
-                  )}
-                  {row.subagentOf && (
-                    <span className="tag lineage">
-                      子代理{row.agentName ? ` · ${row.agentName}` : ''} · 由 #{row.subagentOf.id}{' '}
-                      启动
-                    </span>
-                  )}
-                  {row.forkedFrom && (
-                    <span className="tag lineage">分自会话 #{row.forkedFrom.id}</span>
-                  )}
-                  {row.forkedFromThread && (
-                    <span className="tag lineage">客户端声明分自 #{row.forkedFromThread.id}</span>
-                  )}
-                  {row.branchCount > 0 && (
-                    <span className="tag lineage">{row.branchCount} 个分支</span>
-                  )}
-                  {row.subagentCount > 0 && (
-                    <span className="tag lineage">{row.subagentCount} 个子代理</span>
-                  )}
-                  {row.hasError && <span className="tag danger">最新请求失败</span>}
-                </span>
-              </Link>
-            </li>
-          ))}
+                  </span>
+                  <time
+                    className="conversation-index-time"
+                    dateTime={new Date(row.lastAt).toISOString()}
+                    title={dateTime(row.lastAt)}
+                  >
+                    {search.sort ? when(row.lastAt, now) : listClock.format(row.lastAt)}
+                  </time>
+                  <span className="row-meta">
+                    {search.sort === 'cost' &&
+                      (totalCost ? (
+                        <span
+                          className="cost"
+                          title={`网关计费，非上游成本${row.chargePartial ? `；${partialChargeNote}` : ''}`}
+                        >
+                          {totalCost}
+                        </span>
+                      ) : (
+                        <span>费用未知</span>
+                      ))}
+                    {row.subagentOf && (
+                      <span className="tag lineage">
+                        子代理{row.agentName ? ` · ${row.agentName}` : ''} · 由 #{row.subagentOf.id}{' '}
+                        启动
+                      </span>
+                    )}
+                    {row.forkedFrom && (
+                      <span className="tag lineage">分自会话 #{row.forkedFrom.id}</span>
+                    )}
+                    {row.forkedFromThread && (
+                      <span className="tag lineage">客户端声明分自 #{row.forkedFromThread.id}</span>
+                    )}
+                    {row.branchCount > 0 && (
+                      <span className="tag lineage">{row.branchCount} 个分支</span>
+                    )}
+                    {row.subagentCount > 0 && (
+                      <span className="tag lineage">{row.subagentCount} 个子代理</span>
+                    )}
+                    {row.hasError && <span className="tag danger">最新请求失败</span>}
+                  </span>
+                </Link>
+              </li>
+            );
+          })}
         </ul>
       )}
     </nav>
   );
 }
 
-export function RequestList({ search, go }: { search: AppSearch; go: Navigate }) {
-  const page = useListPage();
+export function RequestList({
+  search,
+  go,
+  resetKey,
+}: {
+  search: AppSearch;
+  go: Navigate;
+  resetKey?: string;
+}) {
+  const page = useListPage(resetKey);
   const query = useQuery(requestsQuery(search, page.cursor));
   const rows = query.data?.rows ?? [];
   const target = (row: (typeof rows)[number]) =>
@@ -395,7 +359,7 @@ export function RequestList({ search, go }: { search: AppSearch; go: Navigate })
   return (
     <nav ref={page.ref} className="list" aria-label="请求列表">
       <div className="list-controls">
-        <FilterBar search={search} go={go} conversations={false} />
+        <RequestFilters search={search} go={go} />
         <ListPager page={page} next={query.data?.cursor} />
       </div>
       {query.isPending ? (

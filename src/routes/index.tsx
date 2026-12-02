@@ -12,6 +12,7 @@ import { type AppSearch, appSearchSchema, openAt, validateAppSearch } from '../c
 import { CaughtError, EmptyState, Loading } from '../components/Feedback';
 import { ConversationList, RequestList } from '../components/Lists';
 import { ConversationReader, RequestReader } from '../components/Reader';
+import { SplitWorkspace } from '../components/SplitWorkspace';
 import { TopBar } from '../components/TopBar';
 
 export const Route = createFileRoute('/')({
@@ -77,14 +78,15 @@ function App() {
     (next: AppSearch) => void navigate({ search: validateAppSearch({ ...next }) }),
     [navigate],
   );
+  const firstPage = (search.tab === 'requests' ? requestsQuery : conversationsQuery)(search);
   const refresh = () => {
     for (const key of ['conversations', 'requests'])
       void client.invalidateQueries({ queryKey: [key], refetchType: 'none' });
+    void client.refetchQueries({ queryKey: firstPage.queryKey, type: 'active', exact: true });
     for (const key of ['metrics', 'uploads']) void client.invalidateQueries({ queryKey: [key] });
     setListVersion((version) => version + 1);
   };
-  const listKey = (search.tab === 'requests' ? requestsQuery : conversationsQuery)(search)
-    .queryKey[1];
+  const listKey = firstPage.queryKey[1];
   return (
     <div className="app">
       <TopBar
@@ -93,12 +95,16 @@ function App() {
         refresh={refresh}
         revisitTurn={() => setReaderVersion((version) => version + 1)}
       />
-      <div className="main">
-        {search.tab === 'requests' ? (
-          <RequestList key={`${listVersion}:${listKey}`} search={search} go={go} />
-        ) : (
-          <ConversationList key={`${listVersion}:${listKey}`} search={search} go={go} />
-        )}
+      <SplitWorkspace
+        tab={search.tab === 'requests' ? 'requests' : 'conversations'}
+        list={
+          search.tab === 'requests' ? (
+            <RequestList resetKey={`${listVersion}:${listKey}`} search={search} go={go} />
+          ) : (
+            <ConversationList resetKey={`${listVersion}:${listKey}`} search={search} go={go} />
+          )
+        }
+      >
         <main className="reader">
           <CatchBoundary getResetKey={() => `${search.c}:${search.r}`} errorComponent={ReaderError}>
             {search.c !== undefined ? (
@@ -120,7 +126,7 @@ function App() {
             )}
           </CatchBoundary>
         </main>
-      </div>
+      </SplitWorkspace>
     </div>
   );
 }

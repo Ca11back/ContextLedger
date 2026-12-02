@@ -31,7 +31,7 @@ type OpenRaw = (recordId: number, title: string) => void;
 type Branches = Map<number, ConversationDetail['branchesPreview']>;
 
 const messageLabels = {
-  user: '用户',
+  user: '用户提问',
   assistant: '最终答复',
   refusal: '拒绝回答',
 };
@@ -77,7 +77,10 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
   return (
     <div className={`interaction-message interaction-message-${message.kind}`}>
       <div className="message-heading">
-        <h3 className="who">{label}</h3>
+        <h3 className="who">
+          <Icon name={message.kind === 'user' ? 'human' : 'agent'} size={14} />
+          {label}
+        </h3>
         {text && (
           <SourceToggle
             pressed={showSource}
@@ -264,6 +267,7 @@ export function InteractionCard({
     >
       <header className="interaction-head">
         <h2>
+          <span className="sr-only">交互时间 </span>
           <time dateTime={new Date(summary.firstAt).toISOString()}>
             {dateTime(summary.firstAt)}
           </time>
@@ -296,9 +300,9 @@ export function InteractionCard({
         onToggle={(event) => setProcessOpen(event.currentTarget.open)}
       >
         <summary>
+          <Icon name="down" size={14} />
           <span>执行过程</span>
           <span className="interaction-count">{summary.stepCount.toLocaleString()} 条请求</span>
-          <Icon name="down" size={15} />
         </summary>
         {processOpen && (
           <InteractionSteps
