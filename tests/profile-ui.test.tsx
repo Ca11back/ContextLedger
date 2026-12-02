@@ -20,6 +20,7 @@ import {
 import {
   conversationsQuery,
   createDashboardQueryClient,
+  interactionRequestsQuery,
   interactionStepsQuery,
   recordViewQuery,
   requestQuery,
@@ -29,6 +30,7 @@ import { type AppSearch, appSearchSchema } from '../src/client/search';
 import type { MessageView } from '../src/client/transcript';
 import { CaughtError } from '../src/components/Feedback';
 import { InteractionCard } from '../src/components/InteractionReader';
+import { InteractionRequests } from '../src/components/InteractionRequests';
 import { ConversationList, RequestList } from '../src/components/Lists';
 import { Message } from '../src/components/Message';
 import { MessageMarkdown } from '../src/components/MessageMarkdown';
@@ -1064,7 +1066,12 @@ test('jump controls stay visible and activity announces a dialog', () => {
   expect(html).toContain('aria-haspopup="dialog">会话活动</button>');
 });
 
-function renderInteraction(messages: InteractionMessage[], anchor?: number, failed = false) {
+function renderInteraction(
+  messages: InteractionMessage[],
+  anchor?: number,
+  failed = false,
+  focused = false,
+) {
   const summary: InteractionSummary = {
     id: 1,
     firstTurn: 1,
@@ -1095,6 +1102,7 @@ function renderInteraction(messages: InteractionMessage[], anchor?: number, fail
             id={1}
             summary={summary}
             anchor={anchor}
+            focused={focused}
             search={{}}
             branches={new Map()}
             openRaw={() => {}}
@@ -1141,6 +1149,88 @@ test('a grouped interaction exposes chronological prompts and the final reply wi
   expect(html).not.toContain('<b>终稿');
 });
 
+test('a prompt has one collapsed context disclosure immediately before it', () => {
+  const html = renderInteraction([
+    {
+      ...readingMessage,
+      id: 'first-question',
+      kind: 'user',
+      turnIndex: 1,
+      text: '第一条提问',
+    },
+    {
+      ...readingMessage,
+      id: 'first-answer',
+      kind: 'assistant',
+      turnIndex: 2,
+      text: '已收到第一条',
+    },
+    {
+      ...readingMessage,
+      id: 'later-question',
+      kind: 'user',
+      turnIndex: 3,
+      text: '补充提问',
+      inputContext: [
+        {
+          id: 'time',
+          kind: 'client_time',
+          label: '客户端时间',
+          source: { turnIndex: 3, recordId: 43, messageIndex: 4, partIndex: 0 },
+          continuation: 'lazy-time',
+        },
+        {
+          id: 'env',
+          kind: 'environment_context',
+          label: '环境上下文',
+          source: { turnIndex: 3, recordId: 43, messageIndex: 5, partIndex: 0 },
+          continuation: 'lazy-env',
+        },
+      ],
+    },
+  ]);
+  expect(html.indexOf('已收到第一条')).toBeLessThan(html.indexOf('输入上下文'));
+  expect(html.indexOf('输入上下文')).toBeLessThan(html.indexOf('补充提问'));
+  expect(html.match(/<details class="interaction-context">/g)).toHaveLength(1);
+  expect(html.match(/context-source">请求 3</g)).toHaveLength(1);
+  expect(html).toContain(
+    '</summary></details><div class="interaction-message interaction-message-user">',
+  );
+  expect(html).not.toContain('interaction-context-body');
+  expect(html).not.toContain('lazy-env');
+  expect(html).not.toContain('interaction-steps');
+});
+
+test('opening the request list mounts only the request rows', () => {
+  const client = createDashboardQueryClient();
+  client.setQueryData(interactionRequestsQuery(1, 1).queryKey, {
+    pages: [{ turns: [summaryOf({ turnIndex: 6, failed: true })], cursor: null }],
+    pageParams: [null],
+  });
+  try {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WithRouter>
+          <InteractionRequests id={1} interaction={1} search={{}} openRaw={() => {}} />
+        </WithRouter>
+      </QueryClientProvider>,
+    );
+    expect(html).toContain('请求 6');
+    expect(html).toContain('请求失败');
+    expect(html).not.toContain('interaction-request-body');
+    expect(html).not.toContain('interaction-process');
+  } finally {
+    client.clear();
+  }
+});
+
+test('a focused interaction link starts at the heading with execution closed', () => {
+  const html = renderInteraction([], undefined, false, true);
+  expect(html).toContain('class="interaction interaction-target"');
+  expect(html).toContain('<h2 tabindex="-1">');
+  expect(html).not.toContain('class="interaction-steps"');
+});
+
 test('a tool-only interaction leaves the final reply unknown and a request link reveals the failed step', () => {
   const html = renderInteraction([], 6, true);
   expect(html).toContain('未见最终答复');
@@ -1149,6 +1239,7 @@ test('a tool-only interaction leaves the final reply unknown and a request link 
   expect(html).toContain('req-6');
   expect(html).toContain('请求失败');
   expect(html).toContain('原始数据');
+  expect(html).not.toContain('请求详情');
 });
 
 test('the interaction shows a recorded refusal as its own outcome', () => {

@@ -23,12 +23,16 @@ import { LedgerError } from './errors';
 import { adminHttp } from './http';
 import {
   existingInteraction,
+  type InteractionPresentation,
   interactionAnchor,
   interactionMessages,
+  interactionPresentation,
   interactions,
+  isTimelinePromptReplay,
+  timelineMessageIds,
 } from './interaction-api';
 import { type Completeness, normalizeEnvelope } from './normalize';
-import type { NormalizedMessage } from './normalize/types';
+import type { NormalizedMessage, NormalizedRequest } from './normalize/types';
 import {
   bad,
   boundedJson,
@@ -36,6 +40,7 @@ import {
   CONTENT_BUDGET,
   decode,
   encode,
+  inputContextId,
   integer,
   numbers,
   page,
@@ -683,6 +688,38 @@ function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
     ...normalized.output.map((message) => ({ message, leadingHistory: false })),
   ];
 }
+
+function processMessages(
+  store: Ledger,
+  row: RequestDb,
+  presentation: InteractionPresentation,
+): DisplayMessage[] {
+  const normalized = normalizeRecord(store, row.id);
+  const boundary = requestHistoryBoundary(store, normalized, row);
+  const visible = timelineMessageIds(store, presentation, row.id);
+  const input = normalized.input.slice(boundary).filter((message) => {
+    if (visible.has(`${message.side}:${message.index}`)) return false;
+    if (message.codexTurnAborted) return true;
+    if (message.kind === 'system' || message.kind === 'context') return false;
+    if (
+      message.kind === 'user' &&
+      message.itemIdHash &&
+      message.wireItemType === 'message' &&
+      isTimelinePromptReplay(
+        store,
+        row.id,
+        message.index,
+        hash(message.itemIdHash + message.itemHash),
+        presentation.useStarts,
+      )
+    )
+      return false;
+    return true;
+  });
+  const output = normalized.output.filter((message) => !visible.has(`output:${message.index}`));
+  return [...input, ...output].map((message) => ({ message, leadingHistory: false }));
+}
+
 function messageId(row: RequestDb, message: NormalizedMessage) {
   return `${row.id}:${message.side}:${message.index}`;
 }
@@ -695,7 +732,10 @@ function renderTextChunk(
   const [recordId, side, index, partIndex, offset] = position;
   if (offset > text.length || splitsSurrogate(text, offset)) bad('invalid_continuation');
   const result: TextChunk = {
-    messageId: `${recordId}:${side}:${index}`,
+    messageId:
+      position[5] === 'input-context'
+        ? inputContextId(recordId, index, partIndex)
+        : `${recordId}:${side}:${index}`,
     partIndex,
     offset,
     text: '',
@@ -731,6 +771,13 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
     !['input', 'output'].includes(p[1]) ||
     (p.length !== 5 &&
       !(
+        p.length === 7 &&
+        p[1] === 'input' &&
+        p[5] === 'input-context' &&
+        Number.isSafeInteger(p[6]) &&
+        p[6] >= 0
+      ) &&
+      !(
         (p.length === 6 ||
           (p.length === 7 &&
             p[1] === 'output' &&
@@ -744,8 +791,22 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
   for (const i of [0, 2, 3, 4])
     if (!Number.isSafeInteger(p[i]) || p[i] < 0) bad('invalid_continuation');
   const position = p as TextPosition;
-  const [recordId, side, index, part, , view, replayDigest] = position;
+  const [recordId, side, index, part, , view, viewEvidence] = position;
   const row = existingRequest(store, recordId);
+  if (view === 'input-context' && typeof viewEvidence === 'number') {
+    if (
+      !store.db
+        .query(`SELECT 1 FROM interaction_input_context
+          WHERE request_id=? AND prompt_index=? AND message_index=? AND part_index=?`)
+        .get(recordId, viewEvidence, index, part)
+    )
+      throw new LedgerError(404, 'message_not_found');
+    const context = normalizeRecord(store, recordId).input[index]?.codexContext?.find(
+      ({ partIndex }) => partIndex === part,
+    );
+    if (context === undefined) throw new LedgerError(404, 'message_not_found');
+    return renderTextChunk(store, position, context.text, CONTENT_BUDGET);
+  }
   if (view === 'interaction') {
     if (
       !store.db
@@ -755,8 +816,8 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
         .get(recordId, side, index)
     )
       throw new LedgerError(404, 'message_not_found');
-    const replay = replayDigest === undefined ? null : replyReplaySource(store.db, recordId, index);
-    if (replayDigest !== undefined && replay?.digest !== replayDigest)
+    const replay = viewEvidence === undefined ? null : replyReplaySource(store.db, recordId, index);
+    if (viewEvidence !== undefined && replay?.digest !== viewEvidence)
       throw new LedgerError(404, 'message_not_found');
     const message = replay
       ? normalizeRecord(store, replay.request_id).input[replay.message_index]
@@ -764,9 +825,7 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
     if (!message) throw new LedgerError(404, 'message_not_found');
     return renderTextChunk(store, position, interactionText(message), CONTENT_BUDGET);
   }
-  const message = messages(store, row).find(
-    (m) => m.message.side === side && m.message.index === index,
-  )?.message;
+  const message = normalizeRecord(store, row.id)[side][index];
   if (!message) throw new LedgerError(404, 'message_not_found');
   const text = message.parts[part]?.text;
   if (text === undefined) bad('invalid_continuation');
@@ -783,19 +842,100 @@ export function fragments(
   const first = start(store, conversationId, params);
   return fragmentPage(store, conversationId, first, params.get('cursor'));
 }
+function interactionRequestList(
+  store: Ledger,
+  conversationId: number,
+  params: URLSearchParams,
+): TurnList {
+  const groupId = integer(params.get('interaction'), 0, 1);
+  if (!groupId || params.has('anchor') || params.has('turn')) bad();
+  existingInteraction(store, conversationId, groupId);
+  const limit = integer(params.get('limit'), 30, 1, 50);
+  const scope = `interaction-requests:${conversationId}:${groupId}`;
+  let after = 0;
+  const cursor = params.get('cursor');
+  if (cursor !== null) {
+    const position = decode<unknown>(store, cursor, scope);
+    numbers(position, 1);
+    after = position[0]!;
+  }
+  const rows = store.db
+    .query<RequestDb, [number, number, number]>(
+      `SELECT ${scopedRequestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+     WHERE s.group_id=? AND s.turn_index>? ORDER BY s.turn_index LIMIT ?`,
+    )
+    .all(groupId, after, limit + 1);
+  const result = page(store, rows, limit, scope, turnView, (row) => [row.turn_index]);
+  return { turns: result.rows, cursor: result.cursor };
+}
+
+type FragmentView = 'full' | 'process' | 'input' | 'history';
+
+function requestHistoryBoundary(store: Ledger, normalized: NormalizedRequest, row: RequestDb) {
+  if (normalized.previousResponseId) return 0;
+  const coverage = row.parent_coverage;
+  let boundary = normalized.leadingHistoryCount;
+  if (row.parent_id !== null) {
+    // A shorter proven parent prefix may stop partway through an older exchange. Its
+    // explicitly completed final answer, replayed immediately before this prompt run,
+    // closes the historical prefix. Uncertain input stays available as current evidence.
+    const prompt = store.db
+      .query<{ message_index: number }, [number, number]>(
+        "SELECT message_index FROM interaction_messages WHERE request_id=? AND side='input' AND kind='prompt' AND message_index>=? ORDER BY message_index LIMIT 1",
+      )
+      .get(row.id, coverage);
+    if (!prompt) return coverage;
+    boundary = prompt.message_index;
+  }
+  if (normalized.input[boundary]?.kind === 'user' || normalized.input[boundary]?.kind === 'media') {
+    while (boundary > coverage) {
+      const prev = normalized.input[boundary - 1]!;
+      if (
+        prev.kind !== 'system' &&
+        prev.kind !== 'context' &&
+        prev.kind !== 'user' &&
+        !(prev.kind === 'media' && prev.role === 'user')
+      )
+        break;
+      boundary--;
+    }
+  }
+  if (row.parent_id === null) return boundary;
+  const previous = normalized.input[boundary - 1];
+  return previous?.kind === 'assistant' &&
+    previous.responsePhase === 'final_answer' &&
+    previous.responsesCompletedStatus
+    ? boundary
+    : coverage;
+}
+
+function requestInput(store: Ledger, row: RequestDb, history: boolean): DisplayMessage[] {
+  const normalized = normalizeRecord(store, row.id);
+  const boundary = requestHistoryBoundary(store, normalized, row);
+  const items = history ? normalized.input.slice(0, boundary) : normalized.input.slice(boundary);
+  return items.map((message) => ({ message, leadingHistory: history }));
+}
+
 export function interactionSteps(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
 ): FragmentPage {
   const groupId = integer(params.get('interaction'), 0, 1);
-  const first = integer(params.get('anchor'), 0, 1);
+  const view = params.get('view') ?? 'full';
+  if (view !== 'full' && view !== 'process' && view !== 'input' && view !== 'history') bad();
+  const single = view === 'input' || view === 'history';
+  const first = integer(params.get(single ? 'turn' : 'anchor'), 0, 1);
   const cursor = params.get('cursor');
-  if (!groupId || (first && cursor !== null)) bad();
+  if (
+    !groupId ||
+    (single ? !first || params.has('anchor') : params.has('turn') || (first && cursor !== null))
+  )
+    bad();
   existingInteraction(store, conversationId, groupId);
   if (first && interactionAnchor(store, conversationId, first).id !== groupId)
     throw new LedgerError(404, 'turn_not_found');
-  return fragmentPage(store, conversationId, first, cursor, groupId);
+  return fragmentPage(store, conversationId, first, cursor, groupId, view);
 }
 
 function fragmentPage(
@@ -804,9 +944,12 @@ function fragmentPage(
   first: number,
   cursor: string | null,
   groupId?: number,
+  view: FragmentView = 'full',
 ): FragmentPage {
-  const scope =
+  const single = view === 'input' || view === 'history';
+  const baseScope =
     groupId === undefined ? `fragments:${conversationId}` : `steps:${conversationId}:${groupId}`;
+  const scope = view === 'full' ? baseScope : `${baseScope}:${view}:${single ? first : ''}`;
   let position: FragmentPosition | undefined;
   if (cursor !== null) {
     const p = decode<unknown>(store, cursor, scope);
@@ -830,9 +973,10 @@ function fragmentPage(
       : store.db
           .query<RequestDb, [number, number]>(
             `SELECT ${scopedRequestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
-             WHERE s.group_id=? AND s.turn_index>=? ORDER BY s.turn_index`,
+             WHERE s.group_id=? AND s.turn_index${single ? '=' : '>='}? ORDER BY s.turn_index`,
           )
           .iterate(groupId, lower);
+  const presentation = view === 'process' ? interactionPresentation(store, groupId!) : undefined;
   let restored = 0;
   for (const row of rows) {
     // Even a page of tiny requests has a fixed upper bound on archive restores.
@@ -843,7 +987,11 @@ function fragmentPage(
     let stage = position?.[0] === row.id ? position[2] : 0;
     let mi = position?.[0] === row.id ? position[3] : 0;
     let pi = position?.[0] === row.id ? position[4] : 0;
-    const list = messages(store, row);
+    const list = single
+      ? requestInput(store, row, view === 'history')
+      : presentation
+        ? processMessages(store, row, presentation)
+        : messages(store, row);
     restored++;
     while (true) {
       let fragment: Fragment;
@@ -996,7 +1144,10 @@ export function conversationHttp(
           : interactions(store, id(target ?? ''), params);
         break;
       case 'steps':
-        result = interactionSteps(store, id(target ?? ''), params);
+        result =
+          params.get('view') === 'requests'
+            ? interactionRequestList(store, id(target ?? ''), params)
+            : interactionSteps(store, id(target ?? ''), params);
         break;
       case 'activity':
         result = conversationActivity(store, id(target ?? ''), params);

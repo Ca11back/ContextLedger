@@ -1280,6 +1280,9 @@ label.activity-hour:hover .activity-hour-plot {
   color: var(--ink);
   font-size: 13px;
 }
+.step-request-id {
+  overflow-wrap: anywhere;
+}
 /* Failed and superseded attempts fold to one line until expanded. */
 .turn.collapsed .turn-body {
   padding-bottom: 4px;
@@ -1662,8 +1665,15 @@ dialog.drawer::backdrop {
   content-visibility: visible;
 }
 .interaction-head {
-  padding: 13px 22px;
+  padding: 9px 22px;
   border-bottom: 1px solid var(--rule);
+}
+.interaction-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
 }
 .interaction-head h2 {
   color: var(--muted);
@@ -1685,16 +1695,16 @@ dialog.drawer::backdrop {
   font-size: 12px;
   letter-spacing: 0.02em;
 }
-.interaction-message .text {
+.interaction-message > .text {
   font-size: 15px;
   line-height: 1.7;
 }
-.interaction-message-user .text {
+.interaction-message-user > .text {
   padding: 10px 13px;
   border-radius: 8px;
   background: var(--paper);
 }
-.interaction-message-refusal .text {
+.interaction-message-refusal > .text {
   padding-inline-start: 12px;
   border-inline-start: 2px solid var(--rule);
 }
@@ -1709,7 +1719,7 @@ dialog.drawer::backdrop {
 .interaction-process {
   border-block: 1px solid var(--rule);
 }
-.interaction-process > summary {
+.interaction-process > :where(summary) {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1720,23 +1730,128 @@ dialog.drawer::backdrop {
   font-weight: 600;
   list-style: none;
 }
-.interaction-process > summary::-webkit-details-marker {
+.interaction-process > :where(summary)::-webkit-details-marker {
   display: none;
 }
-.interaction-process > summary:hover,
-.interaction-process[open] > summary {
+.interaction-process > :where(summary:hover),
+.interaction-process:where([open]) > summary {
   background: var(--paper);
 }
 .interaction-head + .interaction-process {
   border-block-start: 0;
 }
-.interaction-process[open] > summary > .icon {
+.interaction-process:where([open]) > summary > :where(.icon) {
   rotate: 180deg;
 }
 .interaction-count {
-  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-block-size: 28px;
+  padding-inline: 7px;
+  border-radius: 6px;
+  color: var(--lineage-ink);
+  font-size: 12px;
+}
+.interaction-count:is(:hover, [aria-expanded="true"]) {
+  background: var(--tool);
+}
+.interaction-requests {
+  margin-block: 8px 4px;
+}
+.interaction-requests[hidden] {
+  margin: 0;
+}
+.interaction-request-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 6px;
+}
+.interaction-request-list > li {
+  border-block-start: 1px solid var(--rule);
+}
+.request-summary,
+.context-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  min-block-size: 28px;
+  width: fit-content;
+  max-inline-size: 100%;
+  padding-inline: 5px;
+  border-radius: 5px;
+  color: var(--lineage-ink);
+  cursor: pointer;
+  font-size: 12px;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.context-summary {
   color: var(--muted);
-  font-weight: 400;
+}
+:is(.request-summary, .context-summary)::-webkit-details-marker {
+  display: none;
+}
+:is(.request-summary, .context-summary):hover,
+:is(.interaction-context, .interaction-request)[open] > :is(.request-summary, .context-summary) {
+  background: var(--tool);
+}
+.interaction-count .icon,
+:is(.request-summary, .context-summary) > .icon {
+  flex: none;
+  rotate: -90deg;
+}
+.interaction-count[aria-expanded="true"] .icon,
+:is(.interaction-context, .interaction-request)[open]
+  > :is(.request-summary, .context-summary)
+  > .icon {
+  rotate: 0deg;
+}
+.request-summary-meta,
+.context-source {
+  color: var(--muted);
+}
+.interaction-request-body {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding-block: 1px 8px;
+  font-size: 12px;
+}
+.interaction-request-body .turn-meta,
+.request-evidence {
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+.request-evidence-body {
+  padding-inline-start: 12px;
+}
+.request-evidence-title {
+  width: fit-content;
+  min-block-size: 24px;
+  cursor: pointer;
+}
+.interaction-context {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.interaction-context-body {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-inline-size: 76ch;
+  margin-block: 4px 7px;
+}
+.interaction-context-entry {
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+.interaction-context-body .mono-block {
+  margin-block: 0 5px;
+}
+.interaction-context-body .mono-block code {
+  font: inherit;
 }
 .interaction-steps {
   padding: 2px 22px 14px 12px;

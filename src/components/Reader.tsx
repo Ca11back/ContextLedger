@@ -338,14 +338,21 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
   const detail = useQuery(conversationQuery(id));
   const [view, setView] = useState(() => ({
     routeTurn: search.t,
+    routeFocus: search.focus,
     start: initialStart(search.t),
     revision: 0,
   }));
   const [activityOpen, setActivityOpen] = useState(false);
   const instance = useId();
   const restart = (start: ReadingStart) =>
-    setView((current) => ({ routeTurn: search.t, start, revision: current.revision + 1 }));
-  if (view.routeTurn !== search.t) restart(initialStart(search.t));
+    setView((current) => ({
+      routeTurn: search.t,
+      routeFocus: search.focus,
+      start,
+      revision: current.revision + 1,
+    }));
+  if (view.routeTurn !== search.t || view.routeFocus !== search.focus)
+    restart(initialStart(search.t));
 
   if (detail.isPending) return <Loading label="正在打开会话…" />;
   if (detail.isError)

@@ -27,7 +27,7 @@ import {
 } from './search-index';
 import { type Statistics, statisticColumns, statistics } from './statistics';
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 11;
 
 export const requestIndexColumns = {
   user_id: 'TEXT',

@@ -21,6 +21,12 @@ const kindLabel: Record<MessageKind, string> = {
   other: '其他内容',
 };
 
+const contextLabels = new Map([
+  ['environment_context', 'Codex 环境信息'],
+  ['client_time', '客户端时间'],
+  ['agents_md', 'AGENTS.md'],
+]);
+
 /** Lines shown before folding, per kind. null = never folded by lines. */
 const foldLines: Record<MessageKind, number | null> = {
   system: 0,
@@ -176,15 +182,17 @@ export function Message({
   const label =
     message.kind === 'tool_call' || message.kind === 'tool_result'
       ? `${kindLabel[message.kind]}${message.name ? ` · ${message.name}` : ''}`
-      : message.kind === 'other' && message.role
-        ? `${kindLabel.other} · ${message.role}`
-        : message.kind === 'assistant' && message.phase === 'commentary'
-          ? '过程说明'
-          : message.kind === 'assistant' && message.phase === 'partial_answer'
-            ? '阶段性答复'
-            : message.kind === 'assistant' && message.phase === 'final_answer'
-              ? '最终答复'
-              : kindLabel[message.kind];
+      : message.kind === 'context' && message.name
+        ? (contextLabels.get(message.name) ?? kindLabel.context)
+        : message.kind === 'other' && message.role
+          ? `${kindLabel.other} · ${message.role}`
+          : message.kind === 'assistant' && message.phase === 'commentary'
+            ? '过程说明'
+            : message.kind === 'assistant' && message.phase === 'partial_answer'
+              ? '阶段性答复'
+              : message.kind === 'assistant' && message.phase === 'final_answer'
+                ? '最终答复'
+                : kindLabel[message.kind];
   return (
     <div className={`msg msg-${message.kind}`}>
       <div className="message-heading">

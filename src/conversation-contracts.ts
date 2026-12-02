@@ -121,6 +121,15 @@ export interface TurnList {
   cursor: string | null;
 }
 
+export interface InteractionInputContext {
+  id: string;
+  kind: string;
+  label: string;
+  source: { turnIndex: number; recordId: number; messageIndex: number; partIndex: number };
+  /** Loads the full source fragment from offset zero via GET /api/text/:continuation. */
+  continuation: string;
+}
+
 export interface InteractionMessage {
   id: string;
   turnIndex: number;
@@ -140,6 +149,10 @@ export interface InteractionMessage {
   source?: { recordId: number; requestId: string };
   verifiedBy?: { recordId: number; requestId: string };
   media?: { label: string };
+  /** Source-ordered client context attached to this prompt. */
+  inputContext?: InteractionInputContext[];
+  /** More context is available under the source request details. */
+  inputContextMore?: boolean;
   /** Bounded summary text continues at text.length with GET /api/text/:continuation. */
   continuation: string | null;
 }

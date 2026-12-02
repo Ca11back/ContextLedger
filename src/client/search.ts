@@ -25,6 +25,8 @@ const fields = z.object({
   c: positive,
   /** Anchored turn inside the open conversation. */
   t: positive,
+  /** Open at the owning interaction's heading instead of revealing the anchored step. */
+  focus: z.catch(z.optional(z.literal('interaction')), undefined),
   /** Open single request (requests without a conversation). */
   r: positive,
   user: text,
@@ -60,6 +62,7 @@ export const appSearchSchema = z.pipe(
       delete result.to;
     }
     if (result.c === undefined) delete result.t;
+    if (result.t === undefined) delete result.focus;
     if (result.tab !== 'requests') delete result.status;
     return result;
   }),
@@ -73,7 +76,7 @@ export function validateAppSearch(input: Record<string, unknown>): AppSearch {
 
 /** Open a conversation or an exact turn while preserving the active list filters. */
 export function openAt(search: AppSearch, c: number, t?: number): AppSearch {
-  return validateAppSearch({ ...search, c, t, r: undefined });
+  return validateAppSearch({ ...search, c, t, r: undefined, focus: undefined });
 }
 
 export function hasFilters(search: AppSearch): boolean {

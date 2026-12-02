@@ -10,6 +10,7 @@ import type { Config } from '../src/server/config';
 import {
   conversationActivity,
   conversationDetail,
+  interactionSteps,
   lookup,
   readingLocation,
 } from '../src/server/conversation-api';
@@ -2042,7 +2043,7 @@ test('Codex reading uses fully evidenced gateway starts without changing exact r
   );
 });
 
-test('opening an existing schema9 ledger installs the prompt index without rewriting history', async () => {
+test('opening a schema9 ledger preserves unrelated prompt previews and source bytes', async () => {
   const c = config();
   const s = store(c);
   const prompt = { ...user('original'), type: 'message', id: 'original-prompt' };
@@ -2059,14 +2060,15 @@ test('opening an existing schema9 ledger installs the prompt index without rewri
   const archived = s.db.query(previewRows).all();
   const originalBytes = s.restore(second.id);
   s.db.exec('DROP INDEX interaction_messages_input_key');
+  s.db.exec('PRAGMA user_version=9');
   s.close();
   stores.splice(stores.indexOf(s), 1);
 
   const reopened = store(c);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: 9 });
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(reopened.db.query(previewRows).all()).toEqual(archived);
   expect(reopened.restore(second.id)).toEqual(originalBytes);
-  expect(readdirSync(dirname(c.database))).not.toContain('backups');
+  expect(readdirSync(dirname(c.database))).toContain('backups');
   const { interactions: groups } = interactions(
     reopened,
     first.conversation_id!,
@@ -2076,6 +2078,76 @@ test('opening an existing schema9 ledger installs the prompt index without rewri
     ['original', 'first answer'],
     ['new prompt', 'second answer'],
   ]);
+});
+
+test('Codex environment classification repairs legacy displays and handles newly ingested requests', async () => {
+  const c = config();
+  const s = store(c);
+  const text =
+    '<environment_context>\n  <current_date>2026-12-02</current_date>\n  <filesystem><workspace_roots><root>C:\\Test</root></workspace_roots><permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile></filesystem>\n</environment_context>';
+  function block(value: string) {
+    return { type: 'message', role: 'user', content: [{ type: 'input_text', text: value }] };
+  }
+  const mixed = block(
+    text.replace('</environment_context>', 'A human question\n</environment_context>'),
+  );
+  const archived = await put(s, [block(text), user('Actual question')], 'First answer', {
+    thread: 'environment-input',
+    turn: 'one',
+  });
+  const legacyTitle = text.slice(0, 120);
+  s.db
+    .query('UPDATE conversations SET title=? WHERE id=?')
+    .run(legacyTitle, archived.conversation_id);
+  s.db.query('UPDATE requests SET last_user_text=? WHERE id=?').run(legacyTitle, archived.id);
+  s.db
+    .query("INSERT INTO interaction_messages VALUES (?,'input',0,'prompt',?,0)")
+    .run(archived.id, JSON.stringify({ text }));
+  const raw = s.restore(archived.id);
+  s.db.exec('PRAGMA user_version=9');
+  s.close();
+  stores.splice(stores.indexOf(s), 1);
+
+  const reopened = store(c);
+  const cid = archived.conversation_id!;
+  const promptTexts = (groupId: number) =>
+    interactions(reopened, cid, new URLSearchParams())
+      .interactions.find((group) => group.id === groupId)!
+      .messages.filter((message) => message.kind === 'user')
+      .map((message) => message.text);
+  expect(promptTexts(archived.id)).toEqual(['Actual question']);
+  expect(conv(reopened, cid)?.title).toBe('Actual question');
+  expect(row(reopened, archived.id).last_user_text).toBe('Actual question');
+  expect(reopened.restore(archived.id)).toEqual(raw);
+  const evidence = interactionSteps(
+    reopened,
+    cid,
+    new URLSearchParams({ interaction: String(archived.id) }),
+  ).fragments;
+  expect(evidence).toContainEqual(
+    expect.objectContaining({
+      type: 'message',
+      side: 'input',
+      role: 'user',
+      kind: 'context',
+      name: 'environment_context',
+    }),
+  );
+  expect(evidence).toContainEqual(expect.objectContaining({ type: 'chunk', text }));
+
+  const emitted = await put(
+    reopened,
+    [user('First message'), block(text), mixed, user('Second message')],
+    'Second answer',
+    { thread: 'environment-input', turn: 'two', previous: 'not-captured' },
+  );
+  expect(promptTexts(emitted.id)).toEqual([
+    'First message',
+    mixed.content[0]!.text,
+    'Second message',
+  ]);
+  const outsideCodex = normalizeEnvelope(envelope([block(text)], 'Outside Codex', {}));
+  expect(outsideCodex.input[0]?.kind).toBe('user');
 });
 
 test('a failed schema8 reading migration publishes neither projections nor a new schema version', async () => {

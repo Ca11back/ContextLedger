@@ -1,6 +1,6 @@
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dateTime } from '../client/format';
 import {
   fragmentsQuery,
@@ -16,12 +16,14 @@ import { modalOpen } from '../client/shortcuts';
 import { buildTranscript } from '../client/transcript';
 import {
   type ConversationDetail,
+  type InteractionInputContext,
   type InteractionMessage,
   type InteractionSummary,
   sortInteractionMessages,
 } from '../conversation-contracts';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
+import { InteractionRequests } from './InteractionRequests';
 import { MaskedMedia } from './Message';
 import { MessageMarkdown, SourceToggle } from './MessageMarkdown';
 import { RawDrawer } from './RawDrawer';
@@ -36,9 +38,12 @@ const messageLabels = {
   refusal: '拒绝回答',
 };
 
-function InteractionText({ message, openRaw }: { message: InteractionMessage; openRaw: OpenRaw }) {
+function useContinuedText(
+  initialText: string,
+  initialContinuation: string | null,
+  messageId?: string,
+) {
   const client = useQueryClient();
-  const [showSource, setShowSource] = useState(false);
   const [reading, setReading] = useState<{
     initial: string | null;
     text: string;
@@ -46,13 +51,10 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const { text, continuation } = reading?.initial === message.continuation ? reading : message;
-  const { source, verifiedBy } = message;
-  const label = message.stage
-    ? '阶段性答复'
-    : message.partial && message.kind === 'assistant'
-      ? '已收到的答复'
-      : messageLabels[message.kind];
+  const { text, continuation } =
+    reading?.initial === initialContinuation
+      ? reading
+      : { text: initialText, continuation: initialContinuation };
 
   const loadText = async () => {
     if (!continuation || loading) return;
@@ -60,10 +62,14 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
     setError(undefined);
     try {
       const chunk = await client.fetchQuery(textQuery(continuation));
-      if (chunk.offset !== text.length || chunk.continuation === continuation)
+      if (
+        chunk.offset !== text.length ||
+        chunk.continuation === continuation ||
+        (messageId !== undefined && chunk.messageId !== messageId)
+      )
         throw new Error('正文位置已变化，请重新打开会话。');
       setReading({
-        initial: message.continuation,
+        initial: initialContinuation,
         text: text + chunk.text,
         continuation: chunk.continuation,
       });
@@ -73,23 +79,17 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
       setLoading(false);
     }
   };
+  return { text, continuation, loading, error, loadText };
+}
 
+function TextContinuation({
+  continuation,
+  loading,
+  error,
+  loadText,
+}: ReturnType<typeof useContinuedText>) {
   return (
-    <div className={`interaction-message interaction-message-${message.kind}`}>
-      <div className="message-heading">
-        <h3 className="who">
-          <Icon name={message.kind === 'user' ? 'human' : 'agent'} size={14} />
-          {label}
-        </h3>
-        {text && (
-          <SourceToggle
-            pressed={showSource}
-            onToggle={() => setShowSource((previous) => !previous)}
-          />
-        )}
-      </div>
-      {message.media && <MaskedMedia label={message.media.label} />}
-      {text && <MessageMarkdown text={text} source={showSource} />}
+    <>
       {continuation && (
         <button
           type="button"
@@ -105,42 +105,166 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
           {error}
         </p>
       )}
-      {verifiedBy ? (
-        <p className="note">正文已由后续请求中的同一条消息核验。</p>
-      ) : message.truncated ? (
-        <p className="note">网关只记录了这次回复的一部分。</p>
-      ) : message.partial ? (
-        <p className="note">仅显示已收到的正文，完整内容未能核验。</p>
-      ) : null}
-      {message.failed && <p className="note">原请求失败。</p>}
-      {source && (
-        <div className="note">
+    </>
+  );
+}
+
+function ContextText({
+  text,
+  continuation,
+  messageId,
+}: {
+  text: string;
+  continuation: string | null;
+  messageId: string;
+}) {
+  const reader = useContinuedText(text, continuation, messageId);
+  return (
+    <>
+      <pre className="text mono-block">
+        <code>{reader.text}</code>
+      </pre>
+      <TextContinuation {...reader} />
+    </>
+  );
+}
+
+function ContextEntry({ context }: { context: InteractionInputContext }) {
+  const query = useQuery(textQuery(context.continuation));
+  return (
+    <div className="interaction-context-entry">
+      <p className="who">{context.label}</p>
+      {query.isPending ? (
+        <Loading label={`正在载入${context.label}…`} />
+      ) : query.isError && !query.data ? (
+        <ErrorState error={query.error} retry={() => void query.refetch()} />
+      ) : query.data?.messageId === context.id && query.data.offset === 0 ? (
+        <ContextText
+          key={context.continuation}
+          messageId={context.id}
+          text={query.data.text}
+          continuation={query.data.continuation}
+        />
+      ) : (
+        <p className="danger small" role="alert">
+          输入上下文位置已变化，请重新打开会话。
+        </p>
+      )}
+    </div>
+  );
+}
+
+function InputContext({
+  context,
+  more,
+  openRaw,
+}: {
+  context: InteractionInputContext[];
+  more?: boolean;
+  openRaw: OpenRaw;
+}) {
+  const [open, setOpen] = useState(false);
+  const source = context[0]?.source;
+  if (!source) return null;
+  const sourceLabel = `请求 ${source.turnIndex}`;
+
+  return (
+    <details
+      className="interaction-context"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="context-summary">
+        <Icon name="down" size={13} />
+        <span>输入上下文</span>
+        <span className="context-source">{sourceLabel}</span>
+      </summary>
+      {open && (
+        <div className="interaction-context-body">
+          {context.map((item) => (
+            <ContextEntry key={item.id} context={item} />
+          ))}
           <button
             type="button"
             className="link small"
-            aria-label={source.requestId ? `查看原请求 ${source.requestId}` : '查看原请求'}
-            onClick={() => openRaw(source.recordId, source.requestId)}
+            onClick={() => openRaw(source.recordId, `${sourceLabel}的原始数据`)}
           >
-            查看原请求
+            {more ? '在原始数据中查看其余上下文' : `查看${sourceLabel}的原始数据`}
           </button>
-          {verifiedBy && (
-            <>
-              {' · '}
-              <button
-                type="button"
-                className="link small"
-                aria-label={
-                  verifiedBy.requestId ? `查看补证请求 ${verifiedBy.requestId}` : '查看补证请求'
-                }
-                onClick={() => openRaw(verifiedBy.recordId, verifiedBy.requestId)}
-              >
-                查看补证请求
-              </button>
-            </>
-          )}
         </div>
       )}
-    </div>
+    </details>
+  );
+}
+
+function InteractionText({ message, openRaw }: { message: InteractionMessage; openRaw: OpenRaw }) {
+  const [showSource, setShowSource] = useState(false);
+  const reader = useContinuedText(message.text, message.continuation);
+  const { text } = reader;
+  const { source, verifiedBy } = message;
+  const contexts = message.kind === 'user' ? message.inputContext : undefined;
+  const label = message.stage
+    ? '阶段性答复'
+    : message.partial && message.kind === 'assistant'
+      ? '已收到的答复'
+      : messageLabels[message.kind];
+  return (
+    <>
+      {contexts && (
+        <InputContext context={contexts} more={message.inputContextMore} openRaw={openRaw} />
+      )}
+      <div className={`interaction-message interaction-message-${message.kind}`}>
+        <div className="message-heading">
+          <h3 className="who">
+            <Icon name={message.kind === 'user' ? 'human' : 'agent'} size={14} />
+            {label}
+          </h3>
+          {text && (
+            <SourceToggle
+              pressed={showSource}
+              onToggle={() => setShowSource((previous) => !previous)}
+            />
+          )}
+        </div>
+        {message.media && <MaskedMedia label={message.media.label} />}
+        {text && <MessageMarkdown text={text} source={showSource} />}
+        <TextContinuation {...reader} />
+        {verifiedBy ? (
+          <p className="note">正文已由后续请求中的同一条消息核验。</p>
+        ) : message.truncated ? (
+          <p className="note">网关只记录了这次回复的一部分。</p>
+        ) : message.partial ? (
+          <p className="note">仅显示已收到的正文，完整内容未能核验。</p>
+        ) : null}
+        {message.failed && <p className="note">原请求失败。</p>}
+        {source && (
+          <div className="note">
+            <button
+              type="button"
+              className="link small"
+              aria-label={source.requestId ? `查看原请求 ${source.requestId}` : '查看原请求'}
+              onClick={() => openRaw(source.recordId, source.requestId)}
+            >
+              查看原请求
+            </button>
+            {verifiedBy && (
+              <>
+                {' · '}
+                <button
+                  type="button"
+                  className="link small"
+                  aria-label={
+                    verifiedBy.requestId ? `查看补证请求 ${verifiedBy.requestId}` : '查看补证请求'
+                  }
+                  onClick={() => openRaw(verifiedBy.recordId, verifiedBy.requestId)}
+                >
+                  查看补证请求
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -166,6 +290,17 @@ function InteractionSteps({
     () => buildTranscript(query.data?.pages.flatMap((page) => page.fragments) ?? []),
     [query.data],
   );
+  const visible = turns.filter(
+    ({ turn, messages, reset }) =>
+      messages.length > 0 ||
+      turn.failed ||
+      turn.superseded ||
+      turn.retryOf != null ||
+      turn.truncated ||
+      reset !== null ||
+      turn.turnIndex === start ||
+      branches.has(turn.turnIndex),
+  );
   return (
     <div className="interaction-steps">
       {anchor !== undefined && anchor !== summary.firstTurn && (
@@ -183,7 +318,7 @@ function InteractionSteps({
         <ErrorState error={query.error} retry={() => void query.refetch()} />
       ) : (
         <>
-          {turns.map((view, index) => (
+          {visible.map((view) => (
             <TurnBlock
               key={view.turn.turnIndex}
               view={view}
@@ -191,9 +326,11 @@ function InteractionSteps({
               openRaw={openRaw}
               spurs={branches.get(view.turn.turnIndex) ?? []}
               search={search}
-              streamOpen={query.hasNextPage && index === turns.length - 1}
+              streamOpen={query.hasNextPage && view === turns.at(-1)}
+              process
             />
           ))}
+          {visible.length === 0 && !query.hasNextPage && <p className="note">未记录执行步骤。</p>}
           {query.hasNextPage && (
             <button
               type="button"
@@ -218,6 +355,7 @@ export function InteractionCard({
   id,
   summary,
   anchor,
+  focused,
   latest,
   search,
   branches,
@@ -226,19 +364,26 @@ export function InteractionCard({
   id: number;
   summary: InteractionSummary;
   anchor?: number;
+  focused?: boolean;
   latest?: boolean;
   search: AppSearch;
   branches: Branches;
   openRaw: OpenRaw;
 }) {
   const [processOpen, setProcessOpen] = useState(anchor !== undefined);
+  const [requestsOpen, setRequestsOpen] = useState(false);
   const [messagePagesOpen, setMessagePagesOpen] = useState(false);
   const node = useRef<HTMLElement>(null);
+  const requestsId = useId();
   useLayoutEffect(() => {
     const target = node.current;
     const box = target?.closest<HTMLElement>('.transcript-scroll');
-    if (latest && target && box) scrollToReaderItem(box, target);
-  }, [latest]);
+    if ((latest || focused) && target && box) {
+      if (focused && !document.activeElement?.closest('[data-editing-conversation-filters]'))
+        target.querySelector('h2')?.focus({ preventScroll: true });
+      scrollToReaderItem(box, target);
+    }
+  }, [focused, latest]);
   const pages = useInfiniteQuery({
     ...interactionMessagesQuery(id, summary.id, summary.messageCursor),
     enabled: messagePagesOpen && summary.messageCursor !== null,
@@ -263,15 +408,37 @@ export function InteractionCard({
   return (
     <article
       ref={node}
-      className={`interaction${anchor === undefined && !latest ? '' : ' interaction-target'}`}
+      className={`interaction${anchor === undefined && !focused && !latest ? '' : ' interaction-target'}`}
     >
       <header className="interaction-head">
-        <h2>
-          <span className="sr-only">交互时间 </span>
-          <time dateTime={new Date(summary.firstAt).toISOString()}>
-            {dateTime(summary.firstAt)}
-          </time>
-        </h2>
+        <div className="interaction-head-row">
+          <h2 tabIndex={focused ? -1 : undefined}>
+            <span className="sr-only">交互时间 </span>
+            <time dateTime={new Date(summary.firstAt).toISOString()}>
+              {dateTime(summary.firstAt)}
+            </time>
+          </h2>
+          <button
+            type="button"
+            className="interaction-count"
+            aria-expanded={requestsOpen}
+            aria-controls={requestsId}
+            onClick={() => setRequestsOpen((previous) => !previous)}
+          >
+            <Icon name="down" size={13} />
+            {summary.stepCount.toLocaleString()} 条请求
+          </button>
+        </div>
+        <div id={requestsId} className="interaction-requests" hidden={!requestsOpen}>
+          {requestsOpen && (
+            <InteractionRequests
+              id={id}
+              interaction={summary.id}
+              search={search}
+              openRaw={openRaw}
+            />
+          )}
+        </div>
       </header>
       {(split > 0 || moreMessages) && (
         <div className="interaction-reading">
@@ -302,7 +469,6 @@ export function InteractionCard({
         <summary>
           <Icon name="down" size={14} />
           <span>执行过程</span>
-          <span className="interaction-count">{summary.stepCount.toLocaleString()} 条请求</span>
         </summary>
         {processOpen && (
           <InteractionSteps
@@ -505,6 +671,7 @@ export function InteractionTranscript({
   }, [detail.branchesPreview]);
   const interactions = query.data?.pages.flatMap((page) => page.interactions) ?? [];
   const anchor = query.data?.pages.find((page) => page.anchor)?.anchor;
+  const focusInteraction = search.focus === 'interaction';
   const latest =
     start.kind === 'tail' ? query.data?.pages.at(-1)?.interactions.at(-1)?.id : undefined;
 
@@ -544,7 +711,12 @@ export function InteractionTranscript({
                 key={summary.id}
                 id={id}
                 summary={summary}
-                anchor={anchor?.interactionId === summary.id ? anchor.turnIndex : undefined}
+                anchor={
+                  !focusInteraction && anchor?.interactionId === summary.id
+                    ? anchor.turnIndex
+                    : undefined
+                }
+                focused={focusInteraction && anchor?.interactionId === summary.id}
                 latest={summary.id === latest}
                 search={search}
                 branches={branches}

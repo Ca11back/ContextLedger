@@ -10,9 +10,13 @@ export type TextPosition = [
   messageIndex: number,
   partIndex: number,
   offset: number,
-  view?: 'interaction',
-  replayDigest?: string,
+  view?: 'interaction' | 'input-context',
+  viewEvidence?: string | number,
 ];
+
+export function inputContextId(recordId: number, messageIndex: number, partIndex: number) {
+  return `${recordId}:input:${messageIndex}:context:${partIndex}`;
+}
 
 export function bad(code = 'invalid_filter'): never {
   throw new LedgerError(400, code);

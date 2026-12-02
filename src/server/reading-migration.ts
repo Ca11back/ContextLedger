@@ -1,9 +1,10 @@
 import type { Database } from 'bun:sqlite';
-import type { Envelope } from '../contracts';
+import { type Envelope, object } from '../contracts';
 import { isCodexPrewarm } from './codex-prewarm';
 import { LedgerError } from './errors';
 import {
   assertInteractions,
+  backfillInteractionInput,
   backfillInteractions,
   dropRetiredReadingColumns,
   installInteractionSchema,
@@ -17,6 +18,7 @@ import {
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
+import { array, sourceUserText } from './normalize/common';
 import { purgeConfirmedPrewarms } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
 import { publishCharges, SearchIndex } from './search-index';
@@ -286,6 +288,76 @@ export function assertCodexReading(db: Database) {
     throw new LedgerError(500, 'codex_reading_integrity_error');
 }
 
+/** Refresh the Codex reading projection from exact retained evidence. */
+function repairCodexContext(db: Database, restore: (id: number) => Uint8Array) {
+  const decode = new TextDecoder('utf-8', { fatal: true });
+  const candidates = db.query<
+    {
+      id: number;
+      conversation_id: number | null;
+      turn_index: number | null;
+      group_id: number | null;
+      parent_id: number | null;
+      parent_coverage: number;
+      retry_of: number | null;
+      title: string | null;
+    },
+    []
+  >(
+    `SELECT r.id,r.conversation_id,r.turn_index,r.parent_id,r.parent_coverage,r.retry_of,
+      s.group_id,c.title FROM requests r
+      LEFT JOIN interaction_steps s ON s.request_id=r.id
+      LEFT JOIN conversations c ON c.id=r.conversation_id
+      WHERE r.thread_key IS NOT NULL ORDER BY r.conversation_id,r.turn_index,r.id`,
+  );
+  const userText = db.query(
+    'UPDATE requests SET last_user_text=? WHERE id=? AND last_user_text<>?',
+  );
+  const update = db.query('UPDATE conversations SET title=? WHERE id=?');
+  const titles = new Map<number, { supplied: boolean; human: boolean; replacement: string }>();
+  for (const row of candidates.iterate()) {
+    const { id, conversation_id, turn_index, group_id, title } = row;
+    const envelope = JSON.parse(decode.decode(restore(id))) as Envelope;
+    const input = normalizeEnvelope(envelope);
+    if (input.input.some((message) => message.codexContext)) {
+      userText.run(input.lastUserText, id, input.lastUserText);
+      if (conversation_id !== null && turn_index !== null && group_id !== null)
+        backfillInteractionInput(db, { ...row, conversation_id, turn_index }, input, group_id);
+    }
+    if (conversation_id === null || !title || input.codexCompaction) continue;
+    const status = titles.get(conversation_id) ?? {
+      supplied: false,
+      human: false,
+      replacement: '',
+    };
+    titles.set(conversation_id, status);
+    const start = input.previousResponseId ? 0 : row.parent_coverage || input.leadingHistoryCount;
+    status.replacement ||=
+      input.input.slice(start).find((message) => message.userText)?.userText || input.lastUserText;
+    status.human ||= input.input.some((message) => message.userText === title);
+    if (status.supplied || status.human) continue;
+    const wire = array(object(object(envelope.report.request).body).input);
+    const offset = input.input.length - wire.length;
+    status.supplied = input.input.some(
+      (message) =>
+        message.role === 'user' &&
+        message.codexContext &&
+        sourceUserText(object(wire[message.index - offset]).content) === title,
+    );
+  }
+  for (const [id, { supplied, human, replacement }] of titles)
+    if (supplied && !human) update.run(replacement, id);
+}
+
+export function migrateCodexContext(db: Database, restore: (id: number) => Uint8Array) {
+  db.transaction(() => {
+    installInteractionSchema(db);
+    repairCodexContext(db, restore);
+    assertInteractions(db);
+    db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+  }).immediate();
+}
+
 /** Startup owns the only writer. Publish the old or new reading model atomically. */
 export function migrateConversationReading(db: Database, restore: (id: number) => Uint8Array) {
   db.transaction(() => {
@@ -297,6 +369,7 @@ export function migrateConversationReading(db: Database, restore: (id: number) =
     for (const table of [...interactionTables].reverse()) db.exec(`DELETE FROM ${table}`);
     purgeConfirmedPrewarms(db);
     backfillInteractions(db, restore);
+    repairCodexContext(db, restore);
     assertInteractions(db);
     assertCodexReading(db);
     dropRetiredReadingColumns(db);

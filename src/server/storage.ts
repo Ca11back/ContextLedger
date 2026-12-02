@@ -22,7 +22,11 @@ import {
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
-import { assertCodexReading, migrateConversationReading } from './reading-migration';
+import {
+  assertCodexReading,
+  migrateCodexContext,
+  migrateConversationReading,
+} from './reading-migration';
 import { deleteRequestRoot } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
 
@@ -140,6 +144,8 @@ export class Ledger {
           installInteractionSchema(this.db);
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
+      } else if (version === 9 || version === 10) {
+        migrateCodexContext(this.db, (id) => this.restore(id));
       } else if (version < SCHEMA_VERSION) {
         if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
         migrateConversationReading(this.db, (id) => this.restore(id));
@@ -218,6 +224,7 @@ export class Ledger {
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links') +
         scalar('SELECT coalesce(sum(length(group_key)+256),0) FROM interaction_groups') +
         scalar('SELECT count(*)*256 FROM interaction_steps') +
+        scalar('SELECT count(*)*256 FROM interaction_input_context') +
         scalar('SELECT count(*)*128 FROM reading_locations') +
         scalar('SELECT count(*)*768 FROM reply_replay_observations') +
         scalar(

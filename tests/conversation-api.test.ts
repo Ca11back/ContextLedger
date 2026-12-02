@@ -1482,6 +1482,251 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
   expect(process).toEqual(steps.map((step) => step.id));
 });
 
+test('a scoped request list and carried input can be read without paging execution', async () => {
+  const store = fixture();
+  const long = 'older prompt 🧪'.repeat(1200);
+  const prompt = (text: string) => ({ role: 'user', content: [{ type: 'input_text', text }] });
+  const root = await insert(
+    store,
+    declaredInteraction(
+      'audit',
+      'round',
+      'a',
+      [
+        prompt(long),
+        answer('final_answer', 'earlier answer'),
+        { role: 'developer', content: 'current instruction' },
+        prompt('follow-up one'),
+        prompt('follow-up two'),
+      ],
+      [answer('commentary', 'checking')],
+    ),
+  );
+  const second = await insert(
+    store,
+    declaredInteraction(
+      'audit',
+      'round',
+      'b',
+      [{ type: 'function_call_output', call_id: 'lookup', output: 'found the result' }],
+      [answer('final_answer', 'finished')],
+      'a',
+    ),
+  );
+  const get = (view: string, extra: Record<string, string> = {}) =>
+    new URLSearchParams({
+      interaction: String(root.id),
+      view,
+      ...extra,
+    });
+  const sections = (view: string, turn = root.turn) =>
+    interactionSteps(store, root.conversation, get(view, { turn: String(turn) }));
+  const listing = (params: URLSearchParams, authenticate = true) =>
+    conversationHttp(
+      new Request(`http://local/api/conversations/1/steps?${params}`, {
+        headers: authenticate
+          ? {
+              authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
+            }
+          : {},
+      }),
+      store,
+      'steps',
+      String(root.conversation),
+    );
+  expect(listing(get('requests'), false).status).toBe(401);
+  let restores = 0;
+  const restore = store.restore.bind(store);
+  store.restore = (id, check) => {
+    restores++;
+    return restore(id, check);
+  };
+  const firstPage = await listing(get('requests', { limit: '1' })).json();
+  expect(firstPage.turns.map((t: { recordId: number }) => t.recordId)).toEqual([root.id]);
+  const lastPage = await listing(get('requests', { limit: '1', cursor: firstPage.cursor })).json();
+  expect(lastPage.turns.map((t: { recordId: number }) => t.recordId)).toEqual([second.id]);
+  expect(lastPage.cursor).toBeNull();
+  expect(restores).toBe(0);
+  const current = sections('input');
+  expect(current.fragments.flatMap((f) => (f.type === 'chunk' ? [f.text] : []))).toEqual([
+    'current instruction',
+    'follow-up one',
+    'follow-up two',
+  ]);
+  const history = sections('history');
+  const initial = history.fragments.find((f) => f.type === 'chunk');
+  if (initial?.type !== 'chunk') throw new Error('missing history');
+  let full = initial.text;
+  let token = initial.continuation;
+  while (token) {
+    const chunk = textContinuation(store, token);
+    full += chunk.text;
+    token = chunk.continuation;
+  }
+  expect(full).toBe(long);
+  expect(JSON.stringify(current)).not.toContain('earlier answer');
+  expect(JSON.stringify(sections('input', second.turn))).toContain('found the result');
+  expect(JSON.stringify(sections('history', second.turn))).not.toContain('found the result');
+  error(() => sections('history', 999), 404);
+});
+
+test('Codex prompt context uses current request coordinates and pages source text independently', async () => {
+  const store = fixture();
+  const prompt = (id: string, text: string) => ({
+    type: 'message',
+    id,
+    role: 'user',
+    content: [{ type: 'input_text', text }],
+  });
+  const context = (role: string, kind: string, text: string) => ({
+    type: 'message',
+    role,
+    content: [{ type: 'input_text', text }],
+    internal_chat_message_metadata_passthrough: { content_item_kinds: [kind] },
+  });
+  const olderInput = [
+    context(
+      'user',
+      'environments.environment_context',
+      '<environment_context><cwd>/older</cwd></environment_context>',
+    ),
+    context('developer', 'additional_content.codex_apps_client_time_context', 'Previous time'),
+    prompt('previous-human', 'Previous question'),
+  ];
+  const previousAnswer = answer('final_answer', 'Previous reply');
+  const previous = await insert(
+    store,
+    declaredInteraction('context-evidence', 'previous', 'earlier', olderInput, [previousAnswer]),
+  );
+  const currentInput = [
+    ...olderInput,
+    previousAnswer,
+    context(
+      'user',
+      'environments.environment_context',
+      '<environment_context><cwd>/current</cwd></environment_context>',
+    ),
+    context(
+      'developer',
+      'additional_content.codex_apps_client_time_context',
+      `Local time ${'🧪'.repeat(5000)}`,
+    ),
+    prompt('current-human', 'Current question'),
+  ];
+  const current = await insert(
+    store,
+    declaredInteraction('context-evidence', 'current', 'current', currentInput, [
+      answer('commentary', 'Observed process'),
+      answer('final_answer', 'Current reply'),
+    ]),
+  );
+  expect(current.conversation).toBe(previous.conversation);
+  const restore = store.restore.bind(store);
+  const restored: number[] = [];
+  store.restore = (id) => {
+    restored.push(id);
+    return restore(id);
+  };
+  const result = interactions(store, current.conversation, new URLSearchParams({ limit: '1' }));
+  const summary = result.interactions[0]!;
+  expect(summary.messages.map(({ text }) => text)).toEqual(['Current question', 'Current reply']);
+  const contextItems = summary.messages[0]!.inputContext!;
+  expect(contextItems.map(({ kind, source }) => [kind, source])).toEqual([
+    [
+      'environment_context',
+      { recordId: current.id, turnIndex: current.turn, messageIndex: 4, partIndex: 0 },
+    ],
+    [
+      'client_time',
+      { recordId: current.id, turnIndex: current.turn, messageIndex: 5, partIndex: 0 },
+    ],
+  ]);
+  expect(restored).toEqual([]);
+  bounded(result);
+  expect(JSON.stringify(result)).not.toContain('/current');
+  expect(JSON.stringify(result)).not.toContain('Previous time');
+
+  for (const item of contextItems) {
+    let token: string | null = item.continuation;
+    let full = '';
+    while (token !== null) {
+      const chunk = textContinuation(store, token);
+      bounded(chunk);
+      expect(chunk.messageId).toBe(item.id);
+      expect(chunk.offset).toBe(full.length);
+      full += chunk.text;
+      token = chunk.continuation;
+    }
+    expect(full).toBe(currentInput[item.source.messageIndex]!.content[0]!.text);
+  }
+  expect(restored.length).toBeGreaterThan(2);
+  expect(new Set(restored)).toEqual(new Set([current.id]));
+
+  const process = interactionSteps(
+    store,
+    current.conversation,
+    new URLSearchParams({ interaction: String(summary.id), view: 'process' }),
+  );
+  expect(process.fragments.flatMap((part) => (part.type === 'chunk' ? [part.text] : []))).toEqual([
+    'Observed process',
+  ]);
+  remove(store, current.id);
+  error(() => textContinuation(store, contextItems[0]!.continuation), 404);
+});
+
+test('process preserves earlier unseen partials and tool results when it removes timeline duplicates', async () => {
+  const store = fixture();
+  const question = {
+    type: 'message',
+    id: 'human-id',
+    role: 'user',
+    content: [{ type: 'input_text', text: 'Question' }],
+  };
+  const unmarked = {
+    role: 'assistant',
+    type: 'message',
+    content: [{ type: 'output_text', text: 'Unseen partial' }],
+  };
+  const first = declaredInteraction('separate', 'round', 'first', [question], [unmarked]);
+  (first.report.response as Record<string, unknown>).truncated = true;
+  const source = await insert(store, first);
+  await insert(
+    store,
+    declaredInteraction(
+      'separate',
+      'round',
+      'next',
+      [
+        question,
+        {
+          type: 'message',
+          role: 'developer',
+          content: [{ type: 'input_text', text: 'Observed interruption' }],
+          internal_chat_message_metadata_passthrough: {
+            content_item_kinds: ['generic.turn_aborted'],
+          },
+        },
+        { role: 'developer', name: 'generic.turn_aborted', content: 'Ordinary named instruction' },
+        { type: 'function_call_output', call_id: 'lookup', output: 'Exact tool result' },
+      ],
+      [answer('final_answer', 'Final reply')],
+      'first',
+    ),
+  );
+  const timeline = interactions(store, source.conversation, new URLSearchParams()).interactions[0]!;
+  expect(timeline.messages.map(({ text }) => text)).toEqual(['Question', 'Final reply']);
+  const process = interactionSteps(
+    store,
+    source.conversation,
+    new URLSearchParams({ interaction: String(timeline.id), view: 'process' }),
+  );
+  expect(process.fragments.flatMap((part) => (part.type === 'chunk' ? [part.text] : []))).toEqual([
+    'Unseen partial',
+    'Observed interruption',
+    'Exact tool result',
+  ]);
+});
+
 test('interaction browsing exposes refusal evidence and validates route inputs', async () => {
   const store = fixture();
   const root = await insert(

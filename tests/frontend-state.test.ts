@@ -6,6 +6,8 @@ import {
   conversationsQuery,
   createDashboardQueryClient,
   fragmentsQuery,
+  interactionRequestEvidenceQuery,
+  interactionRequestsQuery,
   interactionStepsQuery,
   interactionsQuery,
   readingLocationQuery,
@@ -17,6 +19,7 @@ import {
   conversationFilterKeys,
   hasFilters,
   listParams,
+  openAt,
   requestFilterKeys,
   validateAppSearch,
 } from '../src/client/search';
@@ -79,6 +82,15 @@ test('URL search schema applies each field fallback on its own', () => {
   expect(Object.keys(parsed)).toEqual(['c']);
   // The schema itself is what the route validates with, so it never throws.
   expect(appSearchSchema.safeParse({ status: 1, kind: [] }).success).toBe(true);
+});
+
+test('interaction focus needs an anchored conversation and exact step navigation clears it', () => {
+  const search = validateAppSearch({ c: 1, t: 6, focus: 'interaction', model: 'model' });
+  expect(search.focus).toBe('interaction');
+  expect(validateAppSearch({ c: 1, focus: 'interaction' }).focus).toBeUndefined();
+  expect(validateAppSearch({ t: 6, focus: 'interaction' }).focus).toBeUndefined();
+  expect(validateAppSearch({ c: 1, t: 6, focus: 'invalid' }).focus).toBeUndefined();
+  expect(openAt(search, 1, 6)).toEqual({ c: 1, t: 6, model: 'model' });
 });
 
 test('list parameters carry only the filters each list supports', () => {
@@ -343,6 +355,7 @@ test('interaction pages open directly at a request, the start or the latest grou
         nextCursor: null,
         anchor: null,
         fragments: [],
+        turns: [],
       }),
       { status: 200 },
     );
@@ -354,6 +367,9 @@ test('interaction pages open directly at a request, the start or the latest grou
     await client.fetchInfiniteQuery(interactionsQuery(4, { kind: 'top' }, 'start'));
     await client.fetchInfiniteQuery(interactionStepsQuery(4, 8, 12));
     await client.fetchInfiniteQuery(interactionStepsQuery(4, 8));
+    await client.fetchInfiniteQuery(interactionRequestsQuery(4, 8));
+    await client.fetchInfiniteQuery(interactionRequestEvidenceQuery(4, 8, 12, 'input'));
+    await client.fetchInfiniteQuery(interactionRequestEvidenceQuery(4, 8, 12, 'history'));
     await client.fetchInfiniteQuery(fragmentsQuery(4));
   } finally {
     globalThis.fetch = original;
@@ -363,8 +379,11 @@ test('interaction pages open directly at a request, the start or the latest grou
     '/api/conversations/4/interactions?',
     '/api/conversations/4/interactions?anchor=12',
     '/api/conversations/4/interactions?start=first',
-    '/api/conversations/4/steps?interaction=8&anchor=12',
-    '/api/conversations/4/steps?interaction=8',
+    '/api/conversations/4/steps?interaction=8&view=process&anchor=12',
+    '/api/conversations/4/steps?interaction=8&view=process',
+    '/api/conversations/4/steps?interaction=8&view=requests',
+    '/api/conversations/4/steps?interaction=8&turn=12&view=input',
+    '/api/conversations/4/steps?interaction=8&turn=12&view=history',
     '/api/conversations/4/fragments?',
   ]);
 });

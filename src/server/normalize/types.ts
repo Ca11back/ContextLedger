@@ -27,6 +27,13 @@ export interface ResponsesTextPart {
   text: string;
   complete: boolean;
 }
+export interface CodexContextPart {
+  /** Zero-based position in the original Responses item content array. */
+  partIndex: number;
+  kind: string;
+  label: string;
+  text: string;
+}
 /** Ephemeral derived view. Never persisted as a second copy of the evidence. */
 export interface NormalizedMessage {
   side: 'input' | 'output';
@@ -41,6 +48,10 @@ export interface NormalizedMessage {
   parts: NormalizedPart[];
   /** Original text leaves eligible for the reading projection. */
   readerText: string[];
+  /** Source-tagged Codex input context, in original content order. */
+  codexContext?: CodexContextPart[];
+  /** Source-tagged Codex interruption remains part of request process evidence. */
+  codexTurnAborted?: boolean;
   responsePhase?: 'commentary' | 'partial_answer' | 'final_answer' | 'unknown';
   refusal?: boolean;
   /** Full source ID for pairing a Claude server-executed tool call and its result. */

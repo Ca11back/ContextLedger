@@ -1,5 +1,6 @@
 import { object } from '../../contracts';
 import { hash } from '../codec';
+import { codexContextParts, isCodexTurnAborted } from './codex-context';
 import {
   type AdapterResult,
   array,
@@ -151,7 +152,7 @@ function normalizeResponseItem(value: unknown, completed = true): NormalizedMess
     );
   return message('other', value, [value], fields, completed);
 }
-function inputItems(body: Record<string, unknown>): NormalizedMessage[] {
+function inputItems(body: Record<string, unknown>, codex: boolean): NormalizedMessage[] {
   const result: NormalizedMessage[] = [];
   if (body.instructions !== undefined && body.instructions !== null && body.instructions !== '') {
     result.push(
@@ -162,7 +163,27 @@ function inputItems(body: Record<string, unknown>): NormalizedMessage[] {
   }
   const items =
     typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : array(body.input);
-  result.push(...items.map((item) => responseItem(item)));
+  for (const item of items) {
+    const message = responseItem(item);
+    const context = codex ? codexContextParts(item) : [];
+    if (codex && isCodexTurnAborted(item)) message.codexTurnAborted = true;
+    if (context.length) {
+      message.codexContext = context;
+      const content = array(object(item).content);
+      if (context.length === content.length) {
+        message.kind = 'context';
+        message.name = context[0]!.kind;
+        message.readerText = [];
+        message.userText = '';
+      } else {
+        const suppliedContext = new Set(context.map(({ partIndex }) => partIndex));
+        const remaining = content.filter((_, index) => !suppliedContext.has(index));
+        message.readerText = sourceText(remaining);
+        message.userText = message.kind === 'user' ? sourceUserText(remaining) : '';
+      }
+    }
+    result.push(message);
+  }
   return result;
 }
 export function responses(
@@ -170,6 +191,7 @@ export function responses(
   final: Record<string, unknown>,
   events: CapturedEvent[],
   compaction = false,
+  codex = false,
 ): AdapterResult {
   let selected = final;
   const compacted = compaction && final.object === 'response.compaction';
@@ -317,7 +339,7 @@ export function responses(
     announced.length > 0 &&
     Buffer.byteLength(JSON.stringify(announced)) <= 65_536;
   return {
-    input: inputItems(body),
+    input: inputItems(body, codex),
     output,
     terminal,
     incomplete,

@@ -12,7 +12,7 @@ import {
 } from '../client/format';
 import { scrollToReaderItem } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
-import type { TurnView } from '../client/transcript';
+import type { MessageView, TurnView } from '../client/transcript';
 import type { TurnSummary } from '../conversation-contracts';
 import { LeadingHistory, MessageList } from './Message';
 
@@ -21,91 +21,88 @@ const resetText = {
   no_prefix: '上下文在这里发生了变化（无法和前面的内容对上）',
 } as const;
 
-function TurnDetails({ turn, anchored }: { turn: TurnSummary; anchored: boolean }) {
+export function TurnMetadata({ turn }: { turn: TurnSummary }) {
   const [copied, setCopied] = useState(false);
   const turnCost = cost(turn.charge, turn.chargeUsd);
   const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
   return (
-    <details className="turn-details" open={anchored || undefined}>
-      <summary>请求详情</summary>
-      <dl className="turn-meta">
-        {turn.requestId && (
-          <>
-            <dt>请求编号</dt>
-            <dd>
-              <span className="mono">{turn.requestId}</span>{' '}
-              <button
-                type="button"
-                className="link small"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(turn.requestId)
-                    .then(() => {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    })
-                    .catch(() => {});
-                }}
-              >
-                {copied ? '已复制' : '复制'}
-              </button>
-            </dd>
-          </>
-        )}
-        {turn.model && (
-          <>
-            <dt>模型</dt>
-            <dd>{turn.model}</dd>
-          </>
-        )}
-        <dt>收录时间</dt>
-        <dd>{dateTime(turn.receivedAt)}</dd>
-        <dt>输入 / 输出</dt>
-        <dd
-          title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
-        >
-          {tokens(turn.inputTokens, turn.outputTokens)}
-        </dd>
-        <dt>耗时</dt>
-        <dd>{duration(turn.durationMs)}</dd>
-        {turnCost && (
-          <>
-            <dt>网关计费</dt>
-            <dd>
-              <span className="cost" title="网关计费，非上游成本">
-                {turnCost}
+    <dl className="turn-meta">
+      {turn.requestId && (
+        <>
+          <dt>请求编号</dt>
+          <dd>
+            <span className="mono">{turn.requestId}</span>{' '}
+            <button
+              type="button"
+              className="link small"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(turn.requestId)
+                  .then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  })
+                  .catch(() => {});
+              }}
+            >
+              {copied ? '已复制' : '复制'}
+            </button>
+          </dd>
+        </>
+      )}
+      {turn.model && (
+        <>
+          <dt>模型</dt>
+          <dd>{turn.model}</dd>
+        </>
+      )}
+      <dt>收录时间</dt>
+      <dd>{dateTime(turn.receivedAt)}</dd>
+      <dt>输入 / 输出</dt>
+      <dd
+        title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
+      >
+        {tokens(turn.inputTokens, turn.outputTokens)}
+      </dd>
+      <dt>耗时</dt>
+      <dd>{duration(turn.durationMs)}</dd>
+      {turnCost && (
+        <>
+          <dt>网关计费</dt>
+          <dd>
+            <span className="cost" title="网关计费，非上游成本">
+              {turnCost}
+            </span>
+          </dd>
+        </>
+      )}
+      {turnCache && (
+        <>
+          <dt>输入缓存</dt>
+          <dd>
+            <span title={exactTokens(turn.cacheReadTokens)}>{turnCache}</span>
+            {turn.cacheWriteTokens != null && (
+              <span title={exactTokens(turn.cacheWriteTokens)}>
+                {' · 写入 '}
+                {formatTokens(turn.cacheWriteTokens)} tokens
               </span>
-            </dd>
-          </>
-        )}
-        {turnCache && (
-          <>
-            <dt>输入缓存</dt>
-            <dd>
-              <span title={exactTokens(turn.cacheReadTokens)}>{turnCache}</span>
-              {turn.cacheWriteTokens != null && (
-                <span title={exactTokens(turn.cacheWriteTokens)}>
-                  {' · 写入 '}
-                  {formatTokens(turn.cacheWriteTokens)} tokens
-                </span>
-              )}
-              {turn.inputTotalTokens != null && (
-                <span title={exactTokens(turn.inputTotalTokens)}>
-                  {' · 总输入 '}
-                  {formatTokens(turn.inputTotalTokens)} tokens
-                </span>
-              )}
-            </dd>
-          </>
-        )}
-        {turn.stopReason && (
-          <>
-            <dt>停止原因</dt>
-            <dd>{turn.stopReason}</dd>
-          </>
-        )}
-      </dl>
-    </details>
+            )}
+            {turn.inputTotalTokens != null && (
+              <span title={exactTokens(turn.inputTotalTokens)}>
+                {' · 总输入 '}
+                {formatTokens(turn.inputTotalTokens)} tokens
+              </span>
+            )}
+          </dd>
+        </>
+      )}
+      {turn.stopReason && (
+        <>
+          <dt>停止原因</dt>
+          <dd>{turn.stopReason}</dd>
+        </>
+      )}
+    </dl>
   );
 }
 
@@ -116,6 +113,7 @@ export function TurnBlock({
   spurs,
   search,
   streamOpen = false,
+  process = false,
 }: {
   view: TurnView;
   anchored: boolean;
@@ -124,12 +122,24 @@ export function TurnBlock({
   search: AppSearch;
   /** The fragments stream may still continue this turn (last turn received, more pages). */
   streamOpen?: boolean;
+  /** Execution projection; the request ledger holds input and metadata. */
+  process?: boolean;
 }) {
   const { turn } = view;
   // Only the last message received can still get its first chunks; the stream is ordered.
   const pendingId = streamOpen ? view.messages.at(-1)?.messageId : undefined;
-  const carried = view.messages.filter((message) => message.leadingHistory);
-  const own = view.messages.filter((message) => !message.leadingHistory);
+  const environment: MessageView[] = [];
+  const carried: MessageView[] = [];
+  const own: MessageView[] = [];
+  for (const message of view.messages) {
+    if (message.kind === 'context' && message.name === 'environment_context') {
+      environment.push(message);
+    } else if (message.leadingHistory) {
+      carried.push(message);
+    } else {
+      own.push(message);
+    }
+  }
   const contentId = useId();
   const node = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -172,6 +182,9 @@ export function TurnBlock({
             {turn.retryOf ? <span className="tag quiet">重试请求步骤 {turn.retryOf}</span> : null}
             {turn.failed && <span className="tag danger">请求失败</span>}
             {turn.superseded && !expanded && <span className="tag quiet">已被重试取代</span>}
+            {process && anchored && turn.requestId && (
+              <span className="step-request-id mono">{turn.requestId}</span>
+            )}
             {foldable && (
               <button
                 type="button"
@@ -190,7 +203,15 @@ export function TurnBlock({
             >
               原始数据
             </button>
-            <TurnDetails turn={turn} anchored={anchored} />
+            {!process && (
+              <details className="turn-details" open={anchored || undefined}>
+                <summary>请求详情</summary>
+                <TurnMetadata turn={turn} />
+                {environment.length > 0 && (
+                  <MessageList messages={environment} pendingId={pendingId} search={search} />
+                )}
+              </details>
+            )}
           </div>
           {expanded && (
             <div className="turn-content" id={contentId}>
@@ -210,6 +231,7 @@ export function TurnBlock({
                   客户端在后面用同样的内容重试了。
                 </p>
               ) : (
+                !process &&
                 turn.failed &&
                 own.every((message) => message.side === 'input') && (
                   <p className="note">这次请求失败，记录里没有回复内容。详情见原始数据。</p>

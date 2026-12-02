@@ -12,6 +12,7 @@ import type { NormalizedMessage, NormalizedRequest } from './types';
 export { canonicalJson, chainHashes } from './common';
 export type {
   AnnouncedOutputItem,
+  CodexContextPart,
   Completeness,
   MessageKind,
   NormalizedMessage,
@@ -77,7 +78,7 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
       adapted = chat(body, final, events);
       break;
     case 'openai_responses':
-      adapted = responses(body, final, events, codexCompaction);
+      adapted = responses(body, final, events, codexCompaction, identity?.clientKind === 'codex');
       break;
     case 'claude':
       adapted = claude(body, final, events);
@@ -127,7 +128,9 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
       : null;
   const inputPrefixes = chainHashes(input);
   const inputEligible = input.some(
-    (m) => !['system', 'context', 'reasoning', 'other'].includes(m.kind),
+    (m) =>
+      !['system', 'context', 'reasoning', 'other'].includes(m.kind) ||
+      (m.kind === 'context' && m.role === 'user' && m.codexContext !== undefined),
   );
   const inputChain = previousResponseId ? null : (inputPrefixes.at(-1) ?? null);
   const retryInputChain = inputPrefixes.at(-1) ?? hash('cl-chain-v1');
