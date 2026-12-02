@@ -1003,6 +1003,9 @@ label.activity-hour:hover .activity-hour-plot {
 .overview-ranking :where(thead button:hover) {
   background: var(--paper);
 }
+.overview-ranking :where(thead button:focus-visible) {
+  outline-offset: -2px;
+}
 .overview-ranking :where([aria-sort] button) {
   color: var(--lineage-ink);
   background: var(--lineage-soft);

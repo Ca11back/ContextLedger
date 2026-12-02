@@ -66,6 +66,16 @@ function CalendarMonth({
                         onClick={
                           reselect && day.date === selectedDate ? () => select(day.date) : undefined
                         }
+                        onKeyDown={
+                          reselect && day.date === selectedDate
+                            ? (event) => {
+                                // Space doesn't activate an already-checked native radio.
+                                if (event.key !== ' ') return;
+                                event.preventDefault();
+                                if (!event.repeat) select(day.date);
+                              }
+                            : undefined
+                        }
                         onChange={() => select(day.date)}
                       />
                       <span className="activity-date-tile" aria-hidden="true">
