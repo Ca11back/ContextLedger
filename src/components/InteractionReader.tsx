@@ -23,6 +23,7 @@ import {
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { MaskedMedia } from './Message';
+import { MessageMarkdown, SourceToggle } from './MessageMarkdown';
 import { RawDrawer } from './RawDrawer';
 import { TurnBlock } from './RequestStep';
 
@@ -37,6 +38,7 @@ const messageLabels = {
 
 function InteractionText({ message, openRaw }: { message: InteractionMessage; openRaw: OpenRaw }) {
   const client = useQueryClient();
+  const [showSource, setShowSource] = useState(false);
   const [reading, setReading] = useState<{
     initial: string | null;
     text: string;
@@ -74,9 +76,17 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
 
   return (
     <div className={`interaction-message interaction-message-${message.kind}`}>
-      <h3 className="who">{label}</h3>
+      <div className="message-heading">
+        <h3 className="who">{label}</h3>
+        {text && (
+          <SourceToggle
+            pressed={showSource}
+            onToggle={() => setShowSource((previous) => !previous)}
+          />
+        )}
+      </div>
       {message.media && <MaskedMedia label={message.media.label} />}
-      {text && <div className="text">{text}</div>}
+      {text && <MessageMarkdown text={text} source={showSource} />}
       {continuation && (
         <button
           type="button"

@@ -23,6 +23,7 @@ import { CaughtError } from '../src/components/Feedback';
 import { InteractionCard } from '../src/components/InteractionReader';
 import { ConversationList, RequestList } from '../src/components/Lists';
 import { Message } from '../src/components/Message';
+import { MessageMarkdown } from '../src/components/MessageMarkdown';
 import { RawDrawer } from '../src/components/RawDrawer';
 import {
   ConversationHeader,
@@ -63,7 +64,7 @@ const base = {
   partCount: 1,
 };
 
-test('messages render report content as escaped text, never markup or remote media', () => {
+test('narrative messages keep raw HTML visible as text without mounting its elements', () => {
   const html = render({
     ...base,
     kind: 'user',
@@ -81,6 +82,86 @@ test('messages render report content as escaped text, never markup or remote med
   expect(html).not.toContain('<script>');
   expect(html).not.toContain('<img');
   expect(html).not.toContain('href=');
+});
+
+test('Markdown renders a semantic table and preserves code indentation and line breaks', () => {
+  const text = [
+    '## 检查结果',
+    '',
+    '| 类型 | 数量 |',
+    '| --- | ---: |',
+    '| `cache` | 2 |',
+    '',
+    '```txt',
+    '  first',
+    '\tsecond  ',
+    '```',
+  ].join('\n');
+  const html = renderToStaticMarkup(<MessageMarkdown text={text} source={false} />);
+  expect(html).toContain('<h2>检查结果</h2>');
+  expect(html).toContain('tabindex="0" aria-label="表格"><table>');
+  expect(html).toContain('<thead><tr><th scope="col">类型</th>');
+  expect(html).toContain('<tbody><tr><td><code>cache</code></td><td style="text-align:right">2');
+  expect(html).toContain('<pre><code>  first\n\tsecond  \n</code></pre>');
+  expect(renderToStaticMarkup(<MessageMarkdown text={text} source />)).toBe(
+    `<div class="text markdown-source">${text}</div>`,
+  );
+});
+
+test('Markdown permits only explicit HTTP(S) links and renders image labels without resources', () => {
+  const text = [
+    '[公开](https://public.example/log?q=1&limit=10) [HTTP](http://public.example/)',
+    '[本机](/api/requests) [相对](../next) [默认协议](//private.example/)',
+    '[邮件](mailto:admin@example.net) [执行](javascript:alert%281%29)',
+    '[数据](data:text/plain,abc) [文件](file:///private) [错误](https:///public.example/)',
+    '![证据图](https://media.example/track)',
+    '<img src="https://media.example/raw" onerror="alert(1)"><script>alert(2)</script>',
+  ].join('\n\n');
+  const html = renderToStaticMarkup(<MessageMarkdown text={text} source={false} />);
+  expect(html.match(/<a\b/g)).toHaveLength(2);
+  expect(html).toContain('href="https://public.example/log?q=1&amp;limit=10"');
+  expect(html).toContain('href="http://public.example/"');
+  expect(html).toContain('target="_blank" rel="noopener noreferrer"');
+  expect(html).toContain('图片 · 证据图');
+  expect(html).toContain('&lt;img src=&quot;https://media.example/raw&quot;');
+  expect(html).toContain('&lt;script&gt;alert(2)&lt;/script&gt;');
+  expect(html).not.toMatch(/<(?:img|script|iframe|svg|link)\b/);
+  expect(html).not.toContain('media.example/track');
+});
+
+test('a sparse table beyond the rendering budget falls back to intact source', () => {
+  const text = `|${' x |'.repeat(128)}\n|${' --- |'.repeat(128)}\n${'row\n'.repeat(128)}`;
+  const html = renderToStaticMarkup(<MessageMarkdown text={text} source={false} />);
+  expect(html).not.toContain('<table>');
+  expect(html).toContain(`<div class="text markdown-source">${text}</div>`);
+});
+
+test('the process groups narrative parts under one source toggle and leaves evidence literal', () => {
+  const text = '**标记**';
+  const part = {
+    partIndex: 0,
+    partKind: 'text' as const,
+    partTotal: text.length,
+    text,
+    continuation: null,
+  };
+  const json = { ...part, partIndex: 3, partKind: 'json' as const, text: '{"body":"**字面**"}' };
+  const html = render({
+    ...base,
+    kind: 'assistant',
+    phase: 'commentary',
+    parts: [part, { ...part, partIndex: 1 }, json],
+  });
+  expect(html).toContain('过程说明');
+  expect(html.match(/aria-pressed="false">原文<\/button>/g)).toHaveLength(1);
+  expect(html.match(/<strong>标记<\/strong>/g)).toHaveLength(2);
+  expect(html).toContain('**字面**');
+  expect(html).not.toContain('<strong>字面</strong>');
+  for (const kind of ['tool_call', 'tool_result', 'reasoning', 'system', 'context'] as const) {
+    const evidence = render({ ...base, kind, parts: [part] });
+    expect(evidence).not.toContain('aria-pressed');
+    expect(evidence).not.toContain('<strong>');
+  }
 });
 
 test('tool results are folded to three lines and masked media is a label only', () => {
@@ -973,6 +1054,18 @@ const readingMessage = {
   truncated: false,
   continuation: null,
 };
+
+test('interaction prompts, replies and refusals default to Markdown with individual source toggles', () => {
+  const html = renderInteraction([
+    { ...readingMessage, id: 'prompt', kind: 'user', turnIndex: 1, text: '**问题**' },
+    { ...readingMessage, id: 'answer', kind: 'assistant', turnIndex: 2, text: '**说明**' },
+    { ...readingMessage, id: 'refusal', kind: 'refusal', turnIndex: 3, text: '**拒绝**' },
+  ]);
+  expect(html.match(/aria-pressed="false">原文<\/button>/g)).toHaveLength(3);
+  expect(html).toContain('<strong>问题</strong>');
+  expect(html).toContain('<strong>说明</strong>');
+  expect(html).toContain('<strong>拒绝</strong>');
+});
 
 test('a grouped interaction exposes chronological prompts and the final reply without step contents', () => {
   const html = renderInteraction([

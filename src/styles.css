@@ -1182,9 +1182,108 @@ label.activity-hour:hover .activity-hour-plot {
   color: var(--muted);
   margin-bottom: 2px;
 }
+.message-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.message-source-toggle {
+  color: var(--lineage-ink);
+  border-radius: 4px;
+  padding-inline: 4px;
+  margin-block-end: 3px;
+}
+.message-source-toggle[aria-pressed="true"] {
+  background: var(--lineage-soft);
+}
 .text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.markdown-body {
+  white-space: normal;
+}
+.markdown-source,
+.markdown-literal {
+  white-space: break-spaces;
+}
+.markdown-body > * + * {
+  margin-block-start: 0.75em;
+}
+.markdown-body :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.12em;
+  line-height: 1.4;
+  margin-block-end: 0;
+}
+.markdown-body :is(h1, h2) {
+  font-size: 1.25em;
+}
+.markdown-body :is(ol, ul) {
+  padding-inline-start: 1.65em;
+  margin-block-end: 0;
+}
+.markdown-body ul {
+  list-style: disc;
+}
+.markdown-body blockquote {
+  border-inline-start: 2px solid var(--rail);
+  margin-inline: 0;
+  margin-block-end: 0;
+  padding-inline-start: 12px;
+}
+.markdown-body hr {
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  margin-block-end: 0;
+}
+.markdown-body code {
+  font: 0.9em / 1.55 var(--mono);
+}
+.markdown-body :where(:not(pre)) > code {
+  padding: 0.08em 0.25em;
+  border-radius: 4px;
+  background: var(--tool);
+}
+.markdown-scroll {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: auto;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.markdown-code {
+  padding: 9px 12px;
+  background: var(--tool);
+}
+.markdown-code pre {
+  margin: 0;
+  white-space: pre;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+.markdown-table > table {
+  border-collapse: collapse;
+  inline-size: max-content;
+  min-inline-size: 100%;
+  background: var(--sheet);
+}
+.markdown-table :is(th, td) {
+  border-inline-end: 1px solid var(--rule);
+  border-block-end: 1px solid var(--rule);
+  padding: 5px 10px;
+  max-inline-size: 34ch;
+  text-align: start;
+  vertical-align: top;
+}
+.markdown-scroll.markdown-table th {
+  background: var(--tool);
+}
+.markdown-table :is(th, td):last-child {
+  border-inline-end: 0;
+}
+.markdown-table tbody tr:last-child td {
+  border-block-end: 0;
 }
 .msg-user .text {
   background: var(--sheet);

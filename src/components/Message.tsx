@@ -5,6 +5,7 @@ import { textQuery } from '../client/queries';
 import type { AppSearch } from '../client/search';
 import { appendChunk, type MessageView, type PartView } from '../client/transcript';
 import type { MessageKind, TextChunk } from '../conversation-contracts';
+import { MessageMarkdown, SourceToggle } from './MessageMarkdown';
 import { SearchBlock } from './Search';
 
 const kindLabel: Record<MessageKind, string> = {
@@ -48,7 +49,17 @@ const foldChars: Record<MessageKind, number | null> = {
   other: 600,
 };
 
-function Part({ message, part }: { message: MessageView; part: PartView }) {
+function Part({
+  message,
+  part,
+  markdown,
+  showSource,
+}: {
+  message: MessageView;
+  part: PartView;
+  markdown: boolean;
+  showSource: boolean;
+}) {
   const client = useQueryClient();
   const [extra, setExtra] = useState<TextChunk[]>([]);
   const [open, setOpen] = useState(false);
@@ -88,7 +99,12 @@ function Part({ message, part }: { message: MessageView; part: PartView }) {
     ['tool_call', 'tool_result', 'other', 'context'].includes(message.kind);
   return (
     <div className="part">
-      {shown && <div className={mono ? 'text mono-block' : 'text'}>{shown}</div>}
+      {shown &&
+        (markdown && merged.partKind === 'text' ? (
+          <MessageMarkdown text={shown} source={showSource} />
+        ) : (
+          <div className={mono ? 'text mono-block' : 'text'}>{shown}</div>
+        ))}
       {(folded || merged.continuation || (open && tooLong)) && (
         <div className="part-actions">
           {folded && (
@@ -152,6 +168,11 @@ export function Message({
   /** Current URL state, kept by links to linked search requests. */
   search?: AppSearch;
 }) {
+  const [showSource, setShowSource] = useState(false);
+  const markdown = ['user', 'assistant', 'refusal'].includes(message.kind);
+  const hasSource =
+    markdown &&
+    message.parts.some((part) => part.partKind === 'text' && (part.text || part.continuation));
   const label =
     message.kind === 'tool_call' || message.kind === 'tool_result'
       ? `${kindLabel[message.kind]}${message.name ? ` · ${message.name}` : ''}`
@@ -166,16 +187,30 @@ export function Message({
               : kindLabel[message.kind];
   return (
     <div className={`msg msg-${message.kind}`}>
-      <div className="who">
-        {label}
-        {message.side === 'output' && message.kind === 'user' ? ' · 回复' : ''}
+      <div className="message-heading">
+        <div className="who">
+          {label}
+          {message.side === 'output' && message.kind === 'user' ? ' · 回复' : ''}
+        </div>
+        {hasSource && (
+          <SourceToggle
+            pressed={showSource}
+            onToggle={() => setShowSource((previous) => !previous)}
+          />
+        )}
       </div>
       {message.media && <MaskedMedia label={message.media.label} />}
       {message.searches?.map((summary) => (
         <SearchBlock key={summary.recordId} summary={summary} search={search} />
       ))}
       {message.parts.map((part) => (
-        <Part key={part.partIndex} message={message} part={part} />
+        <Part
+          key={part.partIndex}
+          message={message}
+          part={part}
+          markdown={markdown}
+          showSource={showSource}
+        />
       ))}
       {message.parts.length === 0 && !message.media && message.partCount > 0 && (
         <p className="muted small">{pending ? '正在载入…' : '这段内容没有返回，可查看原始数据'}</p>
