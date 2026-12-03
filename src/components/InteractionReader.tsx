@@ -405,6 +405,22 @@ export function InteractionCard({
     else void pages.fetchNextPage({ cancelRefetch: false });
   };
 
+  const hasProcess =
+    summary.hasProcess ||
+    [...branches.values()].some((items) =>
+      items.some((branch) => branch.interactionId === summary.id),
+    );
+  const steps = (
+    <InteractionSteps
+      id={id}
+      summary={summary}
+      anchor={anchor}
+      search={search}
+      branches={branches}
+      openRaw={openRaw}
+    />
+  );
+
   return (
     <article
       ref={node}
@@ -461,26 +477,21 @@ export function InteractionCard({
           )}
         </div>
       )}
-      <details
-        className="interaction-process"
-        open={processOpen}
-        onToggle={(event) => setProcessOpen(event.currentTarget.open)}
-      >
-        <summary>
-          <Icon name="down" size={14} />
-          <span>执行过程</span>
-        </summary>
-        {processOpen && (
-          <InteractionSteps
-            id={id}
-            summary={summary}
-            anchor={anchor}
-            search={search}
-            branches={branches}
-            openRaw={openRaw}
-          />
-        )}
-      </details>
+      {hasProcess ? (
+        <details
+          className="interaction-process"
+          open={processOpen}
+          onToggle={(event) => setProcessOpen(event.currentTarget.open)}
+        >
+          <summary>
+            <Icon name="down" size={14} />
+            <span>执行过程</span>
+          </summary>
+          {processOpen && steps}
+        </details>
+      ) : anchor !== undefined ? (
+        steps
+      ) : null}
       <div className="interaction-reading">
         {messages.slice(split).map((message) => (
           <InteractionText key={message.id} message={message} openRaw={openRaw} />

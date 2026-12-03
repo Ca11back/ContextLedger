@@ -22,6 +22,7 @@ import {
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
+import { backfillProcess } from './process-index';
 import {
   assertCodexReading,
   migrateCodexContext,
@@ -152,6 +153,7 @@ export class Ledger {
       } else {
         installInteractionPromptIndex(this.db);
       }
+      backfillProcess(this.db, (id) => this.restore(id));
       this.conversations = new ConversationIndex(this.db);
       this.interactions = new InteractionIndex(this.db, (id) => this.restore(id));
       this.pageSize = this.db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
@@ -224,6 +226,7 @@ export class Ledger {
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links') +
         scalar('SELECT coalesce(sum(length(group_key)+256),0) FROM interaction_groups') +
         scalar('SELECT count(*)*256 FROM interaction_steps') +
+        scalar('SELECT coalesce(sum(96+coalesce(length(inputs),0)),0) FROM interaction_process') +
         scalar('SELECT count(*)*256 FROM interaction_input_context') +
         scalar('SELECT count(*)*128 FROM reading_locations') +
         scalar('SELECT count(*)*768 FROM reply_replay_observations') +

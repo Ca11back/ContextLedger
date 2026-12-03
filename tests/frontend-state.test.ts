@@ -417,6 +417,7 @@ test('interaction pagination preserves both neighboring windows and the exact an
     firstAt: 0,
     lastAt: 0,
     stepCount: 5,
+    hasProcess: true,
     failed: false,
     messages: [],
     messageCursor: null,

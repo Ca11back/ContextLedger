@@ -7,6 +7,7 @@ import type {
 } from '../conversation-contracts';
 import { sortInteractionMessages } from '../conversation-contracts';
 import { LedgerError } from './errors';
+import type { ProcessInput } from './process-index';
 import {
   bad,
   bytes,
@@ -96,7 +97,7 @@ function earlierPrompt(useStarts: boolean, key: string, messageIndex: string) {
         <(${stepOrder(useStarts)},${messageIndex})))`;
 }
 
-export function isTimelinePromptReplay(
+function isTimelinePromptReplay(
   store: Ledger,
   recordId: number,
   index: number,
@@ -109,6 +110,20 @@ export function isTimelinePromptReplay(
         ${useStarts ? 'JOIN requests r ON r.id=s.request_id' : ''}
         WHERE s.request_id=? AND EXISTS (${earlierPrompt(useStarts, '?', '?')})`)
       .get(recordId, inputKey, index) !== null
+  );
+}
+
+export function isProcessInputVisible(
+  store: Ledger,
+  recordId: number,
+  index: number,
+  key: string | undefined,
+  visible: Set<string>,
+  useStarts: boolean,
+) {
+  return (
+    !visible.has(`input:${index}`) &&
+    (!key || !isTimelinePromptReplay(store, recordId, index, key, useStarts))
   );
 }
 
@@ -356,6 +371,29 @@ export function interactionPresentation(
   };
 }
 
+function hasProcess(store: Ledger, presentation: InteractionPresentation) {
+  const rows = store.db.query<
+    { request_id: number; diagnostic: number; inputs: string | null; output_count: number },
+    [number]
+  >(`SELECT s.request_id, p.inputs, p.output_count,
+    (r.completeness='error' OR r.superseded OR r.retry_of_turn IS NOT NULL
+      OR r.truncated OR r.context_reset IS NOT NULL) AS diagnostic
+    FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+    JOIN interaction_process p ON p.request_id=s.request_id WHERE s.group_id=?`);
+  for (const row of rows.iterate(presentation.groupId)) {
+    if (row.diagnostic || row.inputs === null) return true;
+    const visible = timelineMessageIds(store, presentation, row.request_id);
+    for (let index = 0; index < row.output_count; index++)
+      if (!visible.has(`output:${index}`)) return true;
+    const inputs: ProcessInput[] = JSON.parse(row.inputs);
+    for (const [index, key] of inputs) {
+      if (isProcessInputVisible(store, row.request_id, index, key, visible, presentation.useStarts))
+        return true;
+    }
+  }
+  return false;
+}
+
 function summary(store: Ledger, group: Group): InteractionSummary {
   const { firstAt, lastAt, stepCount, starts } = store.db
     .query<{ firstAt: number; lastAt: number; stepCount: number; starts: number }, [number]>(
@@ -371,7 +409,8 @@ function summary(store: Ledger, group: Group): InteractionSummary {
        JOIN requests r ON r.id=s.request_id WHERE s.group_id=? ORDER BY ${reverseOrder} LIMIT 1`,
     )
     .get(group.id)!;
-  const { outcome, outcomeIsLatest } = interactionPresentation(store, group.id, useStarts);
+  const presentation = interactionPresentation(store, group.id, useStarts);
+  const { outcome, outcomeIsLatest } = presentation;
   // Pin the outcome independently of the number of prompts so it is visible on the first page.
   const { messages, cursor } = messagePage(
     store,
@@ -387,6 +426,7 @@ function summary(store: Ledger, group: Group): InteractionSummary {
     firstAt,
     lastAt,
     stepCount,
+    hasProcess: hasProcess(store, presentation),
     failed: !!lastStep.failed,
     messages: sortInteractionMessages(messages),
     messageCursor: cursor,

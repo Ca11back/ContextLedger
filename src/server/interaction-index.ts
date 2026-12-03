@@ -5,6 +5,7 @@ import { LedgerError } from './errors';
 import { normalizeEnvelope, trailingToolResultsStart } from './normalize';
 import { isCodexPromptContext } from './normalize/codex-context';
 import type { NormalizedMessage, NormalizedRequest } from './normalize/types';
+import { indexProcess, installProcessSchema } from './process-index';
 import {
   interactionPreview,
   protocolAnswerStart,
@@ -24,6 +25,7 @@ export const interactionTables = [
   'interaction_steps',
   'interaction_messages',
   'interaction_input_context',
+  'interaction_process',
   ...replyReplayTables,
 ];
 const backfillBatch = 16;
@@ -64,6 +66,7 @@ export function installInteractionSchema(db: Database) {
       DELETE FROM interaction_groups WHERE id=OLD.group_id;
     END;
   `);
+  installProcessSchema(db);
   installInteractionPromptIndex(db);
   installReplyReplaySchema(db);
 }
@@ -92,6 +95,7 @@ export function interactionProjectionCost(normalized: NormalizedRequest): number
     bytes += 256 + Math.min(textLength, readingPreviewLimit) * 6;
   };
   for (const message of normalized.input) {
+    if (message.kind === 'user' || message.kind === 'media') bytes += 96;
     if (prompt(message)) estimate(message);
     for (const context of message.codexContext ?? [])
       if (isCodexPromptContext(context)) bytes += 256;
@@ -251,6 +255,7 @@ export function backfillInteractionInput(
     }
     indexPromptContext(db, id, index, normalized, covered);
   }
+  indexProcess(db, request, normalized);
 }
 
 export class InteractionIndex {
@@ -278,8 +283,9 @@ export class InteractionIndex {
       .query('INSERT INTO interaction_steps VALUES(?,?,?,?)')
       .run(id, groupId, conversationId, turn);
     indexReplyReplay(this.db, id, normalized, this.restore);
+    if (!normalized.codexCompaction) indexInput(this.db, request, normalized, groupId);
+    indexProcess(this.db, request, normalized);
     if (normalized.codexCompaction) return;
-    indexInput(this.db, request, normalized, groupId);
     const insert = this.db.query('INSERT INTO interaction_messages VALUES(?,?,?,?,?,?)');
     const answerStart = protocolAnswerStart(normalized);
     for (const message of normalized.output) {

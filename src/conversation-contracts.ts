@@ -73,7 +73,7 @@ export interface ConversationDetail {
   /** Null when the source conversation was removed by retention but the link is known. */
   forkedFrom: { id: number; turn: number; title: string | null; removed: boolean } | null;
   forkedFromThread?: { id: number; title: string | null; removed: boolean };
-  branchesPreview: { atTurn: number | null; id: number; title: string }[];
+  branchesPreview: { atTurn: number | null; interactionId?: number; id: number; title: string }[];
   branchCount: number;
   subagentOf: { id: number; title: string | null; removed: boolean } | null;
   subagentsPreview: (ConversationRef & { agentName: string | null })[];
@@ -171,6 +171,7 @@ export interface InteractionSummary {
   firstAt: number;
   lastAt: number;
   stepCount: number;
+  hasProcess: boolean;
   /** The most recent request in this interaction recorded a failure. */
   failed: boolean;
   messages: InteractionMessage[];

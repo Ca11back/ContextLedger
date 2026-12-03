@@ -283,14 +283,14 @@ test('a message header whose content never arrived says so once the stream has e
         <Message message={header} pending />
       </QueryClientProvider>,
     );
-    expect(pending).toContain('正在载入…');
+    expect(pending).not.toContain('正在载入…');
     expect(pending).not.toContain('这段内容没有返回');
   } finally {
     client.clear();
   }
 });
 
-test('only the last message of an open stream is still loading', () => {
+test('only the last header at a manual page boundary can still receive content', () => {
   const summary: TurnSummary = {
     turnIndex: 1,
     cacheReadTokens: null,
@@ -313,7 +313,7 @@ test('only the last message of an open stream is still loading', () => {
   };
   const messages: MessageView[] = [
     { ...base, messageId: 'a', kind: 'user', parts: [] },
-    { ...base, messageId: 'b', kind: 'assistant', side: 'output', parts: [] },
+    { ...base, messageId: 'b', kind: 'tool_call', name: 'exec', side: 'output', parts: [] },
   ];
   const renderTurn = (streamOpen: boolean) => {
     const client = createDashboardQueryClient();
@@ -336,7 +336,8 @@ test('only the last message of an open stream is still loading', () => {
   };
   const open = renderTurn(true);
   expect(open.split('这段内容没有返回').length - 1).toBe(1);
-  expect(open.split('正在载入…').length - 1).toBe(1);
+  expect(open).toContain('调用工具 · exec');
+  expect(open).not.toContain('正在载入…');
   const ended = renderTurn(false);
   expect(ended.split('这段内容没有返回').length - 1).toBe(2);
   expect(ended).not.toContain('正在载入…');
@@ -484,7 +485,8 @@ test('a pending reasoning message is not counted as empty', () => {
       </QueryClientProvider>,
     );
     expect(html).not.toContain('模型思考了');
-    expect(html).toContain('正在载入…');
+    expect(html).toContain('思考摘要');
+    expect(html).not.toContain('正在载入…');
   } finally {
     client.clear();
   }
@@ -1071,6 +1073,7 @@ function renderInteraction(
   anchor?: number,
   failed = false,
   focused = false,
+  hasProcess = true,
 ) {
   const summary: InteractionSummary = {
     id: 1,
@@ -1078,6 +1081,7 @@ function renderInteraction(
     firstAt: 0,
     lastAt: 1000,
     stepCount: 32,
+    hasProcess,
     failed,
     messages,
     messageCursor: null,
@@ -1131,6 +1135,23 @@ test('interaction prompts, replies and refusals default to Markdown with individ
   expect(html).toContain('<strong>问题</strong>');
   expect(html).toContain('<strong>说明</strong>');
   expect(html).toContain('<strong>拒绝</strong>');
+});
+
+test('a direct reply keeps the request ledger and omits the empty process disclosure', () => {
+  const html = renderInteraction(
+    [
+      { ...readingMessage, id: 'q', kind: 'user', turnIndex: 1, text: '提问' },
+      { ...readingMessage, id: 'a', kind: 'assistant', turnIndex: 1, text: '直接答复' },
+    ],
+    undefined,
+    false,
+    false,
+    false,
+  );
+  expect(html).toContain('条请求');
+  expect(html).toContain('直接答复');
+  expect(html).not.toContain('执行过程');
+  expect(html).not.toContain('未记录执行步骤');
 });
 
 test('a grouped interaction exposes chronological prompts and the final reply without step contents', () => {

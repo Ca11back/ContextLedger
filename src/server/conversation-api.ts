@@ -28,11 +28,12 @@ import {
   interactionMessages,
   interactionPresentation,
   interactions,
-  isTimelinePromptReplay,
+  isProcessInputVisible,
   timelineMessageIds,
 } from './interaction-api';
 import { type Completeness, normalizeEnvelope } from './normalize';
-import type { NormalizedMessage, NormalizedRequest } from './normalize/types';
+import type { NormalizedMessage } from './normalize/types';
+import { processInputs, replayKey, requestHistoryBoundary } from './process-index';
 import {
   bad,
   boundedJson,
@@ -527,11 +528,23 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
         removed: declaredForkTitle === null,
       },
     }),
-    branchesPreview: branches.map((r) => ({
-      atTurn: r.forkedFrom?.id === conversationId ? r.forkedFrom.turn : null,
-      id: r.id,
-      title: r.title,
-    })),
+    branchesPreview: branches.map((r) => {
+      const atTurn = r.forkedFrom?.id === conversationId ? r.forkedFrom.turn : null;
+      const interaction =
+        atTurn === null
+          ? null
+          : store.db
+              .query<{ group_id: number }, [number, number]>(
+                'SELECT group_id FROM interaction_steps WHERE conversation_id=? AND turn_index=?',
+              )
+              .get(conversationId, atTurn);
+      return {
+        atTurn,
+        ...(interaction && { interactionId: interaction.group_id }),
+        id: r.id,
+        title: r.title,
+      };
+    }),
     branchCount: conversation.branchCount,
     subagentOf:
       row.subagent_of === null
@@ -695,27 +708,17 @@ function processMessages(
   presentation: InteractionPresentation,
 ): DisplayMessage[] {
   const normalized = normalizeRecord(store, row.id);
-  const boundary = requestHistoryBoundary(store, normalized, row);
   const visible = timelineMessageIds(store, presentation, row.id);
-  const input = normalized.input.slice(boundary).filter((message) => {
-    if (visible.has(`${message.side}:${message.index}`)) return false;
-    if (message.codexTurnAborted) return true;
-    if (message.kind === 'system' || message.kind === 'context') return false;
-    if (
-      message.kind === 'user' &&
-      message.itemIdHash &&
-      message.wireItemType === 'message' &&
-      isTimelinePromptReplay(
-        store,
-        row.id,
-        message.index,
-        hash(message.itemIdHash + message.itemHash),
-        presentation.useStarts,
-      )
-    )
-      return false;
-    return true;
-  });
+  const input = processInputs(store.db, normalized, row).filter((message) =>
+    isProcessInputVisible(
+      store,
+      row.id,
+      message.index,
+      replayKey(message),
+      visible,
+      presentation.useStarts,
+    ),
+  );
   const output = normalized.output.filter((message) => !visible.has(`output:${message.index}`));
   return [...input, ...output].map((message) => ({ message, leadingHistory: false }));
 }
@@ -871,47 +874,9 @@ function interactionRequestList(
 
 type FragmentView = 'full' | 'process' | 'input' | 'history';
 
-function requestHistoryBoundary(store: Ledger, normalized: NormalizedRequest, row: RequestDb) {
-  if (normalized.previousResponseId) return 0;
-  const coverage = row.parent_coverage;
-  let boundary = normalized.leadingHistoryCount;
-  if (row.parent_id !== null) {
-    // A shorter proven parent prefix may stop partway through an older exchange. Its
-    // explicitly completed final answer, replayed immediately before this prompt run,
-    // closes the historical prefix. Uncertain input stays available as current evidence.
-    const prompt = store.db
-      .query<{ message_index: number }, [number, number]>(
-        "SELECT message_index FROM interaction_messages WHERE request_id=? AND side='input' AND kind='prompt' AND message_index>=? ORDER BY message_index LIMIT 1",
-      )
-      .get(row.id, coverage);
-    if (!prompt) return coverage;
-    boundary = prompt.message_index;
-  }
-  if (normalized.input[boundary]?.kind === 'user' || normalized.input[boundary]?.kind === 'media') {
-    while (boundary > coverage) {
-      const prev = normalized.input[boundary - 1]!;
-      if (
-        prev.kind !== 'system' &&
-        prev.kind !== 'context' &&
-        prev.kind !== 'user' &&
-        !(prev.kind === 'media' && prev.role === 'user')
-      )
-        break;
-      boundary--;
-    }
-  }
-  if (row.parent_id === null) return boundary;
-  const previous = normalized.input[boundary - 1];
-  return previous?.kind === 'assistant' &&
-    previous.responsePhase === 'final_answer' &&
-    previous.responsesCompletedStatus
-    ? boundary
-    : coverage;
-}
-
 function requestInput(store: Ledger, row: RequestDb, history: boolean): DisplayMessage[] {
   const normalized = normalizeRecord(store, row.id);
-  const boundary = requestHistoryBoundary(store, normalized, row);
+  const boundary = requestHistoryBoundary(store.db, normalized, row);
   const items = history ? normalized.input.slice(0, boundary) : normalized.input.slice(boundary);
   return items.map((message) => ({ message, leadingHistory: history }));
 }

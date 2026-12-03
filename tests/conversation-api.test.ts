@@ -24,6 +24,7 @@ import {
 import { LedgerError } from '../src/server/errors';
 import { interactionMessages, interactions } from '../src/server/interaction-api';
 import { canonicalJson } from '../src/server/normalize';
+import { backfillProcess } from '../src/server/process-index';
 import { Ledger } from '../src/server/storage';
 import { estimatePartial } from './support/partial-estimate';
 import { partialLoopFixtures } from './support/partial-fixtures';
@@ -1439,6 +1440,8 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
   expect(final.text).toBe('x'.repeat(2047));
   expect(final.truncated).toBe(false);
   expect(final.continuation).toBeString();
+  expect(head.interactions[0]!.hasProcess).toBe(false);
+  expect(card.hasProcess).toBe(true);
   expect(restores).toBe(0);
   bounded(anchored);
   expect(JSON.stringify(anchored)).not.toContain('Process explanation');
@@ -1672,6 +1675,49 @@ test('Codex prompt context uses current request coordinates and pages source tex
   ]);
   remove(store, current.id);
   error(() => textContinuation(store, contextItems[0]!.continuation), 404);
+});
+
+test('process presence includes a tool after a page of timeline-only steps, including historical backfill', async () => {
+  const store = fixture();
+  const thread = 'presence-pages';
+  let previous: string | undefined;
+  for (let i = 0; i < 9; i++) {
+    const id = `step-${i}`;
+    await insert(
+      store,
+      declaredInteraction(thread, 'group', id, [{ role: 'user', content: id }], [], previous),
+    );
+    previous = id;
+  }
+  const last = await insert(
+    store,
+    declaredInteraction(
+      thread,
+      'group',
+      'tool',
+      [],
+      [{ type: 'function_call', name: 'lookup', call_id: 'late', arguments: '{}' }],
+      previous,
+    ),
+  );
+  const check = () => {
+    const [summary] = interactions(store, last.conversation, new URLSearchParams()).interactions;
+    expect(summary!.hasProcess).toBe(true);
+    const params = new URLSearchParams({ interaction: String(summary!.id), view: 'process' });
+    const first = interactionSteps(store, last.conversation, params);
+    expect(first.fragments.some((part) => part.type === 'message')).toBe(false);
+    expect(first.cursor).toBeString();
+    params.set('cursor', first.cursor!);
+    expect(
+      interactionSteps(store, last.conversation, params).fragments.some(
+        (part) => part.type === 'message' && part.kind === 'tool_call',
+      ),
+    ).toBe(true);
+  };
+  check();
+  store.db.exec('DROP TABLE interaction_process');
+  backfillProcess(store.db, (id) => store.restore(id));
+  check();
 });
 
 test('process preserves earlier unseen partials and tool results when it removes timeline duplicates', async () => {
@@ -2065,7 +2111,7 @@ test('branch detail retains origin-turn tombstones and scoped cursor rejects ano
   expect(b.conversation).toBe(a.conversation);
   expect(c.conversation).not.toBe(a.conversation);
   expect(conversationDetail(store, a.conversation).branchesPreview).toEqual([
-    { id: c.conversation, title: 'fork', atTurn: a.turn },
+    { id: c.conversation, title: 'fork', atTurn: a.turn, interactionId: a.id },
   ]);
   const d = conversationDetail(store, c.conversation);
   expect(d.forkedFrom?.removed).toBe(false);

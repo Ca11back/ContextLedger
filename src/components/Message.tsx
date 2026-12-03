@@ -220,8 +220,8 @@ export function Message({
           showSource={showSource}
         />
       ))}
-      {message.parts.length === 0 && !message.media && message.partCount > 0 && (
-        <p className="muted small">{pending ? '正在载入…' : '这段内容没有返回，可查看原始数据'}</p>
+      {!pending && message.parts.length === 0 && !message.media && message.partCount > 0 && (
+        <p className="muted small">这段内容没有返回，可查看原始数据</p>
       )}
       {message.alternatives ? (
         <p className="muted small">另有 {message.alternatives} 个候选回复，可在原始数据中查看。</p>
