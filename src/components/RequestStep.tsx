@@ -211,6 +211,7 @@ export function TurnBlock({
               </details>
             )}
           </div>
+          {process && <GatewayLogDetails recordId={turn.recordId} />}
           {expanded && (
             <div className="turn-content" id={contentId}>
               {carried.length > 0 && (

@@ -368,7 +368,12 @@ function summaryOf(extra: Partial<TurnSummary>): TurnSummary {
   };
 }
 
-function renderTurnView(summary: TurnSummary, messages: MessageView[], anchored = false) {
+function renderTurnView(
+  summary: TurnSummary,
+  messages: MessageView[],
+  anchored = false,
+  process = false,
+) {
   const client = createDashboardQueryClient();
   try {
     return renderToStaticMarkup(
@@ -380,6 +385,7 @@ function renderTurnView(summary: TurnSummary, messages: MessageView[], anchored 
             openRaw={() => {}}
             spurs={[{ id: 9, title: 'branch' }]}
             search={{ user: 'alice' }}
+            process={process}
           />
         </WithRouter>
       </QueryClientProvider>,
@@ -418,6 +424,28 @@ test('error turns are one line by default and open expanded when anchored', () =
   expect(anchored).toContain('>收起<');
   const quick = renderTurnView(summaryOf({ failed: true, durationMs: 3_000 }), []);
   expect(quick).toContain('>请求失败</span>');
+});
+
+test('gateway logs are available on folded and anchored execution steps and start closed', () => {
+  const summary = summaryOf({ failed: true });
+  const folded = renderTurnView(summary, [reply], false, true);
+  const anchored = renderTurnView(summary, [reply], true, true);
+  const regular = renderTurnView(summary, [reply], true);
+  const closedLog = '<details class="gateway-log"><summary>网关日志</summary></details>';
+
+  expect(folded).toContain('turn collapsed');
+  expect(folded).not.toContain('turn-content');
+  expect(anchored).toContain('turn anchored');
+  expect(anchored).toContain(`${closedLog}<div class="turn-content"`);
+  for (const processStep of [folded, anchored]) {
+    expect(processStep).toContain(`原始数据</button></div>${closedLog}`);
+    expect(processStep).not.toContain('请求详情');
+  }
+  expect(regular).toContain('<summary>请求详情</summary>');
+  expect(regular).toContain(`</dl>${closedLog}</details>`);
+  for (const step of [folded, anchored, regular]) {
+    expect(step.match(/class="gateway-log"/g)).toHaveLength(1);
+  }
 });
 
 test('superseded turns are folded to their head', () => {
