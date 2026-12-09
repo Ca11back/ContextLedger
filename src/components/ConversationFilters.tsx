@@ -163,7 +163,7 @@ export function ConversationFilters({ search }: { search: AppSearch }) {
           <button
             type="button"
             className="chip"
-            title="按网关计费 Quota 排序"
+            aria-description="按完整的网关计费 quota 排序，quota 有缺项的会话排在最后。"
             aria-pressed={search.sort === 'cost'}
             onClick={() => change({ sort: 'cost' })}
           >

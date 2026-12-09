@@ -1,6 +1,9 @@
 import '@tanstack/react-start/server-only';
 import { loadConfig } from './config';
 import { type DiagnosticEndpoint, failureDiagnostic } from './diagnostics';
+import { auditIntervalMs, GatewayAudit } from './gateway-audit';
+import { GatewayClient } from './gateway-client';
+import { GatewayDetail } from './gateway-detail';
 import { Ledger } from './storage';
 import { Transport } from './transport';
 
@@ -8,6 +11,8 @@ const state = globalThis as typeof globalThis & {
   contextLedger?: Ledger;
   contextLedgerTransport?: Transport;
   contextLedgerTimer?: ReturnType<typeof setInterval>;
+  contextLedgerGateway?: { detail: GatewayDetail; audit: GatewayAudit };
+  contextLedgerGatewayTimer?: ReturnType<typeof setInterval>;
 };
 export function ledger() {
   state.contextLedger ??= new Ledger(loadConfig());
@@ -16,6 +21,17 @@ export function ledger() {
 export function transport() {
   state.contextLedgerTransport ??= new Transport(ledger());
   return state.contextLedgerTransport;
+}
+export function gateway() {
+  if (!state.contextLedgerGateway) {
+    const store = ledger();
+    const client = store.config.gateway ? new GatewayClient(store.config.gateway) : undefined;
+    state.contextLedgerGateway = {
+      audit: new GatewayAudit(store, client),
+      detail: new GatewayDetail(store, client),
+    };
+  }
+  return state.contextLedgerGateway;
 }
 export function startMaintenance() {
   const store = ledger();
@@ -32,4 +48,15 @@ export function startMaintenance() {
     }
   }, store.config.maintenanceMs);
   state.contextLedgerTimer.unref();
+  if (store.config.gateway?.auditEnabled) {
+    state.contextLedgerGatewayTimer ??= setInterval(async () => {
+      const started = performance.now();
+      try {
+        await gateway().audit.tick();
+      } catch (error) {
+        failureDiagnostic(error, { endpoint: 'gateway_audit', phase: 'maintenance', started });
+      }
+    }, auditIntervalMs);
+    state.contextLedgerGatewayTimer.unref();
+  }
 }

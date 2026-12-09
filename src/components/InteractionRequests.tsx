@@ -1,6 +1,6 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
-import { clock } from '../client/format';
+import { clock, requestCostLabel } from '../client/format';
 import { interactionRequestEvidenceQuery, interactionRequestsQuery } from '../client/queries';
 import type { AppSearch } from '../client/search';
 import { buildTranscript } from '../client/transcript';
@@ -94,6 +94,9 @@ function RequestDetails({
         <strong>请求 {turn.turnIndex}</strong>
         <span className="request-summary-meta">{clock(turn.receivedAt)}</span>
         {turn.model && <span className="request-summary-meta">{turn.model}</span>}
+        <span className="cost request-summary-meta" title="归档中的网关计费">
+          {requestCostLabel(turn.charge, turn.chargeUsd)}
+        </span>
         {turn.failed && <span className="tag danger">请求失败</span>}
         {turn.retryOf ? (
           <span className="request-summary-meta">重试请求 {turn.retryOf}</span>

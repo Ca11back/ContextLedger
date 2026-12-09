@@ -47,7 +47,12 @@ function fixture() {
 
 function stageRuntime(directory: string) {
   mkdirSync(join(directory, 'src/server'), { recursive: true });
-  for (const path of ['server.ts', 'src/server/backup.ts', 'src/server/config.ts'])
+  for (const path of [
+    'server.ts',
+    'src/server/backup.ts',
+    'src/server/config.ts',
+    'src/server/gateway-config.ts',
+  ])
     copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
 }
 

@@ -262,6 +262,40 @@ test('structured encryption stripping is recursive, counts encoded value bytes, 
   expect(JSON.stringify(record)).toBe(input);
   expect(result.report.request.body.nested[2]).toEqual({});
 });
+test('wire 2 report omits outer diagnostics without narrowing captured evidence or measurement', () => {
+  const record = {
+    ...fixture(),
+    requestPlugins: [{ diagnostic: '中文' }],
+    futureHostField: 'omit the outer field',
+  };
+  Object.assign(record.response, { contentType: 'text/event-stream', bytes: 123 });
+  const before = JSON.stringify(record);
+  const channel = { id: 7, type: 1 };
+  const instance = { id: 'fixture-instance', name: 'Fixture' };
+  const envelope = runInNewContext(source + '\ncreateEnvelope(ctx, record, "upload-fixture");', {
+    ctx: {
+      format: 'openai_responses',
+      path: '/v1/responses',
+      attempt: 3,
+      channel,
+      instance,
+      config: { source: 'synthetic' },
+    },
+    record,
+    TextEncoder,
+  });
+  expect(envelope.version).toBe(1);
+  expect(envelope.context).toEqual({ format: 'openai_responses', channel, instance });
+  expect(envelope.report.requestPlugins).toBeUndefined();
+  expect(envelope.report.futureHostField).toBeUndefined();
+  expect(envelope.report.response.contentType).toBeUndefined();
+  expect(envelope.report.response.bytes).toBeUndefined();
+  expect(envelope.report.response.body.future_final).toBe('preserved');
+  expect(envelope.report.usage).toEqual(record.usage);
+  expect(envelope.report.cost).toEqual(record.cost);
+  expect(envelope.capture.original_report_bytes).toBe(Buffer.byteLength(before));
+  expect(JSON.stringify(record)).toBe(before);
+});
 test('omitted event byte metadata counts post-strip serialized elements without commas', () => {
   const record = fixture(),
     stripped = normalize(record, 'openai').report;

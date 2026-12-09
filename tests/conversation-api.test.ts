@@ -550,6 +550,11 @@ test('conversation usage totals count failed and superseded own turns and recove
     charge: 400,
     chargeUsd: 0.4,
     chargePartial: false,
+    archivedCost: {
+      requestCount: 1,
+      quota: { total: 400, knownCount: 1, missingCount: 0 },
+      usd: { total: 0.4, knownCount: 1, missingCount: 0 },
+    },
   });
 
   const last = await insert(
@@ -570,7 +575,13 @@ test('conversation usage totals count failed and superseded own turns and recove
     charge: 600,
     chargeUsd: null,
     chargePartial: true,
+    archivedCost: {
+      requestCount: 4,
+      quota: { total: 600, knownCount: 4, missingCount: 0 },
+      usd: { knownCount: 3, missingCount: 1 },
+    },
   });
+  expect(partial.archivedCost.usd.total).toBeCloseTo(0.6);
   remove(store, last.id);
   const recovered = conversationDetail(store, root.conversation).conversation;
   expect(recovered).toMatchObject({
@@ -615,6 +626,34 @@ test('retention clears rounding residue after the last known USD charge is remov
   expect(zero.conversation).toBe(a.conversation);
   remove(store, unknown.id);
   expect(conversationDetail(store, a.conversation).conversation.chargeUsd).toBe(0);
+});
+
+test('whole-conversation archived costs recheck unsafe historical amounts without changing legacy fields', async () => {
+  const store = fixture();
+  const put = (cost: Record<string, number>) => {
+    const env = envelope([{ role: 'user', content: crypto.randomUUID() }], undefined, {
+      client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'unsafe-cost' }) },
+    });
+    env.report.cost = cost;
+    return insert(store, env);
+  };
+  const root = await put({ quota: 12, usd: 0 });
+  const unsafe = await put({ quota: 1e20, usd: 0.0625 });
+  await put({ usd: -1e20 });
+  expect(unsafe.conversation).toBe(root.conversation);
+  const result = conversationDetail(store, root.conversation).conversation;
+  expect(result).toMatchObject({
+    charge: null,
+    chargeUsd: -1e20,
+    archivedCost: {
+      requestCount: 3,
+      quota: { total: 12, knownCount: 1, missingCount: 2 },
+      usd: { total: 0.0625, knownCount: 2, missingCount: 1 },
+    },
+  });
+  expect(conversations(store, new URLSearchParams()).rows[0]?.archivedCost).toEqual(
+    result.archivedCost,
+  );
 });
 
 test('cost pages order fractional quota ties, zero and unknown, and scope cursors to sort and filters', async () => {

@@ -14,12 +14,14 @@ import { Route as ActivityRouteImport } from './routes/activity'
 import { Route as HealthzRouteImport } from './routes/healthz'
 import { Route as ApiActivityRouteImport } from './routes/api.activity'
 import { Route as ApiConversationsRouteImport } from './routes/api.conversations'
+import { Route as ApiGatewayAuditRouteImport } from './routes/api.gateway-audit'
 import { Route as ApiIngestRouteImport } from './routes/api.ingest'
 import { Route as ApiLookupRouteImport } from './routes/api.lookup'
 import { Route as ApiMetricsRouteImport } from './routes/api.metrics'
 import { Route as ApiRequestsRouteImport } from './routes/api.requests'
 import { Route as ApiUploadsRouteImport } from './routes/api.uploads'
 import { Route as ApiConversationsIdRouteImport } from './routes/api.conversations.$id'
+import { Route as ApiGatewayAuditCompareRouteImport } from './routes/api.gateway-audit.compare'
 import { Route as ApiRequestsIdRouteImport } from './routes/api.requests.$id'
 import { Route as ApiTextContinuationRouteImport } from './routes/api.text.$continuation'
 import { Route as ApiConversationsIdActivityRouteImport } from './routes/api.conversations.$id.activity'
@@ -30,6 +32,7 @@ import { Route as ApiConversationsIdStepsRouteImport } from './routes/api.conver
 import { Route as ApiConversationsIdSubagentsRouteImport } from './routes/api.conversations.$id.subagents'
 import { Route as ApiConversationsIdTurnsRouteImport } from './routes/api.conversations.$id.turns'
 import { Route as ApiRecordsIdViewRouteImport } from './routes/api.records.$id.view'
+import { Route as ApiRequestsIdGatewayLogRouteImport } from './routes/api.requests.$id.gateway-log'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -54,6 +57,11 @@ const ApiActivityRoute = ApiActivityRouteImport.update({
 const ApiConversationsRoute = ApiConversationsRouteImport.update({
   id: '/api/conversations',
   path: '/api/conversations',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiGatewayAuditRoute = ApiGatewayAuditRouteImport.update({
+  id: '/api/gateway-audit',
+  path: '/api/gateway-audit',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiIngestRoute = ApiIngestRouteImport.update({
@@ -85,6 +93,11 @@ const ApiConversationsIdRoute = ApiConversationsIdRouteImport.update({
   id: '/$id',
   path: '/$id',
   getParentRoute: () => ApiConversationsRoute,
+} as any)
+const ApiGatewayAuditCompareRoute = ApiGatewayAuditCompareRouteImport.update({
+  id: '/compare',
+  path: '/compare',
+  getParentRoute: () => ApiGatewayAuditRoute,
 } as any)
 const ApiRequestsIdRoute = ApiRequestsIdRouteImport.update({
   id: '/$id',
@@ -141,6 +154,11 @@ const ApiRecordsIdViewRoute = ApiRecordsIdViewRouteImport.update({
   path: '/api/records/$id/view',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiRequestsIdGatewayLogRoute = ApiRequestsIdGatewayLogRouteImport.update({
+  id: '/gateway-log',
+  path: '/gateway-log',
+  getParentRoute: () => ApiRequestsIdRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -148,13 +166,15 @@ export interface FileRoutesByFullPath {
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
+  '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/requests': typeof ApiRequestsRouteWithChildren
   '/api/uploads': typeof ApiUploadsRoute
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
-  '/api/requests/$id': typeof ApiRequestsIdRoute
+  '/api/gateway-audit/compare': typeof ApiGatewayAuditCompareRoute
+  '/api/requests/$id': typeof ApiRequestsIdRouteWithChildren
   '/api/text/$continuation': typeof ApiTextContinuationRoute
   '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
@@ -164,6 +184,7 @@ export interface FileRoutesByFullPath {
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
   '/api/records/$id/view': typeof ApiRecordsIdViewRoute
+  '/api/requests/$id/gateway-log': typeof ApiRequestsIdGatewayLogRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -171,13 +192,15 @@ export interface FileRoutesByTo {
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
+  '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/requests': typeof ApiRequestsRouteWithChildren
   '/api/uploads': typeof ApiUploadsRoute
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
-  '/api/requests/$id': typeof ApiRequestsIdRoute
+  '/api/gateway-audit/compare': typeof ApiGatewayAuditCompareRoute
+  '/api/requests/$id': typeof ApiRequestsIdRouteWithChildren
   '/api/text/$continuation': typeof ApiTextContinuationRoute
   '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
@@ -187,6 +210,7 @@ export interface FileRoutesByTo {
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
   '/api/records/$id/view': typeof ApiRecordsIdViewRoute
+  '/api/requests/$id/gateway-log': typeof ApiRequestsIdGatewayLogRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -195,13 +219,15 @@ export interface FileRoutesById {
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
+  '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
   '/api/lookup': typeof ApiLookupRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/requests': typeof ApiRequestsRouteWithChildren
   '/api/uploads': typeof ApiUploadsRoute
   '/api/conversations/$id': typeof ApiConversationsIdRouteWithChildren
-  '/api/requests/$id': typeof ApiRequestsIdRoute
+  '/api/gateway-audit/compare': typeof ApiGatewayAuditCompareRoute
+  '/api/requests/$id': typeof ApiRequestsIdRouteWithChildren
   '/api/text/$continuation': typeof ApiTextContinuationRoute
   '/api/conversations/$id/activity': typeof ApiConversationsIdActivityRoute
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
@@ -211,6 +237,7 @@ export interface FileRoutesById {
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
   '/api/records/$id/view': typeof ApiRecordsIdViewRoute
+  '/api/requests/$id/gateway-log': typeof ApiRequestsIdGatewayLogRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -220,12 +247,14 @@ export interface FileRouteTypes {
     | '/healthz'
     | '/api/activity'
     | '/api/conversations'
+    | '/api/gateway-audit'
     | '/api/ingest'
     | '/api/lookup'
     | '/api/metrics'
     | '/api/requests'
     | '/api/uploads'
     | '/api/conversations/$id'
+    | '/api/gateway-audit/compare'
     | '/api/requests/$id'
     | '/api/text/$continuation'
     | '/api/conversations/$id/activity'
@@ -236,6 +265,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
     | '/api/records/$id/view'
+    | '/api/requests/$id/gateway-log'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -243,12 +273,14 @@ export interface FileRouteTypes {
     | '/healthz'
     | '/api/activity'
     | '/api/conversations'
+    | '/api/gateway-audit'
     | '/api/ingest'
     | '/api/lookup'
     | '/api/metrics'
     | '/api/requests'
     | '/api/uploads'
     | '/api/conversations/$id'
+    | '/api/gateway-audit/compare'
     | '/api/requests/$id'
     | '/api/text/$continuation'
     | '/api/conversations/$id/activity'
@@ -259,6 +291,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
     | '/api/records/$id/view'
+    | '/api/requests/$id/gateway-log'
   id:
     | '__root__'
     | '/'
@@ -266,12 +299,14 @@ export interface FileRouteTypes {
     | '/healthz'
     | '/api/activity'
     | '/api/conversations'
+    | '/api/gateway-audit'
     | '/api/ingest'
     | '/api/lookup'
     | '/api/metrics'
     | '/api/requests'
     | '/api/uploads'
     | '/api/conversations/$id'
+    | '/api/gateway-audit/compare'
     | '/api/requests/$id'
     | '/api/text/$continuation'
     | '/api/conversations/$id/activity'
@@ -282,6 +317,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
     | '/api/records/$id/view'
+    | '/api/requests/$id/gateway-log'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -290,6 +326,7 @@ export interface RootRouteChildren {
   HealthzRoute: typeof HealthzRoute
   ApiActivityRoute: typeof ApiActivityRoute
   ApiConversationsRoute: typeof ApiConversationsRouteWithChildren
+  ApiGatewayAuditRoute: typeof ApiGatewayAuditRouteWithChildren
   ApiIngestRoute: typeof ApiIngestRoute
   ApiLookupRoute: typeof ApiLookupRoute
   ApiMetricsRoute: typeof ApiMetricsRoute
@@ -336,6 +373,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiConversationsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/gateway-audit': {
+      id: '/api/gateway-audit'
+      path: '/api/gateway-audit'
+      fullPath: '/api/gateway-audit'
+      preLoaderRoute: typeof ApiGatewayAuditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/ingest': {
       id: '/api/ingest'
       path: '/api/ingest'
@@ -377,6 +421,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/api/conversations/$id'
       preLoaderRoute: typeof ApiConversationsIdRouteImport
       parentRoute: typeof ApiConversationsRoute
+    }
+    '/api/gateway-audit/compare': {
+      id: '/api/gateway-audit/compare'
+      path: '/compare'
+      fullPath: '/api/gateway-audit/compare'
+      preLoaderRoute: typeof ApiGatewayAuditCompareRouteImport
+      parentRoute: typeof ApiGatewayAuditRoute
     }
     '/api/requests/$id': {
       id: '/api/requests/$id'
@@ -448,6 +499,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiRecordsIdViewRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/requests/$id/gateway-log': {
+      id: '/api/requests/$id/gateway-log'
+      path: '/gateway-log'
+      fullPath: '/api/requests/$id/gateway-log'
+      preLoaderRoute: typeof ApiRequestsIdGatewayLogRouteImport
+      parentRoute: typeof ApiRequestsIdRoute
+    }
   }
 }
 
@@ -485,12 +543,36 @@ const ApiConversationsRouteChildren: ApiConversationsRouteChildren = {
 const ApiConversationsRouteWithChildren =
   ApiConversationsRoute._addFileChildren(ApiConversationsRouteChildren)
 
+interface ApiGatewayAuditRouteChildren {
+  ApiGatewayAuditCompareRoute: typeof ApiGatewayAuditCompareRoute
+}
+
+const ApiGatewayAuditRouteChildren: ApiGatewayAuditRouteChildren = {
+  ApiGatewayAuditCompareRoute: ApiGatewayAuditCompareRoute,
+}
+
+const ApiGatewayAuditRouteWithChildren = ApiGatewayAuditRoute._addFileChildren(
+  ApiGatewayAuditRouteChildren,
+)
+
+interface ApiRequestsIdRouteChildren {
+  ApiRequestsIdGatewayLogRoute: typeof ApiRequestsIdGatewayLogRoute
+}
+
+const ApiRequestsIdRouteChildren: ApiRequestsIdRouteChildren = {
+  ApiRequestsIdGatewayLogRoute: ApiRequestsIdGatewayLogRoute,
+}
+
+const ApiRequestsIdRouteWithChildren = ApiRequestsIdRoute._addFileChildren(
+  ApiRequestsIdRouteChildren,
+)
+
 interface ApiRequestsRouteChildren {
-  ApiRequestsIdRoute: typeof ApiRequestsIdRoute
+  ApiRequestsIdRoute: typeof ApiRequestsIdRouteWithChildren
 }
 
 const ApiRequestsRouteChildren: ApiRequestsRouteChildren = {
-  ApiRequestsIdRoute: ApiRequestsIdRoute,
+  ApiRequestsIdRoute: ApiRequestsIdRouteWithChildren,
 }
 
 const ApiRequestsRouteWithChildren = ApiRequestsRoute._addFileChildren(
@@ -503,6 +585,7 @@ const rootRouteChildren: RootRouteChildren = {
   HealthzRoute: HealthzRoute,
   ApiActivityRoute: ApiActivityRoute,
   ApiConversationsRoute: ApiConversationsRouteWithChildren,
+  ApiGatewayAuditRoute: ApiGatewayAuditRouteWithChildren,
   ApiIngestRoute: ApiIngestRoute,
   ApiLookupRoute: ApiLookupRoute,
   ApiMetricsRoute: ApiMetricsRoute,

@@ -3,6 +3,8 @@ locale: zh-CN
 ---
 # ContextLedger
 
+0.3.5 沿用现有传输协议，省去常规网关诊断字段。配置 New API 日志查询后，可以在 ContextLedger 里按请求查看这些诊断。
+
 new-api 的日志只记谁调了哪个模型、用了多少 token，不记聊了什么。这个插件把符合记录条件的请求和回复内容发到你自己部署的 [ContextLedger](https://github.com/Ca11back/ContextLedger) 服务，管理员可以在网页上翻看和筛选。
 
 ## 安装前

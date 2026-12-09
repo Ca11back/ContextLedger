@@ -14,7 +14,7 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 | 组件 | 位置 / 交付物 | 职责 |
 | :--- | :--- | :--- |
-| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.4），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
+| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.5），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
 | **记录服务** | Bun 服务或 Docker 运行镜像 | 独立的单进程服务，负责鉴权接收、分块去重与 zstd 压缩落库、会话拓扑还原、容量配额淘汰以及管理员 Web 控制台。 |
 
 ## 核心特性
@@ -45,7 +45,9 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 #### 查看用户与 Key 的活动
 
-在「活动总览」选定用户、Key 和时段后，可查看请求日历、小时分布，以及最近活跃或 Token 用量最高的五个会话。选择日历中的某一天可查看当天排行，点击会话标题可定位到范围内最后一条匹配请求。
+在「活动总览」选定用户、Key 和时段后，可以看所选范围的已归档费用、各 Key 小计，以及按最近活跃、Token 或网关额度排序的五个会话。金额来自 CL 本地归档，部分缺失时显示已知合计和缺项。选择日历中的某一天可以只看当天，点会话可定位到范围内的请求。
+
+配置 [New API 日志查询](deploy/README.md#官方日志查询与对账) 后，可从请求详情打开「网关日志」。在活动总览对账可以找出 New API 有日志、CL 尚无归档的请求线索。
 
 ![活动总览中的用户、Key、请求日历和会话排行](docs/screenshots/activity.png)
 

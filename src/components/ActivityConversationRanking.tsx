@@ -1,17 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
+import type { UseQueryResult } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { useEffect, useId, useRef, useState } from 'react';
 import type {
   ActivityOverviewConversation,
+  ActivityOverviewConversations,
   ActivityOverviewSort,
 } from '../activity-overview-contracts';
-import { overviewDayRange } from '../client/activity-overview';
-import { count, dateTime, formatTokens } from '../client/format';
-import {
-  type ActivityRange,
-  type ActivityScope,
-  activityOverviewConversationsQuery,
-} from '../client/queries';
+import { archivedCostLabel, count, dateTime, formatTokens } from '../client/format';
 import { openAt } from '../client/search';
 import { ErrorState, Loading } from './Feedback';
 
@@ -90,28 +85,21 @@ function SortHeading({
 }
 
 export function ActivityConversationRanking({
-  range,
+  query,
   date,
-  scope,
   sort,
   setSort,
   clearDate,
 }: {
-  range: ActivityRange;
+  query: UseQueryResult<ActivityOverviewConversations>;
   date: string | undefined;
-  scope: ActivityScope;
   sort: ActivityOverviewSort;
   setSort: (sort: ActivityOverviewSort) => void;
   clearDate: () => void;
 }) {
   const caption = useId();
   const heading = useRef<HTMLHeadingElement>(null);
-  const selectedRange = date ? overviewDayRange(range, date) : range;
-  const query = useQuery({
-    ...activityOverviewConversationsQuery(selectedRange ?? range, scope, sort),
-    enabled: selectedRange !== null,
-  });
-  const items = selectedRange ? query.data?.items : undefined;
+  const items = query.data?.items;
   const hasItems = items && items.length > 0;
   return (
     <section className="overview-card">
@@ -137,6 +125,7 @@ export function ActivityConversationRanking({
           ) : null}
         </div>
       </div>
+      <p className="muted small">费用按已知 quota 排序，quota 未知的会话排在最后。</p>
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll the table if needed. */}
       <section className="overview-ranking-scroll" tabIndex={0} aria-labelledby={caption}>
         <table className="overview-ranking">
@@ -151,11 +140,16 @@ export function ActivityConversationRanking({
                 active={sort === 'recent'}
                 select={() => setSort('recent')}
               />
-              <th scope="col">请求数</th>
+              <th scope="col">会话请求数</th>
               <SortHeading
                 label="Token 用量"
                 active={sort === 'tokens'}
                 select={() => setSort('tokens')}
+              />
+              <SortHeading
+                label="归档费用"
+                active={sort === 'cost'}
+                select={() => setSort('cost')}
               />
             </tr>
           </thead>
@@ -166,7 +160,11 @@ export function ActivityConversationRanking({
                   <th scope="row">
                     <Link
                       to="/"
-                      search={openAt({}, item.conversationId, item.turnIndex)}
+                      search={
+                        item.searchRecordId === undefined
+                          ? openAt({}, item.conversationId, item.turnIndex)
+                          : { tab: 'requests', r: item.searchRecordId }
+                      }
                       className="link"
                     >
                       {item.title || '未命名会话'}
@@ -179,14 +177,15 @@ export function ActivityConversationRanking({
                   </td>
                   <td className="mono">{count(item.requestCount)}</td>
                   <RankedUsage item={item} />
+                  <td className="overview-ranking-cost cost">{archivedCostLabel(item.cost)}</td>
                 </tr>
               ))
             ) : (
               <tr>
-                <td colSpan={4}>
-                  {selectedRange && query.isPending ? (
+                <td colSpan={5}>
+                  {query.isPending ? (
                     <Loading label="正在统计会话…" />
-                  ) : selectedRange && query.isError ? (
+                  ) : query.isError ? (
                     <ErrorState error={query.error} retry={() => void query.refetch()} />
                   ) : (
                     <p className="muted small" role="status">

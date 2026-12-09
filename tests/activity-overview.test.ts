@@ -8,6 +8,7 @@ import type {
   ActivityOverviewKeys,
   ActivityOverviewUsers,
 } from '../src/activity-overview-contracts';
+import type { ArchivedCost } from '../src/archived-cost-contracts';
 import type { Envelope, JsonObject } from '../src/contracts';
 import {
   API_RESPONSE_MAX_BYTES,
@@ -52,6 +53,7 @@ interface RequestOptions {
   thread?: string;
   question?: string;
   usage?: JsonObject;
+  cost?: JsonObject;
   format?: string;
 }
 
@@ -67,6 +69,7 @@ async function insert(
     thread,
     question = 'question',
     usage,
+    cost,
     format = thread ? 'openai_responses' : 'openai',
   }: RequestOptions = {},
 ) {
@@ -82,6 +85,7 @@ async function insert(
       user: { id: userId, username },
       token: { id: tokenId, name: keyName, key: 'raw-gateway-key-must-not-appear' },
       usage,
+      cost,
       request: {
         body: thread
           ? {
@@ -167,6 +171,18 @@ function activityDay(date: string, ...counts: [hour: number, count: number][]) {
   return { date, hours };
 }
 
+function archived(
+  requestCount: number,
+  quota: [total: number | null, known: number] = [null, 0],
+  usd: [total: number | null, known: number] = [null, 0],
+): ArchivedCost {
+  return {
+    requestCount,
+    quota: { total: quota[0], knownCount: quota[1], missingCount: requestCount - quota[1] },
+    usd: { total: usd[0], knownCount: usd[1], missingCount: requestCount - usd[1] },
+  };
+}
+
 test('activity overview scopes users and Keys and tallies sparse local dates and repeated hours', async () => {
   const store = fixture();
   await insert(store, '2026-10-26T13:09:59.999Z', { tokenId: '22', keyName: 'Before range' });
@@ -205,9 +221,9 @@ test('activity overview scopes users and Keys and tallies sparse local dates and
     await boundedResponse<ActivityOverviewKeys>(activity(store, { view: 'keys', ...user })),
   ).toEqual({
     items: [
-      { tokenId: null, label: '未知 Key' },
-      { tokenId: '20', label: 'Same Key' },
-      { tokenId: '21', label: 'Same Key' },
+      { tokenId: null, label: '未知 Key', cost: archived(2) },
+      { tokenId: '20', label: 'Same Key', cost: archived(7) },
+      { tokenId: '21', label: 'Same Key', cost: archived(1) },
     ],
     cursor: null,
   });
@@ -276,6 +292,11 @@ test('overview selector pages stay within the JSON budget and retain exact posit
   expect([...keyPage.items, ...keyTail.items].map(({ tokenId }) => tokenId)).toEqual(
     [...keys].reverse(),
   );
+  const selected = await boundedResponse<ActivityOverviewKeys>(
+    activity(store, { view: 'keys', ...user, selectedTokenId: keys[0]! }),
+  );
+  expect(selected.items).toEqual(keyPage.items);
+  expect(selected.selected).toEqual(keyTail.items.at(-1));
   expect(activity(store, { view: 'keys', ...user, cursor: userPage.cursor! }).status).toBe(400);
   expect(
     activity(store, { view: 'keys', ...user, userId: 'user1', cursor: keyPage.cursor! }).status,
@@ -307,6 +328,11 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     { view: 'users', cursor: 'invalid' },
     { view: 'keys', source: 'primary' },
     { view: 'keys', ...user, tokenId: '20' },
+    { view: 'keys', ...user, costFrom: range.from },
+    { view: 'keys', ...user, costTo: range.to },
+    { view: 'keys', ...user, costFrom: range.to, costTo: range.from },
+    { view: 'keys', ...user, costFrom: '1', costTo: range.to },
+    { view: 'keys', ...user, selectedTokenId: ' ' },
     { view: 'heatmap', ...user, userId: ' ' },
     { view: 'heatmap', ...user, cursor: 'invalid' },
     { view: 'heatmap', ...user, weekday: '0' },
@@ -318,7 +344,7 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     { view: 'conversations', source: 'primary' },
     { view: 'conversations', ...user, userId: ' ' },
     { view: 'conversations', ...user, tokenId: ' ' },
-    { view: 'conversations', ...user, sort: 'cost' },
+    { view: 'conversations', ...user, sort: 'price' },
     { view: 'conversations', ...user, sort: '' },
     { view: 'conversations', ...user, cursor: 'invalid' },
     { view: 'conversations', ...user, limit: '1' },
@@ -394,6 +420,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
     );
   const keyScoped = await get({ tokenId: '20' });
   expect(keyScoped).toEqual({
+    cost: archived(6),
     items: [
       {
         conversationId: root.conversationId,
@@ -403,6 +430,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
         requestCount: 6,
         missingUsageRequests: 0,
         totalTokens: 48,
+        cost: archived(6),
       },
     ],
   });
@@ -434,7 +462,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
   expect((await get({ tokenId: '' })).items.map(({ conversationId }) => conversationId)).toEqual([
     unknownKey.conversationId,
   ]);
-  expect(await get({ tokenId: 'invalid' })).toEqual({ items: [] });
+  expect(await get({ tokenId: 'invalid' })).toEqual({ items: [], cost: archived(0) });
   expect(
     await boundedResponse<ActivityOverviewHeatmap>(
       activity(store, { view: 'heatmap', ...user, ...date, tokenId: '' }),
@@ -449,6 +477,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
       requestCount: 8,
       missingUsageRequests: 1,
       totalTokens: 53,
+      cost: archived(8),
     },
   ]);
 });
@@ -504,6 +533,69 @@ test('conversation rankings cap results and titles and rank partial and complete
     [missingOutput.conversationId, 999, 1],
   ]);
   expect(byTokens.items[2]?.title).toBe(title);
+});
+
+test('archived costs share the selected receipt day, keep same-name Keys separate, and rank known quota', async () => {
+  const store = fixture();
+  const first = '2026-11-01T04:00:00.000Z';
+  const last = '2026-11-02T04:59:59.999Z';
+  const older = await insertConversation(store, first, { cost: { quota: 12, usd: 0.125 } });
+  const newer = await insertConversation(store, last, { cost: { quota: 12 } });
+  const zero = await insertConversation(store, last, { cost: { quota: 0, usd: 0 } });
+  const onlyUsd = await insertConversation(store, last, { cost: { usd: 0.25 } });
+  const missing = await insertConversation(store, first);
+  await insert(store, last, { format: 'image', cost: { quota: 4, usd: 0.5 } });
+  await insert(store, last, { tokenId: '21', cost: { quota: 9 } });
+  await insert(store, last, { userId: '11', cost: { quota: 99 } });
+  await insert(store, last, { source: 'different', cost: { quota: 999 } });
+  await insert(store, '2026-11-02T05:00:00.000Z', { tokenId: '21', cost: { quota: 2 } });
+  await insert(store, '2026-11-02T05:00:00.001Z', { tokenId: '22', cost: { usd: 1 } });
+
+  const day = { from: String(Date.parse(first)), to: String(Date.parse(last)) };
+  const ranking = (scope: Record<string, string>) =>
+    boundedResponse<ActivityOverviewConversations>(
+      activity(store, { view: 'conversations', ...user, ...scope, sort: 'cost' }),
+    );
+  const dayKey = await ranking({ ...day, tokenId: '20' });
+  expect(dayKey.cost).toEqual(archived(6, [28, 4], [0.875, 4]));
+  expect(dayKey.items.map((item) => [item.conversationId, item.cost])).toEqual([
+    [newer.conversationId, archived(1, [12, 1])],
+    [older.conversationId, archived(1, [12, 1], [0.125, 1])],
+    [zero.conversationId, archived(1, [0, 1], [0, 1])],
+    [onlyUsd.conversationId, archived(1, [null, 0], [0.25, 1])],
+    [missing.conversationId, archived(1)],
+  ]);
+  expect((await ranking(day)).cost).toEqual(archived(7, [37, 5], [0.875, 4]));
+  expect((await ranking({})).cost).toEqual(archived(9, [39, 6], [1.875, 5]));
+
+  const dayKeys = await boundedResponse<ActivityOverviewKeys>(
+    activity(store, { view: 'keys', ...user, costFrom: day.from, costTo: day.to }),
+  );
+  expect(dayKeys.items).toEqual([
+    { tokenId: '22', label: 'Same Key', cost: archived(0) },
+    { tokenId: '21', label: 'Same Key', cost: archived(1, [9, 1]) },
+    { tokenId: '20', label: 'Same Key', cost: dayKey.cost },
+  ]);
+});
+
+test('unsafe quota or USD totals remain unavailable and unsafe quota sorts after known zero', async () => {
+  const store = fixture();
+  const date = '2026-11-01T05:15:00.000Z';
+  const huge = Number.MAX_SAFE_INTEGER;
+  const zero = await insertConversation(store, date, { cost: { quota: 0, usd: 0 } });
+  const overflow = await insertConversation(store, date, {
+    thread: 'overflows',
+    cost: { quota: huge, usd: huge },
+  });
+  await insertConversation(store, date, { thread: 'overflows', cost: { quota: 1, usd: 1 } });
+  const result = await boundedResponse<ActivityOverviewConversations>(
+    activity(store, { view: 'conversations', ...user, sort: 'cost' }),
+  );
+  expect(result.cost).toEqual(archived(3, [null, 3], [null, 3]));
+  expect(result.items.map(({ conversationId, cost }) => [conversationId, cost])).toEqual([
+    [zero.conversationId, archived(1, [0, 1], [0, 1])],
+    [overflow.conversationId, archived(2, [null, 2], [null, 2])],
+  ]);
 });
 
 test('conversation token rankings put complete and partial zero ahead of entirely unknown usage', async () => {

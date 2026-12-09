@@ -23,6 +23,8 @@ const endpointNames = [
   'uploads',
   'upload_maintenance',
   'storage_maintenance',
+  'gateway_log',
+  'gateway_audit',
 ] as const;
 export type DiagnosticEndpoint = (typeof endpointNames)[number];
 export type StagingLimitReason = 'active_upload_count' | 'reserved_bytes';

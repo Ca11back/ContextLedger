@@ -1,3 +1,5 @@
+import { type ArchivedCost, safeArchivedAmount } from '../archived-cost-contracts';
+
 export function bytes(n: number) {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
@@ -72,7 +74,7 @@ export function duration(ms: number | null) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`;
 }
 
-/** Gateway charge in quota units; a known value is always a complete total. */
+/** Gateway charge in quota units. */
 export function charge(quota: number | null | undefined) {
   if (quota === null || quota === undefined) return '费用未知';
   return `${quota.toLocaleString()} quota`;
@@ -97,18 +99,44 @@ export function usd(value: number | null | undefined) {
 
 /**
  * Cost label: "$0.12 · 12,000 quota" when both units are known, whichever is known otherwise,
- * null when neither. A known unit is always a complete total (the server nulls incomplete sums).
+ * null when neither.
  */
 export function cost(quota: number | null | undefined, usdValue: number | null | undefined) {
   const parts: string[] = [];
-  if (usdValue !== null && usdValue !== undefined && Number.isFinite(usdValue))
-    parts.push(usd(usdValue));
-  if (quota !== null && quota !== undefined) parts.push(charge(quota));
+  if (safeArchivedAmount(usdValue) !== null) parts.push(usd(usdValue));
+  if (safeArchivedAmount(quota) !== null) parts.push(charge(quota));
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-/** Muted note beside conversation totals when some own turn's charge is unknown in some unit. */
-export const partialChargeNote = '部分请求费用未知';
+export function requestCostLabel(quota: number | null, usdValue: number | null) {
+  const amount = cost(quota, usdValue);
+  if (amount === null) return '费用未知';
+  if (safeArchivedAmount(usdValue) === null) return `${amount} · USD 未知`;
+  if (safeArchivedAmount(quota) === null) return `${amount} · quota 未知`;
+  return amount;
+}
+
+export function archivedCostLabel(archived: ArchivedCost) {
+  if (archived.requestCount === 0) return '无记录';
+  const amount = cost(archived.quota.total, archived.usd.total);
+  if (archived.usd.knownCount === 0 && archived.quota.knownCount === 0) return '费用未知';
+
+  const notes: string[] = [];
+  for (const [name, unit] of [
+    ['USD', archived.usd],
+    ['quota', archived.quota],
+  ] as const) {
+    if (unit.knownCount === null || unit.missingCount === null) {
+      notes.push(`${name} 合计与缺项数无法核实`);
+      continue;
+    }
+    if (unit.total === null && unit.knownCount > 0) notes.push(`${name} 合计无法安全表示`);
+    if (unit.missingCount > 0) notes.push(`${name} 有 ${count(unit.missingCount)} 条费用未知`);
+  }
+  return [amount && (notes.length ? `已知合计 ${amount}` : amount), ...notes]
+    .filter(Boolean)
+    .join('，');
+}
 
 /** Cache hit share as a percentage label; null when either value is unknown or the total is 0. */
 export function hitRate(read: number | null | undefined, total: number | null | undefined) {

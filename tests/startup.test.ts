@@ -54,7 +54,12 @@ test('standalone bootstrap exits before listening if the database cannot open', 
     mkdirSync(dist, { recursive: true });
     writeFileSync(join(dist, 'index.js'), `export { default } from ${JSON.stringify(entry)};`);
     mkdirSync(join(directory, 'src/server'), { recursive: true });
-    for (const path of ['server.ts', 'src/server/backup.ts', 'src/server/config.ts'])
+    for (const path of [
+      'server.ts',
+      'src/server/backup.ts',
+      'src/server/config.ts',
+      'src/server/gateway-config.ts',
+    ])
       copyFileSync(new URL(`../${path}`, import.meta.url), join(directory, path));
     const file = join(directory, 'synthetic-private-path');
     writeFileSync(file, 'plain file');

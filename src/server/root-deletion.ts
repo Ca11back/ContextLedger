@@ -2,10 +2,12 @@ import type { Database } from 'bun:sqlite';
 import type { RecordMeta } from '../contracts';
 import { decodeParts } from './codec';
 import { LedgerError } from './errors';
+import { type AuditDeletion, retainAuditDeletion } from './gateway-audit-storage';
 
-type DeletionRoot = Pick<RecordMeta, 'source' | 'upload_id' | 'storage_mode'> & {
-  payload: Uint8Array;
-};
+type DeletionRoot = AuditDeletion &
+  Pick<RecordMeta, 'upload_id' | 'storage_mode'> & {
+    payload: Uint8Array;
+  };
 
 /** Remove the archive inside the caller's root transaction. Other roots and pins still protect shared bytes. */
 export function deleteRequestRoot(
@@ -13,10 +15,11 @@ export function deleteRequestRoot(
   id: number,
   removeIndexes?: (id: number) => void,
   purgeReceipt = false,
+  retention?: { reason: 'age' | 'space'; now: number },
 ) {
   const root = db
     .query<DeletionRoot, [number]>(
-      'SELECT source,upload_id,storage_mode,payload FROM requests WHERE id=?',
+      'SELECT source,upload_id,storage_mode,payload,host_request_id,user_id,token_id FROM requests WHERE id=?',
     )
     .get(id);
   if (!root) return;
@@ -53,7 +56,11 @@ export function deleteRequestRoot(
         'DELETE FROM objects WHERE hash=? AND NOT EXISTS(SELECT 1 FROM pending_pins WHERE hash=objects.hash)',
       ).run(ref);
   }
-  db.query('DELETE FROM requests WHERE id=?').run(id);
+  const deleted = db.query('DELETE FROM requests WHERE id=?').run(id);
+  if (deleted.changes === 1) {
+    if (purgeReceipt) retainAuditDeletion(db, root, 'purge', 0);
+    else if (retention) retainAuditDeletion(db, root, retention.reason, retention.now);
+  }
 }
 
 /** The schema migration has already corrected membership and counters for these verified roots. */

@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { ArchivedCost } from '../src/archived-cost-contracts';
 import { overviewDates, overviewDayRange } from '../src/client/activity-overview';
 import { calendarDate, recentDays } from '../src/client/dates';
 import {
@@ -14,6 +15,31 @@ import {
 import { ActivityConversationRanking } from '../src/components/ActivityConversationRanking';
 import { ActivityOverview } from '../src/components/ActivityOverview';
 import { WithRouter } from './support/router';
+
+function archive(requestCount: number, quota: number | null, usd: number | null): ArchivedCost {
+  const unit = (total: number | null) => ({
+    total,
+    knownCount: total === null ? 0 : requestCount,
+    missingCount: total === null ? requestCount : 0,
+  });
+  return { requestCount, quota: unit(quota), usd: unit(usd) };
+}
+
+function DayRanking({
+  dayQuery,
+  date,
+}: {
+  dayQuery: ReturnType<typeof activityOverviewConversationsQuery>;
+  date: string;
+}) {
+  return createElement(ActivityConversationRanking, {
+    query: useQuery(dayQuery),
+    date,
+    sort: 'cost',
+    setSort: () => {},
+    clearDate: () => {},
+  });
+}
 
 test('overview dates include both complete local days and enforce a 92-calendar-day limit', () => {
   expect(overviewDates('2026-03-07', '2026-03-09')).toEqual({
@@ -78,6 +104,15 @@ test('activity selectors, heatmap and ranking share the stable identity and date
   expect(conversations.get('sort')).toBe('tokens');
   expect(allRecent).not.toEqual(nullRecent);
   expect(nullTokens).not.toEqual(nullRecent);
+  expect(activityOverviewConversationsQuery(range, scope, 'cost').queryKey).not.toEqual(nullTokens);
+  const dailyKeys = new URLSearchParams(
+    activityOverviewKeysQuery(range, user, null, { ...range, from: 50, to: 70 }).queryKey[1],
+  );
+  expect(dailyKeys.get('selectedTokenId')).toBe('');
+  expect(dailyKeys.get('from')).toBe('40');
+  expect(dailyKeys.get('to')).toBe('100');
+  expect(dailyKeys.get('costFrom')).toBe('50');
+  expect(dailyKeys.get('costTo')).toBe('70');
   expect(activityOverviewKeysQuery(range, undefined).enabled).toBe(false);
 });
 
@@ -95,7 +130,15 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
     pageParams: [null],
   });
   client.setQueryData(activityOverviewKeysQuery(range, user).queryKey, {
-    pages: [{ items: [], cursor: null }],
+    pages: [
+      {
+        items: [
+          { tokenId: '3', label: 'Same Key', cost: archive(4, 0, 0) },
+          { tokenId: '4', label: 'Same Key', cost: archive(2, 120, null) },
+        ],
+        cursor: null,
+      },
+    ],
     pageParams: [null],
   });
   client.setQueryData(activityOverviewHeatmapQuery(range, user).queryKey, {
@@ -105,6 +148,7 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
     ],
   });
   client.setQueryData(activityOverviewConversationsQuery(range, user, 'recent').queryKey, {
+    cost: { ...archive(6, 120, 0), usd: { total: 0, knownCount: 4, missingCount: 2 } },
     items: [
       {
         conversationId: 12,
@@ -114,6 +158,7 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         requestCount: 2,
         totalTokens: null,
         missingUsageRequests: 2,
+        cost: archive(2, null, null),
       },
       {
         conversationId: 45,
@@ -123,6 +168,7 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         requestCount: 4,
         totalTokens: 0,
         missingUsageRequests: 0,
+        cost: archive(4, 0, 0),
       },
       {
         conversationId: 52,
@@ -132,6 +178,8 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         requestCount: 571,
         totalTokens: 132233469,
         missingUsageRequests: 5,
+        cost: archive(571, null, 0.25),
+        searchRecordId: 11,
       },
     ],
   });
@@ -160,6 +208,11 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
       '<details class="activity-weekdays"><summary>按星期和小时查看</summary>',
     );
     expect(html).toContain('本时段共 6 条请求');
+    expect(html).toContain('已归档费用');
+    expect(html).toContain('ContextLedger 收录时间');
+    expect(html).toContain('已知合计 $0.00 · 120 quota，USD 有 2 条费用未知');
+    expect(html).toContain('Same Key · ID 3 · $0.00 · 0 quota');
+    expect(html).toContain('Same Key · ID 4 · 已知合计 120 quota，USD 有 2 条费用未知');
     const ranking = html.match(/<table class="overview-ranking">([\s\S]*?)<\/table>/)?.[1];
     expect(ranking?.match(/aria-sort="descending"/g)).toHaveLength(1);
     expect(ranking).toContain(
@@ -167,6 +220,8 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
     );
     expect(ranking).toContain('href="/?c=12&amp;t=4">Review &lt;latest&gt;</a>');
     expect(ranking).toContain('href="/?c=45&amp;t=1">Known zero</a>');
+    expect(ranking).toContain('href="/?tab=requests&amp;r=11">Partial</a>');
+    expect(ranking).toContain('归档费用');
     expect(ranking).toContain('>未知</span>');
     expect(ranking).toContain('2 条请求缺少用量。');
     expect(ranking).toContain('至少 132.23M');
@@ -181,14 +236,15 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
   }
 });
 
-test('an empty day uses its own token order and does not render previous range results', () => {
+test('an empty day uses its own cost order and does not render previous range results', () => {
   const client = createDashboardQueryClient();
   const range = { ...recentDays(30), zone: Intl.DateTimeFormat().resolvedOptions().timeZone };
   const scope = { source: 'demo-gateway', userId: '7' };
   const date = calendarDate(range.to);
   const day = overviewDayRange(range, date);
   if (!day) throw new Error('Expected the selected date to be inside the range');
-  client.setQueryData(activityOverviewConversationsQuery(range, scope, 'tokens').queryKey, {
+  client.setQueryData(activityOverviewConversationsQuery(range, scope, 'cost').queryKey, {
+    cost: archive(2, 2, 0.5),
     items: [
       {
         conversationId: 12,
@@ -198,11 +254,14 @@ test('an empty day uses its own token order and does not render previous range r
         requestCount: 2,
         totalTokens: 600,
         missingUsageRequests: 0,
+        cost: archive(2, 2, 0.5),
       },
     ],
   });
-  client.setQueryData(activityOverviewConversationsQuery(day, scope, 'tokens').queryKey, {
+  const dayQuery = activityOverviewConversationsQuery(day, scope, 'cost');
+  client.setQueryData(dayQuery.queryKey, {
     items: [],
+    cost: archive(0, null, null),
   });
   try {
     const html = renderToStaticMarkup(
@@ -212,14 +271,7 @@ test('an empty day uses its own token order and does not render previous range r
         createElement(
           QueryClientProvider,
           { client },
-          createElement(ActivityConversationRanking, {
-            range,
-            date,
-            scope,
-            sort: 'tokens',
-            setSort: () => {},
-            clearDate: () => {},
-          }),
+          createElement(DayRanking, { dayQuery, date }),
         ),
       ),
     );
@@ -229,7 +281,7 @@ test('an empty day uses its own token order and does not render previous range r
     expect(html).not.toContain('Outside selected day');
     expect(html.match(/aria-sort="descending"/g)).toHaveLength(1);
     expect(html).toContain(
-      'aria-sort="descending"><button type="button" aria-description="可排序">Token 用量',
+      'aria-sort="descending"><button type="button" aria-description="可排序">归档费用',
     );
   } finally {
     client.clear();

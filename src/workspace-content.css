@@ -361,6 +361,12 @@ details[open] > .workspace-disclosure {
   max-inline-size: min(100%, 28ch);
 }
 
+.conversation-byline > .conversation-cost {
+  max-inline-size: 100%;
+  color: var(--ink);
+  white-space: normal;
+}
+
 .conversation-properties {
   margin-inline-start: auto;
 }

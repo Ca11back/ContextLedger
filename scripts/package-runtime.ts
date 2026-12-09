@@ -11,7 +11,7 @@ await mkdir(destination, { recursive: false });
 await cp('dist', join(destination, 'dist'), { recursive: true });
 await cp('server.ts', join(destination, 'server.ts'));
 await mkdir(join(destination, 'src/server'), { recursive: true });
-for (const path of ['src/server/backup.ts', 'src/server/config.ts'])
+for (const path of ['src/server/backup.ts', 'src/server/config.ts', 'src/server/gateway-config.ts'])
   await cp(path, join(destination, path));
 await cp('LICENSE', join(destination, 'LICENSE'));
 await cp('deploy/Dockerfile.runtime', join(destination, 'Dockerfile'));

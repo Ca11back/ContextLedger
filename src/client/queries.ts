@@ -186,9 +186,20 @@ export function activityOverviewUsersQuery(range: ActivityRange) {
   return overviewPages<ActivityOverviewUsers>(overviewParams(range, 'users'));
 }
 
-export function activityOverviewKeysQuery(range: ActivityRange, user: ActivityUser | undefined) {
+export function activityOverviewKeysQuery(
+  range: ActivityRange,
+  user: ActivityUser | undefined,
+  selectedTokenId?: string | null,
+  costRange?: ActivityRange,
+) {
+  const params = overviewParams(range, 'keys', user);
+  if (selectedTokenId !== undefined) params.set('selectedTokenId', selectedTokenId ?? '');
+  if (costRange) {
+    params.set('costFrom', String(costRange.from));
+    params.set('costTo', String(costRange.to));
+  }
   return {
-    ...overviewPages<ActivityOverviewKeys>(overviewParams(range, 'keys', user)),
+    ...overviewPages<ActivityOverviewKeys>(params),
     enabled: user !== undefined,
   };
 }

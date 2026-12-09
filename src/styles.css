@@ -914,6 +914,12 @@ label.activity-hour:hover .activity-hour-plot {
   font-size: 14px;
   white-space: nowrap;
 }
+.overview-cost {
+  grid-column: 1 / -1;
+}
+.overview-cost > p {
+  margin-block-start: 3px;
+}
 .overview-filters {
   display: flex;
   flex-wrap: wrap;
@@ -1017,13 +1023,14 @@ label.activity-hour:hover .activity-hour-plot {
 }
 .overview-ranking {
   inline-size: 100%;
-  min-inline-size: 32rem;
+  min-inline-size: 30rem;
   border-collapse: collapse;
+  table-layout: fixed;
   text-align: start;
 }
 .overview-ranking :where(th, td) {
   border-block-end: 1px solid var(--rule);
-  padding: 6px 10px;
+  padding: 6px 8px;
   text-align: end;
 }
 .overview-ranking :where(th:first-child, td:first-child) {
@@ -1033,13 +1040,27 @@ label.activity-hour:hover .activity-hour-plot {
   border-block-end: 0;
 }
 .overview-ranking :where(tbody th) {
-  inline-size: 100%;
-  min-inline-size: 14rem;
   overflow-wrap: anywhere;
   font-weight: 500;
 }
-.overview-ranking :where(tbody td) {
+.overview-ranking :where(tbody td:nth-child(3), tbody td:nth-child(4)) {
   white-space: nowrap;
+}
+.overview-ranking :where(thead th:nth-child(2)) {
+  inline-size: 7.25rem;
+}
+.overview-ranking :where(thead th:nth-child(3)) {
+  inline-size: 4.75rem;
+}
+.overview-ranking :where(thead th:nth-child(4)) {
+  inline-size: 5.5rem;
+}
+.overview-ranking :where(thead th:nth-child(5)) {
+  inline-size: 8rem;
+}
+.overview-ranking td.overview-ranking-cost {
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .overview-ranking :where(thead th) {
   color: var(--muted);
@@ -1875,10 +1896,10 @@ dialog.drawer::backdrop {
     grid-column: 1 / -1;
   }
   .overview-activity {
-    grid-area: 3 / 2;
+    grid-area: 4 / 2;
   }
   .overview-activity + .overview-card {
-    grid-area: 3 / 1;
+    grid-area: 4 / 1;
     align-self: start;
   }
 }

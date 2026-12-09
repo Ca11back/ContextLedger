@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
+import type { ActivityOverviewConversations } from '../src/activity-overview-contracts';
 import type { Envelope } from '../src/contracts';
+import { activityOverviewHttp } from '../src/server/activity-overview';
 import { conversationDetail, fragments, requests, turns } from '../src/server/conversation-api';
 import { Ledger } from '../src/server/storage';
 
@@ -128,8 +130,8 @@ function execResult(parts = [resultText], callId = execCall.call_id) {
 function directResult(output: unknown) {
   return { type: 'function_call_output', call_id: directCall.call_id, output };
 }
-function ingest(store: Ledger, envelope: Envelope) {
-  return store.ingest(Buffer.from(JSON.stringify(envelope)));
+function ingest(store: Ledger, envelope: Envelope, receivedAt?: number) {
+  return store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt });
 }
 function row(store: Ledger, recordId: number) {
   return requests(store, params).rows.find((entry) => entry.recordId === recordId)!;
@@ -193,6 +195,83 @@ test('Code Mode links two exact text parts on one result, including either arriv
   expect(
     page.fragments.some((item) => item.type === 'chunk' && item.text.includes('Script completed')),
   ).toBe(true);
+});
+
+test('rankings charge a verified search once in its own receipt window and drill into that request', async () => {
+  const store = fixture();
+  const midnight = Date.UTC(2026, 10, 2);
+  await ingest(store, response([prompt], [execCall]), midnight - 2);
+  const found = await ingest(store, search(), midnight - 1);
+  const consumer = await ingest(store, response([prompt, execCall, execResult()]), midnight);
+  await ingest(store, search(secondText, 'different-session'), midnight - 1);
+  expect(row(store, found.id).search?.linked?.turnIndex).toBe(row(store, consumer.id).turnIndex!);
+
+  async function rank(from: number, to: number, sort = 'cost') {
+    const query = new URLSearchParams({
+      view: 'conversations',
+      sort,
+      from: String(from),
+      to: String(to),
+      zone: 'UTC',
+      source: 'synthetic',
+      userId: '11',
+      tokenId: '22',
+    });
+    const response = await activityOverviewHttp(
+      new Request(`http://ledger/api/activity?${query}`, {
+        headers: {
+          authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
+        },
+      }),
+      store,
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as ActivityOverviewConversations;
+  }
+
+  const day = await rank(midnight - 1, midnight - 1);
+  expect(day.cost).toMatchObject({ requestCount: 2, quota: { total: 10_000 } });
+  expect(day.items).toHaveLength(1);
+  expect(day.items[0]).toMatchObject({
+    conversationId: row(store, consumer.id).conversationId,
+    searchRecordId: found.id,
+    lastAt: midnight - 1,
+    requestCount: 0,
+    missingUsageRequests: 0,
+    totalTokens: null,
+    cost: { requestCount: 1, quota: { total: 5_000 }, usd: { total: 0.01 } },
+  });
+  for (const sort of ['recent', 'tokens']) {
+    const empty = await rank(midnight - 1, midnight - 1, sort);
+    expect(empty.items).toEqual([]);
+    expect(empty.cost).toEqual(day.cost);
+  }
+  const complete = await rank(midnight - 2, midnight);
+  expect(complete.cost).toMatchObject({ requestCount: 4, quota: { total: 12_000 } });
+  expect(complete.items[0]?.cost).toMatchObject({ requestCount: 3, quota: { total: 7_000 } });
+  expect(complete.items[0]).toMatchObject({
+    requestCount: 2,
+    missingUsageRequests: 0,
+    totalTokens: 14,
+    lastAt: midnight,
+  });
+  expect(complete.items[0]?.searchRecordId).toBeUndefined();
+  expect(conversation(store, consumer.id).archivedCost).toEqual(complete.items[0]?.cost);
+});
+
+test('whole-conversation cost verification keeps safe own fees and the safe unit of an attached search', async () => {
+  const store = fixture();
+  await ingest(store, response([prompt], [execCall]));
+  await ingest(store, search(resultText, session, { quota: 1e20, usd: 0.01 }));
+  const consumer = await ingest(store, response([prompt, execCall, execResult()]));
+
+  const cost = conversation(store, consumer.id).archivedCost;
+  expect(cost).toMatchObject({
+    requestCount: 3,
+    quota: { total: 2000, knownCount: 2, missingCount: 1 },
+    usd: { knownCount: 3, missingCount: 0 },
+  });
+  expect(cost.usd.total).toBeCloseTo(0.014);
 });
 
 test('late ambiguity removes a link and its cost, and retention does not relink based on deletion', async () => {

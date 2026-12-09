@@ -195,6 +195,18 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 | `LEDGER_MAX_BODY_BYTES` | 否 | 单次上传大小上限，默认 1 MiB |
 | `LEDGER_RESERVE_BYTES` | 否 | 额外预留空间 |
 | `LEDGER_MAINTENANCE_MS` | 否 | 后台维护间隔，默认 30 秒 |
+| `LEDGER_NEW_API_URL` / `LEDGER_NEW_API_PAT` | 否 | 配成一对。网关根地址与专用非 Root 管理员的 `log:read` 访问令牌 |
+| `LEDGER_GATEWAY_AUDIT_ENABLED` | 否 | `1` 启用定时对账，默认关闭。手动对账与单请求查看只需要网关连接 |
+| `LEDGER_GATEWAY_AUDIT_ACTIVE_HOURS` / `LEDGER_GATEWAY_AUDIT_TIME_ZONE` | 否 | 可选定时执行窗口，支持跨午夜。例如 `02:00-05:00` 与 `Asia/Shanghai`。无窗口时全天可执行。配置窗口后，未指定时区使用 UTC |
+| `LEDGER_NEW_API_CONSUMPTION_DISABLED_AT` | 否 | 运维确认 New API 消耗日志已关闭的 UTC 时间，格式为 `YYYY-MM-DDTHH:mm:ssZ`。重新开启后移除该项 |
+
+### 官方日志查询与对账
+
+在 New API 的「安全与访问」为专用非 Root 管理员创建只勾选「日志读取」的 `nap_` 令牌，将令牌写入 CL 私有的 `ledger.env`。在同一容器网络里可使用 `http://new-api:3000`，在网络外访问时使用 HTTPS。按请求展开「网关日志」可查 New API 已有明细。配置完成后，通过一次短时窗的手动对账确认网关支持日志导出。
+
+CL 的费用展示使用本地归档。对账按日志时间查找缺档候选，手动对账最大选择 24 小时。低频定时对账可用上表设置开启，建议先观察短窗耗时和日志量。确认关掉了消耗日志时，记录核实时间以便界面提示覆盖不足。
+
+0.7.0 的对账表沿用现有 SQLite 版本号。回退时将 Compose 换回旧 CL 镜像，再恢复旧插件版本（如果已升级），继续使用原 SQLite 文件即可保留已归档的对话。
 
 ## 安全
 

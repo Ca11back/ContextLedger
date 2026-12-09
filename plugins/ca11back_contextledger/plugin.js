@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.4',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.5',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -230,8 +230,18 @@ export function normalizeReport(ctx, record) {
 }
 export function createEnvelope(ctx, record, uploadId) {
   const context = {};
-  for (const key of ['format', 'path', 'model', 'upstreamModel', 'group', 'channel', 'attempt', 'instance']) if (ctx[key] !== undefined) context[key] = ctx[key];
+  for (const key of ['format', 'model', 'upstreamModel', 'group', 'channel', 'instance']) if (ctx[key] !== undefined) context[key] = ctx[key];
   const normalized = normalizeReport(ctx, record);
+  const fields = ['requestId', 'user', 'token', 'startedAt', 'durationMs', 'firstResponseMs',
+    'request', 'response', 'usage', 'cost', 'error', 'task'];
+  for (const key of Object.keys(normalized.report)) {
+    if (!fields.includes(key)) delete normalized.report[key];
+  }
+  const response = normalized.report.response;
+  if (object(response)) {
+    delete response.contentType;
+    delete response.bytes;
+  }
   return { version: 1, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
 }
 // flat-json-v1: post-order, nonoverlapping selected spans, independent of paths/UUID offsets.

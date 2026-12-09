@@ -1,13 +1,13 @@
 ---
 changelogVersion: 1
 plugin: "ca11back_contextledger"
-version: "0.3.4"
+version: "0.3.5"
 locale: "zh-CN"
 ---
 # Changelog
 
-## [0.3.4]
+## [0.3.5]
 
 ### Changed
 
-- 在上传前跳过确认未生成输出的 Codex Responses 连接预热；保留实际续跑、错误和无法确认的请求。
+- 保留请求、回复、用量和扣费。省略重复的网关诊断及外围字段，继续使用 wire 2。

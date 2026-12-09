@@ -7,6 +7,7 @@ import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
 import { isCodexPrewarm } from './codex-prewarm';
 import type { Config } from './config';
 import { LedgerError } from './errors';
+import { installGatewayAudit, pruneGatewayAudit } from './gateway-audit-storage';
 import {
   assertInteractions,
   InteractionIndex,
@@ -92,6 +93,7 @@ export class Ledger {
   readonly conversations: ConversationIndex;
   private readonly interactions: InteractionIndex;
   private readonly pageSize: number;
+  private readonly hasGatewayAudit: boolean;
   private maintenanceRunning = false;
   private owner = crypto.randomUUID();
   private pressure: string | null = null;
@@ -154,6 +156,12 @@ export class Ledger {
         installInteractionPromptIndex(this.db);
       }
       backfillProcess(this.db, (id) => this.restore(id));
+      if (config.gateway) installGatewayAudit(this.db);
+      this.hasGatewayAudit = Boolean(
+        this.db
+          .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gateway_audit_state'")
+          .get(),
+      );
       this.conversations = new ConversationIndex(this.db);
       this.interactions = new InteractionIndex(this.db, (id) => this.restore(id));
       this.pageSize = this.db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
@@ -548,11 +556,17 @@ export class Ledger {
     if (more) rows.pop();
     return { rows, cursor: more ? rows.at(-1)!.id : null };
   }
-  private deleteRoot(id: number) {
-    deleteRequestRoot(this.db, id, (requestId) => {
-      this.interactions.remove(requestId);
-      this.conversations.remove(requestId);
-    });
+  private deleteRoot(id: number, retention?: { reason: 'age' | 'space'; now: number }) {
+    deleteRequestRoot(
+      this.db,
+      id,
+      (requestId) => {
+        this.interactions.remove(requestId);
+        this.conversations.remove(requestId);
+      },
+      false,
+      this.config.gateway ? retention : undefined,
+    );
   }
   private checkpoint(): boolean {
     // A reader can prevent WAL reset even after all frames were copied. Inspect
@@ -594,8 +608,10 @@ export class Ledger {
         this.pressure = 'wal_checkpoint_blocked';
         return;
       }
+      const auditPruned =
+        this.hasGatewayAudit && this.transaction(() => pruneGatewayAudit(this.db, now));
       let previous = this.storageSpace();
-      if (previous.reusable) {
+      if (previous.reusable || auditPruned) {
         this.db.exec('PRAGMA incremental_vacuum(64)');
         if (!this.checkpoint()) {
           this.pressure = 'wal_checkpoint_blocked';
@@ -634,7 +650,8 @@ export class Ledger {
             )
             .run(Date.now() + 10_000, this.owner, epoch, Date.now());
           if (leaseCheck.changes !== 1) throw new LedgerError(503, 'maintenance_lease_lost');
-          for (const item of ids) this.deleteRoot(item.id);
+          for (const item of ids)
+            this.deleteRoot(item.id, { reason: pressure ? 'space' : 'age', now });
           this.conversations.cleanupThreads();
         });
         this.db.exec('PRAGMA incremental_vacuum(64)');

@@ -4,11 +4,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { metadataFilterFields } from '../client/conversation-filters';
 import { calendarDate, customDates } from '../client/dates';
 import {
-  cost,
+  archivedCostLabel,
   dateTime,
   exactTokens,
   formatTokens,
-  partialChargeNote,
+  requestCostLabel,
   searchOperationsSummary,
   shortId,
   when,
@@ -247,7 +247,6 @@ export function ConversationList({
             const title = row.title || '（无标题）';
             const user = row.user || '未知用户';
             const token = row.token || '未知 Key';
-            const totalCost = search.sort === 'cost' ? cost(row.charge, row.chargeUsd) : null;
             return (
               <li key={row.id}>
                 {showDay && (
@@ -283,17 +282,9 @@ export function ConversationList({
                     {search.sort ? when(row.lastAt, now) : listClock.format(row.lastAt)}
                   </time>
                   <span className="row-meta">
-                    {search.sort === 'cost' &&
-                      (totalCost ? (
-                        <span
-                          className="cost"
-                          title={`网关计费，非上游成本${row.chargePartial ? `；${partialChargeNote}` : ''}`}
-                        >
-                          {totalCost}
-                        </span>
-                      ) : (
-                        <span>费用未知</span>
-                      ))}
+                    <span className="cost" title="整段已归档会话的网关计费">
+                      {archivedCostLabel(row.archivedCost)}
+                    </span>
                     {row.subagentOf && (
                       <span className="tag lineage">
                         子代理{row.agentName ? ` · ${row.agentName}` : ''} · 由 #{row.subagentOf.id}{' '}
@@ -400,11 +391,9 @@ export function RequestList({
                   >
                     {formatTokens(row.inputTokens)} → {formatTokens(row.outputTokens)}
                   </span>
-                  {cost(row.charge, row.chargeUsd) && (
-                    <span className="cost" title="网关计费，非上游成本">
-                      {cost(row.charge, row.chargeUsd)}
-                    </span>
-                  )}
+                  <span className="cost" title="归档中的网关计费">
+                    {requestCostLabel(row.charge, row.chargeUsd)}
+                  </span>
                   {row.failed && <span className="tag danger">请求失败</span>}
                   {row.search && row.search.resultCount !== null && (
                     <span>{row.search.resultCount.toLocaleString()} 条结果</span>

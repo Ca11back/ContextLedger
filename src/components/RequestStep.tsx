@@ -3,17 +3,18 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   cacheHit,
   clock,
-  cost,
   dateTime,
   duration,
   exactTokens,
   formatTokens,
+  requestCostLabel,
   tokens,
 } from '../client/format';
 import { scrollToReaderItem } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
 import type { MessageView, TurnView } from '../client/transcript';
 import type { TurnSummary } from '../conversation-contracts';
+import { GatewayLogDetails } from './GatewayLogDetails';
 import { LeadingHistory, MessageList } from './Message';
 
 const resetText = {
@@ -23,86 +24,80 @@ const resetText = {
 
 export function TurnMetadata({ turn }: { turn: TurnSummary }) {
   const [copied, setCopied] = useState(false);
-  const turnCost = cost(turn.charge, turn.chargeUsd);
   const turnCache = cacheHit(turn.cacheReadTokens, turn.inputTotalTokens);
   return (
-    <dl className="turn-meta">
-      {turn.requestId && (
-        <>
-          <dt>请求编号</dt>
-          <dd>
-            <span className="mono">{turn.requestId}</span>{' '}
-            <button
-              type="button"
-              className="link small"
-              onClick={() => {
-                void navigator.clipboard
-                  ?.writeText(turn.requestId)
-                  .then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
-                  })
-                  .catch(() => {});
-              }}
-            >
-              {copied ? '已复制' : '复制'}
-            </button>
-          </dd>
-        </>
-      )}
-      {turn.model && (
-        <>
-          <dt>模型</dt>
-          <dd>{turn.model}</dd>
-        </>
-      )}
-      <dt>收录时间</dt>
-      <dd>{dateTime(turn.receivedAt)}</dd>
-      <dt>输入 / 输出</dt>
-      <dd
-        title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
-      >
-        {tokens(turn.inputTokens, turn.outputTokens)}
-      </dd>
-      <dt>耗时</dt>
-      <dd>{duration(turn.durationMs)}</dd>
-      {turnCost && (
-        <>
-          <dt>网关计费</dt>
-          <dd>
-            <span className="cost" title="网关计费，非上游成本">
-              {turnCost}
-            </span>
-          </dd>
-        </>
-      )}
-      {turnCache && (
-        <>
-          <dt>输入缓存</dt>
-          <dd>
-            <span title={exactTokens(turn.cacheReadTokens)}>{turnCache}</span>
-            {turn.cacheWriteTokens != null && (
-              <span title={exactTokens(turn.cacheWriteTokens)}>
-                {' · 写入 '}
-                {formatTokens(turn.cacheWriteTokens)} tokens
-              </span>
-            )}
-            {turn.inputTotalTokens != null && (
-              <span title={exactTokens(turn.inputTotalTokens)}>
-                {' · 总输入 '}
-                {formatTokens(turn.inputTotalTokens)} tokens
-              </span>
-            )}
-          </dd>
-        </>
-      )}
-      {turn.stopReason && (
-        <>
-          <dt>停止原因</dt>
-          <dd>{turn.stopReason}</dd>
-        </>
-      )}
-    </dl>
+    <>
+      <dl className="turn-meta">
+        {turn.requestId && (
+          <>
+            <dt>请求编号</dt>
+            <dd>
+              <span className="mono">{turn.requestId}</span>{' '}
+              <button
+                type="button"
+                className="link small"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(turn.requestId)
+                    .then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                {copied ? '已复制' : '复制'}
+              </button>
+            </dd>
+          </>
+        )}
+        {turn.model && (
+          <>
+            <dt>模型</dt>
+            <dd>{turn.model}</dd>
+          </>
+        )}
+        <dt>收录时间</dt>
+        <dd>{dateTime(turn.receivedAt)}</dd>
+        <dt>输入 / 输出</dt>
+        <dd
+          title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
+        >
+          {tokens(turn.inputTokens, turn.outputTokens)}
+        </dd>
+        <dt>耗时</dt>
+        <dd>{duration(turn.durationMs)}</dd>
+        <dt>网关计费</dt>
+        <dd className="cost">{requestCostLabel(turn.charge, turn.chargeUsd)}</dd>
+        {turnCache && (
+          <>
+            <dt>输入缓存</dt>
+            <dd>
+              <span title={exactTokens(turn.cacheReadTokens)}>{turnCache}</span>
+              {turn.cacheWriteTokens != null && (
+                <span title={exactTokens(turn.cacheWriteTokens)}>
+                  {' · 写入 '}
+                  {formatTokens(turn.cacheWriteTokens)} tokens
+                </span>
+              )}
+              {turn.inputTotalTokens != null && (
+                <span title={exactTokens(turn.inputTotalTokens)}>
+                  {' · 总输入 '}
+                  {formatTokens(turn.inputTotalTokens)} tokens
+                </span>
+              )}
+            </dd>
+          </>
+        )}
+        {turn.stopReason && (
+          <>
+            <dt>停止原因</dt>
+            <dd>{turn.stopReason}</dd>
+          </>
+        )}
+      </dl>
+      <GatewayLogDetails recordId={turn.recordId} />
+    </>
   );
 }
 
@@ -179,6 +174,9 @@ export function TurnBlock({
             <strong className="turn-label">请求步骤 {turn.turnIndex}</strong>
             {anchored && <span className="found">已定位</span>}
             <span>{clock(turn.receivedAt)}</span>
+            <span className="cost" title="归档中的网关计费">
+              {requestCostLabel(turn.charge, turn.chargeUsd)}
+            </span>
             {turn.retryOf ? <span className="tag quiet">重试请求步骤 {turn.retryOf}</span> : null}
             {turn.failed && <span className="tag danger">请求失败</span>}
             {turn.superseded && !expanded && <span className="tag quiet">已被重试取代</span>}

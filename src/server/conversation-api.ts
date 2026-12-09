@@ -1,3 +1,4 @@
+import { type ArchivedCost, safeArchivedAmount } from '../archived-cost-contracts';
 import { type Envelope, object, type RecordMeta } from '../contracts';
 import type {
   ConversationActivity,
@@ -18,6 +19,7 @@ import type {
 } from '../conversation-contracts';
 import { TEXT_CHUNK_CHARS } from '../conversation-contracts';
 import { activityBucket, activityDays, activityRange, DAY_MS } from './activity-time';
+import { archivedCostUnit, readArchivedConversationCost } from './archived-cost';
 import { hash } from './codec';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
@@ -87,6 +89,14 @@ interface ConversationDb extends Statistics {
   output_tokens: number | null;
   charge_quota: number | null;
   charge_partial: number;
+  known_charge: number;
+  unknown_charge: number;
+  known_charge_usd: number;
+  unknown_charge_usd: number;
+  search_known_charge: number;
+  search_unknown_charge: number;
+  search_known_charge_usd: number;
+  search_unknown_charge_usd: number;
   has_error: number;
   forked_from_conversation: number | null;
   forked_from_turn: number | null;
@@ -148,6 +158,24 @@ function title(store: Ledger, value: number): string | null {
       .get(value)?.title ?? null
   );
 }
+function conversationCost(store: Ledger, row: ConversationDb): ArchivedCost {
+  const requestCount = row.own_turns + row.search_count;
+  const quotaKnown = requestCount - row.unknown_charge - row.search_unknown_charge;
+  const usdKnown = requestCount - row.unknown_charge_usd - row.search_unknown_charge_usd;
+  const quota = addArchivedSubtotals(row.known_charge, row.search_known_charge);
+  const usd = addArchivedSubtotals(row.known_charge_usd, row.search_known_charge_usd);
+  if (quota === null || usd === null) {
+    const verified = readArchivedConversationCost(store.db, row.id, requestCount);
+    if (verified) return verified;
+  }
+  const unavailable = { total: null, knownCount: null, missingCount: null };
+  return {
+    requestCount,
+    quota: quota === null ? unavailable : archivedCostUnit(requestCount, quotaKnown, quota),
+    usd: usd === null ? unavailable : archivedCostUnit(requestCount, usdKnown, usd),
+  };
+}
+
 function rowView(store: Ledger, row: ConversationDb): ConversationRow {
   return {
     ...statisticsView(row),
@@ -165,6 +193,7 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
     outputTokens: row.output_tokens,
     charge: row.charge_quota,
     chargePartial: !!row.charge_partial,
+    archivedCost: conversationCost(store, row),
     hasError: !!row.has_error,
     forkedFrom:
       row.forked_from_conversation === null
@@ -181,6 +210,12 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
     subagentCount: row.subagent_count,
     searchCount: row.search_count,
   };
+}
+
+function addArchivedSubtotals(own: number, search: number) {
+  return safeArchivedAmount(own) === null || safeArchivedAmount(search) === null
+    ? null
+    : own + search;
 }
 function turnView(row: RequestDb): TurnSummary {
   return {

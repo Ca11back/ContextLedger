@@ -5,6 +5,8 @@ translations:
 ---
 # ContextLedger
 
+Version 0.3.5 keeps the same wire protocol and omits routine gateway diagnostic fields. When configured, ContextLedger can read those details from the gateway logs.
+
 new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of eligible finished requests and replies to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
 
 ## Before you install

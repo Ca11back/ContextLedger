@@ -1,5 +1,7 @@
 // Client-safe DTOs for the conversation API (parent contract §5). Types and constants only.
 
+import type { ArchivedCost } from './archived-cost-contracts';
+
 export type LinkRule = 'prev_id' | 'prefix' | 'prefix_partial' | null;
 export type ContextReset = 'window_changed' | 'no_prefix' | null;
 export type MessageKind =
@@ -45,6 +47,8 @@ export interface ConversationRow {
   outputTokens: number | null;
   charge: number | null;
   chargePartial: boolean;
+  /** Known archived amounts and missing counts across own requests and proven attached searches. */
+  archivedCost: ArchivedCost;
   /** Cache-read tokens, cache-write tokens, normalized total input, gateway charge in USD; null = unknown. */
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;

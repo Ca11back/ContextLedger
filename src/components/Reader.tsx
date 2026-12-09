@@ -3,14 +3,15 @@ import { CatchBoundary, Link } from '@tanstack/react-router';
 import { lazy, type ReactNode, Suspense, useId, useLayoutEffect, useRef, useState } from 'react';
 import { hasActivityCalendar } from '../client/activity';
 import {
-  cost,
+  archivedCostLabel,
   count,
   dateTime,
   dateTimeRange,
+  duration,
   exactTokens,
   formatTokens,
   hitRate,
-  partialChargeNote,
+  requestCostLabel,
   searchOperationsSummary,
   shortId,
 } from '../client/format';
@@ -19,6 +20,7 @@ import { initialStart, type ReadingStart } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
 import type { ConversationDetail, ConversationRow, RequestRow } from '../conversation-contracts';
 import { ErrorState, Loading } from './Feedback';
+import { GatewayLogDetails } from './GatewayLogDetails';
 import { Icon } from './Icon';
 import { InteractionTranscript } from './InteractionReader';
 import { RawBrowser } from './RawDrawer';
@@ -65,6 +67,9 @@ export function ConversationHeader({
             {c.moreModels ? ' 等' : ''}
           </span>
           <span>{count(c.ownTurns)} 条请求</span>
+          <span className="cost conversation-cost" title="整段已归档会话的网关计费">
+            会话费用 <b>{archivedCostLabel(c.archivedCost)}</b>
+          </span>
         </p>
         <details className="conversation-properties">
           <summary className="workspace-disclosure">
@@ -89,7 +94,6 @@ function ConversationMetadata({
   const threadFork = detail.forkedFromThread;
   const declaredBranches = detail.branchesPreview.filter((branch) => branch.atTurn === null);
   const rate = hitRate(c.cacheReadTokens, c.inputTotalTokens);
-  const totalCost = cost(c.charge, c.chargeUsd);
   return (
     <div className="conversation-metadata-content">
       <p className="facts">
@@ -112,14 +116,6 @@ function ConversationMetadata({
           输入 <b title={exactTokens(c.inputTokens)}>{formatTokens(c.inputTokens)}</b> · 输出{' '}
           <b title={exactTokens(c.outputTokens)}>{formatTokens(c.outputTokens)}</b> tokens
         </span>
-        {totalCost ? (
-          <span className="cost" title="网关计费，非上游成本">
-            <b>{totalCost}</b> <span className="muted">· 网关计费，非上游成本</span>
-          </span>
-        ) : (
-          <span className="muted">费用未知</span>
-        )}
-        {totalCost && c.chargePartial && <span className="muted">{partialChargeNote}</span>}
         {(c.cacheReadTokens != null || c.cacheWriteTokens != null) && (
           <span>
             缓存读取{' '}
@@ -510,10 +506,18 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
             <span>
               令牌 <b>{meta.token_label || '未知'}</b>
             </span>
-            {row && cost(row.charge, row.chargeUsd) && (
-              <span className="cost" title="网关计费，非上游成本">
-                {cost(row.charge, row.chargeUsd)}
-              </span>
+            {row && (
+              <>
+                <span
+                  title={`${exactTokens(row.inputTokens) ?? '未知'} → ${exactTokens(row.outputTokens) ?? '未知'}`}
+                >
+                  {formatTokens(row.inputTokens)} → {formatTokens(row.outputTokens)} tokens
+                </span>
+                <span>{duration(row.durationMs)}</span>
+                <span className="cost" title="归档中的网关计费">
+                  {requestCostLabel(row.charge, row.chargeUsd)}
+                </span>
+              </>
             )}
             {row?.failed && <span className="tag danger">请求失败</span>}
           </p>
@@ -542,6 +546,7 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
           <ErrorState error={root.error} retry={() => void root.refetch()} />
         ) : (
           <>
+            {row && <GatewayLogDetails recordId={recordId} />}
             {info && <SearchOutput recordId={recordId} />}
             <h2 className="section-label">原始数据</h2>
             <RawBrowser recordId={recordId} />

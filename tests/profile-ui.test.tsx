@@ -8,6 +8,7 @@ import {
   RouterContextProvider,
 } from '@tanstack/react-router';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { ArchivedCost } from '../src/archived-cost-contracts';
 import {
   cacheHit,
   charge,
@@ -591,7 +592,7 @@ test('cost and cache formatting never shows unknown values as zero', () => {
   expect(hitRate(null, 10)).toBeNull();
 });
 
-test('turn details show cost and cache only when known', () => {
+test('step headings expose both cost units or their missing state while the details retain cache data', () => {
   const known = renderTurnView(
     summaryOf({
       charge: 12000,
@@ -604,14 +605,12 @@ test('turn details show cost and cache only when known', () => {
     }),
     [reply],
   );
-  // Both units are visible text, not only a tooltip.
-  expect(known).toContain('>$0.024 · 12,000 quota</span>');
+  expect(known.slice(0, known.indexOf('<details'))).toContain('>$0.024 · 12,000 quota</span>');
   const quotaOnly = renderTurnView(summaryOf({ charge: 500, chargeUsd: null }), [reply]);
-  expect(quotaOnly).toContain('>500 quota</span>');
+  expect(quotaOnly).toContain('>500 quota · USD 未知</span>');
   expect(quotaOnly).not.toContain('$');
   const usdOnly = renderTurnView(summaryOf({ charge: null, chargeUsd: 0.5 }), [reply]);
-  expect(usdOnly).toContain('>$0.50</span>');
-  expect(usdOnly).not.toContain('quota');
+  expect(usdOnly).toContain('>$0.50 · quota 未知</span>');
   expect(known).toContain('<dd title="1235999 → 1000 tokens">1.23M → 1000 tokens</dd>');
   expect(known).toContain('<span title="142000">缓存命中 142K（95%）</span>');
   expect(known).toContain('<span title="1234"> · 写入 1.23K tokens</span>');
@@ -623,10 +622,20 @@ test('turn details show cost and cache only when known', () => {
   expect(unknown).not.toContain('$');
   expect(unknown).not.toContain('缓存命中');
   expect(unknown).not.toContain('quota');
+  expect(unknown.slice(0, unknown.indexOf('<details'))).toContain('>费用未知</span>');
   // Defaults: every statistic unknown.
   const legacy = renderTurnView(summaryOf({}), [reply]);
   expect(legacy).not.toContain('缓存命中');
 });
+
+function costFixture(quota: number | null, usd: number | null): ArchivedCost {
+  const unit = (total: number | null) => ({
+    total,
+    knownCount: total === null ? 0 : 2,
+    missingCount: total === null ? 2 : 0,
+  });
+  return { requestCount: 2, quota: unit(quota), usd: unit(usd) };
+}
 
 function rowOf(conversation: Partial<ConversationRow>): ConversationRow {
   return {
@@ -648,6 +657,7 @@ function rowOf(conversation: Partial<ConversationRow>): ConversationRow {
     outputTokens: 5,
     charge: null,
     chargePartial: false,
+    archivedCost: costFixture(conversation.charge ?? null, conversation.chargeUsd ?? null),
     hasError: false,
     forkedFrom: null,
     branchCount: 0,
@@ -737,38 +747,34 @@ test('conversation header shows the end date when the local calendar day changes
 
 test('conversation header totals cost, quota and cache with the gateway note', () => {
   const html = renderHeader({
-    charge: 30000,
-    chargeUsd: 0.06,
-    chargePartial: true,
+    archivedCost: {
+      ...costFixture(30000, 0.06),
+      usd: { total: 0.06, knownCount: 1, missingCount: 1 },
+    },
     inputTokens: 1_999_999,
     outputTokens: 1011,
     cacheReadTokens: 9000,
     cacheWriteTokens: 1234,
     inputTotalTokens: 10_000,
   });
-  expect(html).toContain('<b>$0.060 · 30,000 quota</b>');
-  expect(html).not.toContain('至少');
-  expect(html).toContain('<span class="muted">部分请求费用未知</span>');
+  expect(html.slice(0, html.indexOf('<details'))).toContain(
+    '<b>已知合计 $0.060 · 30,000 quota，USD 有 1 条费用未知</b>',
+  );
   expect(html).toContain(
     '输入 <b title="1999999">1.99M</b> · 输出 <b title="1011">1.01K</b> tokens',
   );
   expect(html).toContain(
     '缓存读取 <b title="9000">9K</b> · 写入 <b title="1234">1.23K</b> · 命中率 90%',
   );
-  expect(html).toContain('网关计费，非上游成本');
+  expect(html).toContain('整段已归档会话的网关计费');
   const complete = renderHeader({ charge: 30000, chargeUsd: 0.06 });
-  expect(complete).not.toContain('部分请求费用未知');
-  // Only quota is complete (USD missing on some turn): show quota plus the partial note.
+  expect(complete).not.toContain('费用未知');
   const quotaOnly = renderHeader({ charge: 30000, chargeUsd: null, chargePartial: true });
-  expect(quotaOnly).toContain('<b>30,000 quota</b>');
+  expect(quotaOnly).toContain('<b>已知合计 30,000 quota，USD 有 2 条费用未知</b>');
   expect(quotaOnly).not.toContain('$');
-  expect(quotaOnly).toContain('部分请求费用未知');
   const unknown = renderHeader({ chargePartial: true });
-  // Neither unit known: a muted "费用未知" instead of nothing, without a redundant partial note.
-  expect(unknown).toContain('<span class="muted">费用未知</span>');
-  expect(unknown).not.toContain('部分请求费用未知');
+  expect(unknown).toContain('<b>费用未知</b>');
   expect(unknown).not.toContain('quota');
-  expect(unknown).not.toContain('网关计费');
   expect(unknown).not.toContain('$');
   expect(unknown).not.toContain('缓存读取');
   const noTotal = renderHeader({ cacheReadTokens: 0, cacheWriteTokens: null, inputTotalTokens: 0 });
@@ -795,7 +801,7 @@ function renderConversationList(search: AppSearch, rows: ConversationRow[]) {
   }
 }
 
-test('conversation list shows cost on demand through the URL sort', () => {
+test('conversation list exposes complete, partial and unknown costs in both list sorts', () => {
   const rows = [
     rowOf({ id: 1, charge: 12000, chargeUsd: 0.024 }),
     rowOf({ id: 2, charge: 500, chargeUsd: null, chargePartial: true }),
@@ -805,16 +811,17 @@ test('conversation list shows cost on demand through the URL sort', () => {
   expect(recent).toContain('aria-pressed="true">最近活跃</button>');
   expect(recent).toContain('aria-pressed="false">费用从高到低</button>');
   expect(recent).not.toContain('>请求失败</button>');
-  expect(recent).not.toContain('class="cost"');
+  expect(recent).toContain('$0.024 · 12,000 quota');
+  expect(recent).toContain('已知合计 500 quota，USD 有 2 条费用未知');
   const byCost = renderConversationList({ sort: 'cost' }, rows);
   expect(byCost).toContain('aria-pressed="false">最近活跃</button>');
   expect(byCost).toContain('aria-pressed="true">费用从高到低</button>');
   expect(byCost).toContain('aria-label="移除费用从高到低"');
-  expect(byCost).toContain('title="网关计费，非上游成本">$0.024 · 12,000 quota</span>');
-  expect(byCost).toContain('title="网关计费，非上游成本；部分请求费用未知">500 quota</span>');
+  expect(byCost).toContain('title="整段已归档会话的网关计费">$0.024 · 12,000 quota</span>');
+  expect(byCost).toContain('已知合计 500 quota，USD 有 2 条费用未知');
   expect(byCost).toContain('费用未知');
   expect(byCost).not.toContain('至少');
-  expect(byCost.match(/class="cost"/g)?.length).toBe(2);
+  expect(byCost.match(/class="cost"/g)?.length).toBe(3);
 });
 
 const searchOps = [

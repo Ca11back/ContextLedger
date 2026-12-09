@@ -1,3 +1,5 @@
+import { type GatewayConfig, loadGatewayConfig } from './gateway-config';
+
 export interface Config {
   database: string;
   maxStorageBytes: number;
@@ -9,6 +11,7 @@ export interface Config {
   source: string;
   reserveBytes: number;
   maintenanceMs: number;
+  gateway?: GatewayConfig;
 }
 export function databasePath(env: Record<string, string | undefined> = process.env) {
   return env.LEDGER_DATABASE ?? './data/ledger.sqlite';
@@ -47,6 +50,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ingestToken: required('LEDGER_INGEST_TOKEN'),
     source: required('LEDGER_SOURCE'),
     maintenanceMs: integer('LEDGER_MAINTENANCE_MS', 30_000),
+    gateway: loadGatewayConfig(env),
   };
   if (
     config.adminPassword.length < 16 ||

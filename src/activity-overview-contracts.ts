@@ -1,3 +1,4 @@
+import type { ArchivedCost } from './archived-cost-contracts';
 import type { ConversationActivity } from './conversation-contracts';
 
 export interface ActivityOverviewUser {
@@ -9,6 +10,7 @@ export interface ActivityOverviewUser {
 export interface ActivityOverviewKey {
   tokenId: string | null;
   label: string;
+  cost: ArchivedCost;
 }
 
 export interface ActivityOverviewUsers {
@@ -19,24 +21,32 @@ export interface ActivityOverviewUsers {
 export interface ActivityOverviewKeys {
   items: ActivityOverviewKey[];
   cursor: string | null;
+  /** The selected Key may lie beyond the page of currently loaded options. */
+  selected?: ActivityOverviewKey;
 }
 
 export type ActivityOverviewHeatmap = ConversationActivity;
 
-export type ActivityOverviewSort = 'recent' | 'tokens';
+export type ActivityOverviewSort = 'recent' | 'tokens' | 'cost';
 
 export interface ActivityOverviewConversation {
   conversationId: number;
   title: string;
   lastAt: number;
   turnIndex: number;
+  /** An attached search supplies the anchor when the cost window contains no own requests. */
+  searchRecordId?: number;
+  /** Direct matching requests, excluding attached searches. */
   requestCount: number;
   /** Requests without both validated token components. */
   missingUsageRequests: number;
   /** Sum of known token components, or null if none are known or the sum is unsafe. */
   totalTokens: number | null;
+  cost: ArchivedCost;
 }
 
 export interface ActivityOverviewConversations {
   items: ActivityOverviewConversation[];
+  /** All matching roots, including requests without a conversation. */
+  cost: ArchivedCost;
 }
