@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useEffect, useId, useRef, useState } from 'react';
+import { gatewayConfigMessages } from '../client/format';
 import { ApiError, readJson } from '../client/queries';
 import type {
   GatewayAuditCandidate,
@@ -191,7 +192,9 @@ function AuditResult({ result }: { result: GatewayAuditResult }) {
             <AuditTime seconds={Math.floor(result.checkedAt / 1000)} /> ·{' '}
           </>
         )}
-        {auditStatus[result.status]}
+        {result.connectionIssue
+          ? gatewayConfigMessages[result.connectionIssue]
+          : auditStatus[result.status]}
         {result.status === 'partial' &&
           reason &&
           (reason === 'limit'
@@ -206,12 +209,22 @@ function AuditResult({ result }: { result: GatewayAuditResult }) {
       {result.window && (
         <p>
           检查时段 <AuditWindow window={result.window} />
-          {result.continuousThrough !== null && (
-            <>
-              {' · 连续覆盖至 '}
-              <AuditTime seconds={result.continuousThrough} />
-            </>
-          )}
+        </p>
+      )}
+      {result.continuousFrom != null && result.continuousThrough !== null && (
+        <p>
+          消费与错误日志连续覆盖{' '}
+          <AuditWindow window={{ from: result.continuousFrom, to: result.continuousThrough }} />
+        </p>
+      )}
+      {result.expiredGap && (
+        <p className="gateway-alert">
+          已超出自动补扫范围的历史断档 <AuditWindow window={result.expiredGap} />
+        </p>
+      )}
+      {result.nextRetryAt != null && (
+        <p className="muted">
+          下次自动重试最早于 <AuditTime seconds={Math.floor(result.nextRetryAt / 1000)} />
         </p>
       )}
       <AuditCoverage result={result} />

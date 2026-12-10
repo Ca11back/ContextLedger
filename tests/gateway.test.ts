@@ -2,20 +2,21 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Envelope } from '../src/contracts';
+import { type Envelope, object } from '../src/contracts';
 import type { GatewayAuditResult, GatewayLogResult, GatewayWindow } from '../src/gateway-contracts';
-import type { Config } from '../src/server/config';
+import { type Config, loadConfig } from '../src/server/config';
 import { auditIntervalMs, GatewayAudit } from '../src/server/gateway-audit';
 import { GatewayClient } from '../src/server/gateway-client';
 import { type GatewayConfig, loadGatewayConfig } from '../src/server/gateway-config';
 import { GatewayDetail } from '../src/server/gateway-detail';
 import { gatewayAuditHttp, gatewayLogHttp } from '../src/server/gateway-http';
+import { ingestHttp } from '../src/server/http';
 import { Ledger } from '../src/server/storage';
 import { Transport } from '../src/server/transport';
-import { transfer } from './transfer-helpers';
+import { literalManifest, transfer } from './transfer-helpers';
 
 const gateway: GatewayConfig = {
-  origin: 'http://gateway.invalid',
+  origin: 'https://gateway.invalid',
   pat: 'nap_fixture_only',
   auditEnabled: false,
 };
@@ -26,7 +27,7 @@ const config: Config = {
   maxBodyBytes: 1024 * 1024,
   adminUser: 'admin',
   adminPassword: 'synthetic-admin-password',
-  ingestToken: 'synthetic-ingest-token',
+  ingestToken: 'synthetic-ingest-token-for-tests',
   source: 'synthetic',
   maintenanceMs: 30_000,
   gateway,
@@ -152,18 +153,18 @@ test('New API credentials and scheduling are opt-in and bound to a fixed origin'
   expect(
     loadGatewayConfig({ LEDGER_NEW_API_URL: gateway.origin, LEDGER_NEW_API_PAT: gateway.pat }),
   ).toEqual(gateway);
-  expect(() =>
+  expect(
     loadGatewayConfig({
       LEDGER_NEW_API_URL: `${gateway.origin}/api`,
       LEDGER_NEW_API_PAT: gateway.pat,
     }),
-  ).toThrow('Invalid LEDGER_NEW_API_URL');
-  expect(() =>
+  ).toBe('invalid_url');
+  expect(
     loadGatewayConfig({
       LEDGER_NEW_API_URL: gateway.origin,
       LEDGER_NEW_API_PAT: 'sk-unauthorized',
     }),
-  ).toThrow('Invalid LEDGER_NEW_API_PAT');
+  ).toBe('invalid_pat');
   const loaded = loadGatewayConfig({
     LEDGER_NEW_API_URL: gateway.origin,
     LEDGER_NEW_API_PAT: gateway.pat,
@@ -177,6 +178,153 @@ test('New API credentials and scheduling are opt-in and bound to a fixed origin'
     activeHours: { from: 1320, to: 360, zone: 'Asia/Shanghai' },
     consumptionDisabledAt: Date.parse('2026-12-01T01:00:00Z'),
   });
+});
+
+test('New API permits HTTP for local and private origins and requires HTTPS externally', () => {
+  for (const origin of [
+    'http://new-api:3000',
+    'http://custom-alias:3000',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://[::1]:3000',
+    'http://10.2.3.4:3000',
+    'http://172.31.0.1:3000',
+    'http://192.168.1.2:3000',
+    'http://[fd12::1]:3000',
+    'https://gw.example:8443',
+  ]) {
+    expect(
+      loadGatewayConfig({ LEDGER_NEW_API_URL: `${origin}/`, LEDGER_NEW_API_PAT: gateway.pat }),
+    ).toEqual({ ...gateway, origin });
+  }
+  for (const url of [
+    'http://gw.example:3000',
+    'http://203.0.113.55',
+    'http://172.32.0.1',
+    'http://[2001:db8::1]',
+    'http://[::ffff:203.0.113.55]',
+  ]) {
+    expect(loadGatewayConfig({ LEDGER_NEW_API_URL: url, LEDGER_NEW_API_PAT: gateway.pat })).toBe(
+      'insecure_url',
+    );
+  }
+  for (const url of [
+    'https://private-user:private-password@gw.example',
+    'https://gw.example/?',
+    'https://gw.example/#',
+    'https://gw.example/api/..',
+    'http:/new-api:3000',
+  ]) {
+    expect(loadGatewayConfig({ LEDGER_NEW_API_URL: url, LEDGER_NEW_API_PAT: gateway.pat })).toBe(
+      'invalid_url',
+    );
+  }
+});
+
+test('an optional gateway misconfiguration keeps wire ingestion and local diagnostics available', async () => {
+  const env = {
+    LEDGER_DATABASE: ':memory:',
+    LEDGER_MAX_STORAGE_MB: '64',
+    LEDGER_INGEST_TOKEN: config.ingestToken,
+    LEDGER_ADMIN_PASSWORD: config.adminPassword,
+    LEDGER_SOURCE: config.source,
+  };
+  const connection = {
+    LEDGER_NEW_API_URL: gateway.origin,
+    LEDGER_NEW_API_PAT: gateway.pat,
+  };
+  for (const [override, reason] of [
+    [{}, undefined],
+    [{ LEDGER_NEW_API_URL: gateway.origin, LEDGER_NEW_API_PAT: '' }, 'missing_pat'],
+    [{ LEDGER_NEW_API_PAT: gateway.pat }, 'missing_url'],
+    [{ ...connection, LEDGER_NEW_API_PAT: 'sensitive-invalid-pat' }, 'invalid_pat'],
+    [{ ...connection, LEDGER_NEW_API_URL: 'sensitive-invalid-url' }, 'invalid_url'],
+    [{ ...connection, LEDGER_NEW_API_URL: 'http://private-fixture.example' }, 'insecure_url'],
+    [{ LEDGER_GATEWAY_AUDIT_ENABLED: '1' }, 'audit_requires_connection'],
+    [{ ...connection, LEDGER_GATEWAY_AUDIT_ENABLED: 'true' }, 'invalid_audit_enabled'],
+    [{ ...connection, LEDGER_GATEWAY_AUDIT_ACTIVE_HOURS: '24:00-25:00' }, 'invalid_audit_hours'],
+    [{ ...connection, LEDGER_GATEWAY_AUDIT_TIME_ZONE: 'Local/Invalid' }, 'invalid_audit_time_zone'],
+    [
+      { ...connection, LEDGER_NEW_API_CONSUMPTION_DISABLED_AT: '2026-02-30T00:00:00Z' },
+      'invalid_consumption_disabled_at',
+    ],
+  ] as const) {
+    const loaded = loadConfig({ ...env, ...override });
+    expect(loaded.gateway).toBeUndefined();
+    expect(loaded.gatewayIssue).toBe(reason);
+    expect(() => loadConfig({ ...env, ...override, LEDGER_INGEST_TOKEN: 'short' })).toThrow(
+      'Use distinct strong administrator and ingestion credentials',
+    );
+    const store = new Ledger(loaded);
+    stores.add(store);
+    const value = envelope('optional-gateway-offline');
+    value.context.path = '/v1/responses';
+    value.context.attempt = 2;
+    value.report.response = { ...object(value.report.response), bytes: 0 };
+    value.capture = {
+      request_plugins: {
+        steps: [
+          {
+            plugin: 'fixture',
+            stage: 'request',
+            action: 'reject',
+            changes: 1,
+            patch: 'sensitive-offline-patch',
+          },
+        ],
+        truncated: false,
+      },
+    };
+    const body = JSON.stringify(value);
+    const received = await ingestHttp(
+      new Request('http://ledger.invalid/api/ingest', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${config.ingestToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(literalManifest(body)),
+      }),
+      store,
+    );
+    expect(received.status).toBe(200);
+    const { record_id: id } = await received.json();
+    expect(Buffer.from(store.restore(id)).toString('utf8')).toBe(body);
+    const response = await gatewayLogHttp(
+      new Request(`http://ledger.invalid/api/requests/${id}/gateway-log`, {
+        headers: { authorization: admin },
+      }),
+      store,
+      new GatewayDetail(store),
+      String(id),
+    );
+    const raw = await response.text();
+    expect(raw).not.toMatch(/sensitive-|gateway\.invalid|private-fixture\.example|nap_fixture/);
+    const detail: GatewayLogResult = JSON.parse(raw);
+    expect(detail).toMatchObject({
+      status: 'disabled',
+      checkedAt: null,
+      events: [],
+      archived: {
+        requestPath: '/v1/responses',
+        attempt: 2,
+        responseBytes: 0,
+        requestPlugins: {
+          steps: [{ plugin: 'fixture', stage: 'request', action: 'reject', changes: 1 }],
+          truncated: false,
+        },
+      },
+    });
+    expect(detail.connectionIssue).toBe(reason);
+    const audit = new GatewayAudit(store);
+    expect(await audit.tick()).toBeUndefined();
+    const snapshot = await audit.compare({ from: second, to: second + 1 }, liveSignal());
+    expect(snapshot.status).toBe('disabled');
+    expect(snapshot.connectionIssue).toBe(reason);
+    expect(snapshot.scheduleEnabled).toBe(false);
+    expect(snapshot.coverage).toEqual([]);
+    close(store);
+  }
 });
 
 test('gateway detail requires independent CL auth and projects verified retries and comparable quota', async () => {
@@ -236,6 +384,54 @@ test('gateway detail requires independent CL auth and projects verified retries 
   expect(calls).toBe(1);
 });
 
+test('gateway detail projects rc.52 model observations and omits address-like diagnostics', async () => {
+  const store = open();
+  const requestId = 'response-model-check';
+  const id = await insert(store, envelope(requestId));
+  const result = await new GatewayDetail(
+    store,
+    new GatewayClient(gateway, async (url) =>
+      page(url, [
+        row(requestId, {
+          other: JSON.stringify({
+            response_model: {
+              requested_model: 'fixture-model',
+              upstream_model: 'provider/model:extended',
+              returned_model: 'provider/v2',
+            },
+          }),
+        }),
+        row(requestId, {
+          model_name: 'mapped/2001:db8::1',
+          channel_name: 'gateway suffix [fe80::11%eth0]:443',
+          upstream_request_id: 'prefix-2001:0db8:0000:0000:0000:ff00:0042:8329',
+          other: JSON.stringify({
+            response_model: {
+              upstream_model: 'model-2001:db8::3',
+              returned_model: '2001:db8::4',
+            },
+            error_code: 'io-::ffff:192.0.2.9',
+            stream_status: { end_reason: 'host:2001:db8:0:0:0:0:0:1' },
+          }),
+        }),
+        row(requestId, {
+          channel_name: 'internal fe80::20 end',
+          other: JSON.stringify({ response_model: 'legacy/provider-v1' }),
+        }),
+      ]),
+    ),
+  ).lookup(id, liveSignal());
+  expect(result.events[0]?.diagnostic).toMatchObject({
+    upstreamModel: 'provider/model:extended',
+    responseModel: 'provider/v2',
+  });
+  expect(result.events[1]?.model).toBeNull();
+  expect(result.events[1]?.channelName).toBeNull();
+  expect(result.events[2]?.channelName).toBeNull();
+  expect(result.events[2]?.diagnostic?.responseModel).toBe('legacy/provider-v1');
+  expect(JSON.stringify(result)).not.toMatch(/2001:|fe80:|192\.0\.2\.9/);
+});
+
 test('request IDs and identities are exact; invalid other still exposes verified base fields', async () => {
   const store = open();
   const id = await insert(store, envelope('http-id-ws-2'));
@@ -262,6 +458,29 @@ test('request IDs and identities are exact; invalid other still exposes verified
   expect(JSON.stringify(result)).not.toMatch(/parent-private|other-user|unknown-key/);
   await detail.lookup(id, liveSignal());
   expect(calls).toBe(2);
+});
+
+test('the gateway lookup verifies request IDs at the archive metadata truncation boundary', async () => {
+  const store = open();
+  const exact = 'q'.repeat(512);
+  const first = envelope(exact);
+  first.context.path = '/v1/responses';
+  const firstId = await insert(store, first);
+  const longId = await insert(store, envelope(`${exact}z`));
+  const requests: string[] = [];
+  const detail = new GatewayDetail(
+    store,
+    new GatewayClient(gateway, async (url) => {
+      requests.push(url.searchParams.get('request_id')!);
+      return page(url, [row(exact)]);
+    }),
+  );
+  expect(await detail.lookup(firstId, liveSignal())).toMatchObject({
+    status: 'ok',
+    archived: { requestPath: '/v1/responses' },
+  });
+  expect((await detail.lookup(longId, liveSignal())).status).toBe('missing_request_id');
+  expect(requests).toEqual([exact]);
 });
 
 test('realtime and async request diagnostics use their own scope and omit quota differences', async () => {
@@ -481,7 +700,7 @@ test('manual and scheduled scans share one slot, and caller cancellation keeps t
   const controller = new AbortController();
   const audit = new GatewayAudit(
     store,
-    new GatewayClient(gateway, async (_url, { signal }) => {
+    new GatewayClient({ ...gateway, auditEnabled: true }, async (_url, { signal }) => {
       return new Promise((_resolve, reject) => {
         signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
       });
@@ -496,6 +715,7 @@ test('manual and scheduled scans share one slot, and caller cancellation keeps t
   expect(result.gaps).toEqual([{ ...window, reason: 'pending' }]);
   expect(result.coverage).toEqual([]);
   expect(result.continuousThrough).toBeNull();
+  expect(result.nextRetryAt).toBeNull();
 });
 
 test('saturation splits persist across restart and a saturated second leaves an independent gap', async () => {
@@ -606,6 +826,188 @@ test('scheduled scan is opt-in, respects active hours and uses overlap after res
   expect(second?.continuousThrough).toBe(to + 900);
 });
 
+test('a long outage persists the historical break and starts a new proof only after export', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-catch-up-'));
+  directories.add(dir);
+  const database = join(dir, 'db.sqlite');
+  const scheduled = { ...gateway, auditEnabled: true };
+  let store = open({ database, gateway: scheduled });
+  let now = Date.parse('2026-07-04T23:00:00Z');
+  let reject = false;
+  const calls: [number, number, number][] = [];
+  const client = new GatewayClient(scheduled, async (url) => {
+    calls.push([
+      Number(url.searchParams.get('type')),
+      Number(url.searchParams.get('start_timestamp')),
+      Number(url.searchParams.get('end_timestamp')),
+    ]);
+    return reject ? new Response(null, { status: 503 }) : exported([]);
+  });
+  const initialThrough = now / 1000 - 300;
+  const first = await new GatewayAudit(store, client, () => now).tick();
+  expect(first?.continuousFrom).toBe(initialThrough - auditIntervalMs / 1000);
+  expect(first?.continuousThrough).toBe(initialThrough);
+  expect(first?.expiredGap).toBeNull();
+
+  now += 8 * 86_400_000;
+  await store.maintain(0, now);
+  close(store);
+  store = open({ database, gateway: scheduled });
+  const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 5000, exports: 2 };
+  let audit = new GatewayAudit(store, client, () => now, limits);
+  reject = true;
+  const floor = () => now / 1000 - 300 - 7 * 86_400;
+  const failed = await audit.tick();
+  expect(failed?.continuousFrom).toBeNull();
+  expect(failed?.continuousThrough).toBeNull();
+  expect(failed?.coverage).toEqual([]);
+  expect(failed?.expiredGap).toEqual({ from: initialThrough, to: floor() });
+  expect(calls.at(-1)).toEqual([2, floor(), floor() + 299]);
+
+  reject = false;
+  now += auditIntervalMs;
+  close(store);
+  store = open({ database, gateway: scheduled });
+  audit = new GatewayAudit(store, client, () => now, limits);
+  expect(audit.view().expiredGap).toEqual(failed?.expiredGap);
+  const recovered = await audit.tick();
+  expect(calls.slice(-2)).toEqual([
+    [2, floor(), floor() + 299],
+    [5, floor(), floor() + 299],
+  ]);
+  expect(recovered).toMatchObject({
+    status: 'partial',
+    continuousFrom: floor(),
+    continuousThrough: floor() + 300,
+    coverage: [{ from: floor(), to: floor() + 300, types: [2, 5] }],
+    expiredGap: { from: initialThrough, to: floor() },
+  });
+  expect(recovered?.gaps[0]).toMatchObject({ from: floor() + 300, reason: 'pending' });
+  expect(recovered?.gaps.at(-1)).toMatchObject({ to: now / 1000 - 300, reason: 'pending' });
+  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 11 });
+});
+
+test('an old stalled frontier can resume from the newer coverage already in the database', async () => {
+  const scheduled = { ...gateway, auditEnabled: true };
+  const store = open({ gateway: scheduled });
+  let now = Date.parse('2026-07-04T23:00:00Z');
+  const calls: number[] = [];
+  const client = new GatewayClient(scheduled, async (url) => {
+    calls.push(Number(url.searchParams.get('start_timestamp')));
+    return exported([]);
+  });
+  const first = await new GatewayAudit(store, client, () => now).tick();
+  now += 8 * 86_400_000;
+  await store.maintain(0, now);
+  const to = now / 1000 - 300;
+  const floor = to - 7 * 86_400;
+  // The previous release proved newer slices without updating the old frontier.
+  store.db
+    .query(`
+      UPDATE gateway_audit_state
+      SET state=json_set(json_remove(state,'$.scheduledThrough'),'$.scheduledTo',?)
+    `)
+    .run(to - 300);
+  store.db
+    .query('INSERT INTO gateway_audit_coverage VALUES(?,?,?,?,?)')
+    .run(config.source, floor, to - 300, now, 3);
+
+  calls.length = 0;
+  const result = await new GatewayAudit(store, client, () => now).tick();
+  expect(result).toMatchObject({
+    status: 'ok',
+    continuousFrom: floor,
+    continuousThrough: to,
+    coverage: [{ from: floor, to, types: [2, 5] }],
+    expiredGap: { from: first?.continuousThrough, to: floor },
+    gaps: [],
+  });
+  expect(calls).toEqual([to - 600, to - 600, to - 300, to - 300]);
+});
+
+test('verified error-only scheduling stays continuous across the retention floor', async () => {
+  let now = Date.parse('2026-07-04T23:00:00Z');
+  const dayMs = 86_400_000;
+  const scheduled = { ...gateway, auditEnabled: true, consumptionDisabledAt: now - dayMs };
+  const store = open({ gateway: scheduled });
+  const calls: number[] = [];
+  const client = new GatewayClient(scheduled, async (url) => {
+    const type = url.searchParams.get('type');
+    if (type !== '5') return new Response(null, { status: 503 });
+    calls.push(Number(url.searchParams.get('start_timestamp')));
+    return exported([]);
+  });
+  const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 5000, exports: 300 };
+  let priorThrough = 0;
+  for (let day = 0; day <= 8; day++) {
+    await store.maintain(0, now);
+    calls.length = 0;
+    if (day === 8) {
+      store.db
+        .query("UPDATE gateway_audit_state SET state=json_remove(state,'$.scheduledThrough')")
+        .run();
+    }
+    const result = await new GatewayAudit(store, client, () => now, limits).tick();
+    expect(result).toMatchObject({
+      status: 'ok',
+      consumption: 'confirmed_disabled',
+      continuousThrough: null,
+      expiredGap: null,
+      gaps: [],
+    });
+    expect(result?.coverage.at(-1)).toMatchObject({ to: now / 1000 - 300, types: [5] });
+    if (day > 0) expect(calls[0]).toBe(priorThrough - 300);
+    priorThrough = now / 1000 - 300;
+    now += dayMs;
+  }
+
+  now += 7 * dayMs;
+  await store.maintain(0, now);
+  const floor = now / 1000 - 300 - 7 * 86_400;
+  calls.length = 0;
+  const result = await new GatewayAudit(store, client, () => now, { ...limits, exports: 1 }).tick();
+  expect(result).toMatchObject({
+    status: 'partial',
+    expiredGap: { from: priorThrough, to: floor },
+    continuousThrough: null,
+    coverage: [{ from: floor, to: floor + 300, types: [5] }],
+  });
+  expect(calls).toEqual([floor]);
+});
+
+test('repeated scheduled timeouts persist backoff and a successful retry clears it', async () => {
+  const scheduled = { ...gateway, auditEnabled: true };
+  const store = open({ gateway: scheduled });
+  let now = Date.parse('2026-07-04T23:00:00Z');
+  let stall = true;
+  let calls = 0;
+  const client = new GatewayClient(scheduled, async (_url, { signal }) => {
+    calls++;
+    if (!stall) return exported([]);
+    return new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+    });
+  });
+  const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 25, exports: 48 };
+  let audit = new GatewayAudit(store, client, () => now, limits);
+  expect(await audit.tick()).toMatchObject({
+    status: 'timeout',
+    nextRetryAt: now + 60_000,
+    coverage: [],
+  });
+  audit = new GatewayAudit(store, client, () => now, limits);
+  expect(await audit.tick()).toBeUndefined();
+  expect(calls).toBe(1);
+  now += 60_000;
+  expect(await audit.tick()).toMatchObject({ status: 'timeout', nextRetryAt: now + 120_000 });
+  now += 60_000;
+  expect(await audit.tick()).toBeUndefined();
+  expect(calls).toBe(2);
+  now += 60_000;
+  stall = false;
+  expect(await audit.tick()).toMatchObject({ status: 'ok', nextRetryAt: null, gaps: [] });
+});
+
 test('age eviction records a bounded clue; disabled consumption is distinct from an empty export', async () => {
   const store = open({ maxAgeDays: 1 });
   const now = Date.now();
@@ -625,9 +1027,37 @@ test('age eviction records a bounded clue; disabled consumption is distinct from
   const disabled = await new GatewayAudit(store, empty).compare(window, liveSignal());
   expect(disabled.coverage[0]?.types).toEqual([5]);
   expect(disabled.consumption).toBe('confirmed_disabled');
-  expect(disabled.candidates).toEqual([]);
+  expect(disabled.candidates).toEqual(report.candidates);
   const unknown = new GatewayAudit(open(), new GatewayClient(gateway, async () => exported([])));
   expect((await unknown.compare(window, liveSignal())).consumption).toBe('unknown');
+});
+
+test('error-only refresh keeps earlier positive consumption evidence until its original expiry', async () => {
+  const store = open();
+  const window = { from: second, to: second + 1 };
+  const original = Date.now();
+  let now = original;
+  const observed = new GatewayClient(gateway, async (url) =>
+    exported(url.searchParams.get('type') === '2' ? [row('both-types')] : []),
+  );
+  const first = await new GatewayAudit(store, observed, () => now).compare(window, liveSignal());
+  expect(first.candidates).toMatchObject([{ requestId: 'both-types', types: [2], eventCount: 1 }]);
+
+  now += 86_400_000;
+  const errors = new GatewayClient(
+    { ...gateway, consumptionDisabledAt: window.from * 1000 },
+    async () => exported([row('both-types', { type: 5 })]),
+  );
+  const audit = new GatewayAudit(store, errors, () => now);
+  const result = await audit.compare(window, liveSignal());
+  expect(result.candidates).toMatchObject([
+    { requestId: 'both-types', types: [2, 5], eventCount: 2 },
+  ]);
+  expect(result.coverage).toEqual([{ ...window, types: [5] }]);
+  now = original + 7 * 86_400_000;
+  expect(audit.view().candidates).toMatchObject([
+    { requestId: 'both-types', types: [5], eventCount: 1 },
+  ]);
 });
 
 test('consumption coverage survives setting changes and its continuous frontier stops at error-only coverage', async () => {
@@ -637,12 +1067,33 @@ test('consumption coverage survives setting changes and its continuous frontier 
   const makeClient = (options: GatewayConfig) =>
     new GatewayClient(options, async () => exported([]));
   const attestation = { ...gateway, consumptionDisabledAt: (second + 1) * 1000 };
-  const disabled = new GatewayAudit(store, makeClient(attestation), () => now);
+  const calls: [number, number, number][] = [];
+  const client = new GatewayClient(attestation, async (url) => {
+    const type = Number(url.searchParams.get('type'));
+    const from = Number(url.searchParams.get('start_timestamp'));
+    const to = Number(url.searchParams.get('end_timestamp')) + 1;
+    calls.push([type, from, to]);
+    if (type === 2 && from >= second + 1) return new Response(null, { status: 503 });
+    return exported(from === second + 1 ? [row('error-only', { type: 5, created_at: from })] : []);
+  });
+  const disabled = new GatewayAudit(store, client, () => now, {
+    rows: 10,
+    bytes: 1024 * 1024,
+    timeoutMs: 5000,
+    exports: 3,
+  });
   const compare = await disabled.compare(window, liveSignal());
+  expect(compare.status).toBe('ok');
+  expect(calls).toEqual([
+    [2, second, second + 1],
+    [5, second, second + 1],
+    [5, second + 1, second + 3],
+  ]);
   expect(compare.coverage).toEqual([
     { from: second, to: second + 1, types: [2, 5] },
     { from: second + 1, to: second + 3, types: [5] },
   ]);
+  expect(compare.candidates).toMatchObject([{ requestId: 'error-only', types: [5] }]);
   expect(compare.continuousThrough).toBe(second + 1);
   const reenabled = new GatewayAudit(store, makeClient(gateway), () => now + 1000);
   expect(reenabled.view().coverage).toEqual(compare.coverage);

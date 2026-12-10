@@ -1,6 +1,17 @@
 export type GatewayLogType = 2 | 5;
 export type GatewayFailure = 'forbidden' | 'timeout' | 'busy' | 'protocol_error' | 'unavailable';
 export type GatewayScope = 'request' | 'realtime_connection' | 'async_task';
+export type GatewayConfigIssue =
+  | 'missing_url'
+  | 'missing_pat'
+  | 'invalid_url'
+  | 'insecure_url'
+  | 'invalid_pat'
+  | 'invalid_audit_enabled'
+  | 'invalid_audit_hours'
+  | 'invalid_audit_time_zone'
+  | 'invalid_consumption_disabled_at'
+  | 'audit_requires_connection';
 
 export interface GatewayPluginStep {
   plugin: string;
@@ -36,6 +47,14 @@ export interface GatewayLogDiagnostic {
   otherMalformed: boolean;
 }
 
+export interface GatewayArchivedDiagnostics {
+  requestPath?: string;
+  attempt?: number;
+  responseContentType?: string;
+  responseBytes?: number;
+  requestPlugins?: GatewayLogDiagnostic['requestPlugins'];
+}
+
 export interface GatewayLogEvent {
   type: GatewayLogType;
   createdAt: number;
@@ -65,6 +84,8 @@ export interface GatewayLogResult {
   /** New API quota minus the archived quota, for directly comparable events. */
   difference: { quota: number } | null;
   issue?: GatewayFailure | 'limit' | 'identity_unverified';
+  connectionIssue?: GatewayConfigIssue;
+  archived?: GatewayArchivedDiagnostics;
 }
 
 export interface GatewayWindow {
@@ -99,6 +120,9 @@ export interface GatewayAuditResult {
   window: GatewayWindow | null;
   coverage: (GatewayWindow & { types: GatewayLogType[] })[];
   continuousThrough: number | null;
+  continuousFrom?: number | null;
+  expiredGap?: GatewayWindow | null;
+  nextRetryAt?: number | null;
   consumption: 'observed' | 'unknown' | 'confirmed_disabled';
   consumptionConfirmedAt: number | null;
   candidates: GatewayAuditCandidate[];
@@ -106,4 +130,5 @@ export interface GatewayAuditResult {
   limits: { retentionSeconds: number; candidates: number };
   gaps: (GatewayWindow & { reason: 'saturated' | 'pending' })[];
   issue?: GatewayFailure | 'limit' | 'storage_budget';
+  connectionIssue?: GatewayConfigIssue;
 }

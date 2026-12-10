@@ -12,9 +12,9 @@ import {
 } from '../view-contracts';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
+import { MAX_DOCUMENT_BYTES } from './read-api';
 import type { Ledger } from './storage';
 
-const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
 const PREVIEW_CHARS = 160;
 
 function invalid(code: string): never {

@@ -92,12 +92,17 @@ function gatewayRow(value: unknown) {
 
 type GatewayRow = ReturnType<typeof gatewayRow>;
 
+// Reject address-like text in short diagnostics, including IPv6 embedded in
+// labels, bracketed addresses and addresses followed by a port or zone.
+const addressLike = /::|\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:[\da-f]{1,4}:){7}[\da-f]{1,4}/i;
+
 function label(value: unknown) {
   if (
     typeof value !== 'string' ||
     value.length === 0 ||
     value.length > 128 ||
-    /[\p{Cc}\p{Cs}]|:\/\/|\b(?:nap_|sk-)|\b\d{1,3}(?:\.\d{1,3}){3}\b/u.test(value)
+    /[\p{Cc}\p{Cs}]|:\/\/|\b(?:nap_|sk-)/iu.test(value) ||
+    addressLike.test(value)
   )
     return null;
   return value;
@@ -110,7 +115,7 @@ function identifier(value: unknown) {
   return typeof text === 'string' &&
     /^[a-zA-Z0-9_][a-zA-Z0-9_.:/@-]{0,127}$/.test(text) &&
     !text.includes('://') &&
-    !/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(text) &&
+    !addressLike.test(text) &&
     !/^(?:nap_|sk-)/i.test(text)
     ? text
     : undefined;
@@ -138,7 +143,7 @@ const knownRequestPaths = new Set([
   '/v1/videos',
 ]);
 
-function protocolRequestPath(value: unknown) {
+export function protocolRequestPath(value: unknown) {
   if (typeof value !== 'string' || value.length > 256) return undefined;
   if (knownRequestPaths.has(value)) return value;
   const gemini =
@@ -152,11 +157,13 @@ function protocolRequestPath(value: unknown) {
 
 const maxPluginSteps = 12;
 
-function pluginSteps(value: unknown, admin: boolean) {
-  if (!Array.isArray(value) || !value.length) return undefined;
+export function pluginSteps(value: unknown, mode: 'admin' | 'public' | 'archived') {
+  const summary = mode === 'archived' ? object(value) : {};
+  const entries = mode === 'archived' ? summary.steps : value;
+  if (!Array.isArray(entries)) return undefined;
   const steps: GatewayPluginStep[] = [];
-  let truncated = value.length > maxPluginSteps;
-  for (const entry of value.slice(0, maxPluginSteps)) {
+  let truncated = entries.length > maxPluginSteps || summary.truncated === true;
+  for (const entry of entries.slice(0, maxPluginSteps)) {
     const {
       plugin,
       stage,
@@ -169,7 +176,7 @@ function pluginSteps(value: unknown, admin: boolean) {
       unchecked,
       truncated: moreSteps,
     } = object(entry);
-    if ((count(moreSteps) ?? 0) > 0) truncated = true;
+    if (mode !== 'archived' && (count(moreSteps) ?? 0) > 0) truncated = true;
     if (
       typeof plugin !== 'string' ||
       !/^(?!nap_|sk-)[a-z][a-z0-9_-]{0,63}$/i.test(plugin) ||
@@ -180,7 +187,7 @@ function pluginSteps(value: unknown, admin: boolean) {
         stage !== 'egress')
     )
       continue;
-    if (admin) {
+    if (mode === 'admin') {
       steps.push({
         plugin,
         stage,
@@ -193,6 +200,14 @@ function pluginSteps(value: unknown, admin: boolean) {
             ? action
             : undefined,
         effects: count(effects) ?? undefined,
+      });
+    } else if (mode === 'archived') {
+      steps.push({
+        plugin,
+        stage,
+        action: action === 'reject' || action === 'unchecked' ? action : undefined,
+        changes: count(changes) ?? undefined,
+        masked: count(masked) ?? undefined,
       });
     } else {
       steps.push({
@@ -217,16 +232,18 @@ function detailEvent(item: GatewayRow, type: GatewayLogType): GatewayLogEvent {
   const { row, other } = item;
   const stream = object(other.stream_status);
   const admin = object(other.admin_info);
+  const responseModel = object(other.response_model);
   const attempts = admin.use_channel;
   const channelAttempts =
     Array.isArray(attempts) && attempts.length <= 32 ? attempts.map(gatewayId) : [];
   const diagnostic: GatewayLogDiagnostic = {
     requestPath: protocolRequestPath(other.request_path),
     requestPlugins:
-      pluginSteps(admin.request_plugins, true) ?? pluginSteps(other.request_plugins, false),
+      pluginSteps(admin.request_plugins, 'admin') ?? pluginSteps(other.request_plugins, 'public'),
     upstreamRequestId: identifier(row.upstream_request_id),
-    upstreamModel: identifier(other.upstream_model_name),
-    responseModel: identifier(other.response_model),
+    upstreamModel:
+      identifier(other.upstream_model_name) ?? identifier(responseModel.upstream_model),
+    responseModel: identifier(responseModel.returned_model) ?? identifier(other.response_model),
     errorCode: identifier(other.error_code ?? other.upstream_error_code),
     errorType: identifier(other.error_type ?? other.upstream_error_type),
     statusCode: count(other.status_code) ?? undefined,

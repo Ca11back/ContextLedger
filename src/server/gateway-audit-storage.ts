@@ -27,7 +27,9 @@ export interface AuditState {
   gaps: AuditGap[];
   anchor: number | null;
   continuousThrough: number | null;
+  expiredGap?: GatewayWindow;
   scheduledTo: number | null;
+  scheduledThrough?: number;
   observedConsumptionAt: number | null;
   candidatesClippedUntil: number;
   retryAt?: number;
@@ -52,6 +54,14 @@ interface CoverageRow {
   to_sec: number;
   observed_at: number;
   types: number;
+}
+
+function extendScanThrough(windows: GatewayWindow[], through: number) {
+  for (const window of windows) {
+    if (window.from > through) break;
+    through = Math.max(through, window.to);
+  }
+  return through;
 }
 
 interface CandidateRow {
@@ -236,6 +246,40 @@ export class AuditStorage {
     return windows;
   }
 
+  advanceCoverage(state: AuditState, now: number) {
+    const coverage = this.coverage(now);
+    const frontier = state.continuousThrough ?? state.anchor;
+    if (frontier !== null) {
+      const joined = coverage.find(
+        (item) => item.types.length === 2 && item.from <= frontier && frontier < item.to,
+      );
+      if (joined) state.continuousThrough = joined.to;
+    }
+    if (state.scheduledThrough !== undefined)
+      state.scheduledThrough = extendScanThrough(coverage, state.scheduledThrough);
+  }
+
+  restoreScheduleCoverage(state: AuditState, floor: number, now: number) {
+    if (state.scheduledThrough !== undefined) return state.scheduledThrough;
+
+    const coverage = this.coverage(now);
+    let through = extendScanThrough(coverage, state.continuousThrough ?? state.anchor ?? floor);
+    const scheduledTo = state.scheduledTo ?? floor;
+    // Legacy state tracked both types only. Retained error-only slices can
+    // establish an unbroken current scan independently of that old frontier.
+    if (
+      through < floor &&
+      scheduledTo > floor &&
+      !state.gaps.some((gap) => gap.from < floor && gap.to > through) &&
+      coverage.some((item) => item.types.length === 1 && item.from < scheduledTo && item.to > floor)
+    ) {
+      const retainedThrough = extendScanThrough(coverage, floor);
+      if (retainedThrough >= scheduledTo) through = retainedThrough;
+    }
+    state.scheduledThrough = through;
+    return through;
+  }
+
   commit(
     window: GatewayWindow,
     state: AuditState,
@@ -280,10 +324,11 @@ export class AuditStorage {
         const clipped = incoming.length > this.maxCandidates;
         incoming.length = Math.min(incoming.length, this.maxCandidates);
         const affectedCandidates = this.db
-          .query<{ count: number }, [string, number, number]>(
-            'SELECT count(*) AS count FROM gateway_audit_candidates WHERE source=? AND created_at>=? AND created_at<?',
-          )
-          .get(source, window.from, window.to)!.count;
+          .query<{ count: number }, [string, number, number, number]>(`
+            SELECT count(*) AS count FROM gateway_audit_candidates
+            WHERE source=? AND created_at>=? AND created_at<? AND (?=3 OR type=5)
+          `)
+          .get(source, window.from, window.to, types)!.count;
         this.ledger.checkAdmission(
           32_768 +
             1024 * affectedCandidates +
@@ -291,9 +336,10 @@ export class AuditStorage {
         );
         this.db
           .query(`
-        DELETE FROM gateway_audit_candidates WHERE source=? AND created_at>=? AND created_at<?
+        DELETE FROM gateway_audit_candidates
+        WHERE source=? AND created_at>=? AND created_at<? AND (?=3 OR type=5)
       `)
-          .run(source, window.from, window.to);
+          .run(source, window.from, window.to, types);
         const insert = this.db.query(
           'INSERT INTO gateway_audit_candidates VALUES(?,?,?,?,?,?,?,?,?)',
         );
@@ -364,13 +410,7 @@ export class AuditStorage {
           window.from < state.continuousThrough
         )
           state.continuousThrough = state.anchor < window.from ? window.from : null;
-        const frontier = state.continuousThrough ?? state.anchor;
-        if (frontier !== null) {
-          const joined = this.coverage(now).find(
-            (item) => item.types.length === 2 && item.from <= frontier && frontier < item.to,
-          );
-          if (joined) state.continuousThrough = joined.to;
-        }
+        this.advanceCoverage(state, now);
         this.db
           .query(`
           DELETE FROM gateway_audit_coverage WHERE (source,from_sec) IN (

@@ -96,16 +96,21 @@ export class GatewayAudit {
     const config = this.client?.config;
     const checked = config?.consumptionDisabledAt;
     const disabledAt = checked !== undefined && checked <= now ? checked : null;
+    const retryAt = state?.retryAt ?? 0;
     const result: GatewayAuditResult = {
       status: state ? state.status : 'disabled',
       issue: state?.issue,
+      ...(this.store.config.gatewayIssue && { connectionIssue: this.store.config.gatewayIssue }),
       source: this.store.config.source,
       window: state?.window ?? null,
       checkedAt: state?.checkedAt ?? null,
       scheduleEnabled: config?.auditEnabled ?? false,
       runOrigin: state?.runOrigin ?? null,
       coverage: [],
+      continuousFrom: state?.continuousThrough != null ? state.anchor : null,
       continuousThrough: state?.continuousThrough ?? null,
+      expiredGap: state?.expiredGap ?? null,
+      nextRetryAt: config?.auditEnabled && retryAt > now ? retryAt : null,
       consumption:
         disabledAt !== null
           ? 'confirmed_disabled'
@@ -176,7 +181,9 @@ export class GatewayAudit {
       to <= from ||
       (state.scheduledTo !== null &&
         to <= state.scheduledTo &&
-        !state.gaps.some((gap) => gap.retryAt <= now && gap.expiresAt > now && gap.from < to))
+        !state.gaps.some(
+          (gap) => gap.retryAt <= now && gap.expiresAt > now && gap.from < to && gap.to > floor,
+        ))
     )
       return;
     return this.run({ from, to }, 'scheduled');
@@ -205,18 +212,35 @@ export class GatewayAudit {
     }
     this.running = true;
     try {
-      const retained = state.gaps.filter((gap) => gap.expiresAt > now);
-      const gaps = addWindow(retained, window, now);
-      if (!gaps) return { ...this.view(), status: 'partial', issue: 'limit', truncated: true };
-      state.gaps = gaps;
+      let retained = state.gaps.filter((gap) => gap.expiresAt > now);
       state.anchor ??= window.from;
       if (origin === 'scheduled') {
-        if (state.scheduledTo === null && state.anchor !== window.from) {
-          state.anchor = window.from;
-          state.continuousThrough = null;
+        const floor = Math.max(1, window.to - auditRetentionMs / 1000);
+        retained = removeGap(retained, { from: 1, to: floor });
+        if (state.scheduledTo === null) {
+          state.scheduledThrough = window.from;
+          if (state.anchor !== window.from) {
+            state.anchor = window.from;
+            state.continuousThrough = null;
+          }
+        } else {
+          const frontier = storage.restoreScheduleCoverage(state, floor, now);
+          if (frontier < floor) {
+            // Start a new proof at the catch-up floor and retain the break in the old one.
+            const from = state.expiredGap?.to === frontier ? state.expiredGap.from : frontier;
+            state.expiredGap = { from, to: floor };
+            state.scheduledThrough = floor;
+            state.anchor = floor;
+            state.continuousThrough = null;
+            storage.advanceCoverage(state, now);
+            window = { ...window, from: Math.min(window.from, state.scheduledThrough) };
+          }
         }
         state.scheduledTo = Math.max(state.scheduledTo ?? 0, window.to);
       }
+      const gaps = addWindow(retained, window, now);
+      if (!gaps) return { ...this.view(), status: 'partial', issue: 'limit', truncated: true };
+      state.gaps = gaps;
       const range =
         origin === 'scheduled'
           ? {
@@ -236,8 +260,7 @@ export class GatewayAudit {
       const disabledAt = client.config.consumptionDisabledAt;
       const disabledFrom =
         disabledAt !== undefined && disabledAt <= now ? windowSeconds(disabledAt) : null;
-      while (calls + 2 <= this.limits.exports && budget.rows > 0 && budget.bytes > 0) {
-        signal.throwIfAborted();
+      while (budget.rows > 0 && budget.bytes > 0) {
         const next = state.gaps.find((gap) => overlaps(gap, range) && dueGap(gap));
         if (!next) break;
         const from = Math.max(next.from, range.from);
@@ -251,20 +274,27 @@ export class GatewayAudit {
           ),
         };
         const types = disabledFrom !== null && from >= disabledFrom ? 2 : 3;
+        if (calls + (types === 3 ? 2 : 1) > this.limits.exports) break;
         const hadFullBudget =
           budget.rows === this.limits.rows && budget.bytes === this.limits.bytes;
         try {
-          calls++;
-          const consumption = await client.export(slice, 2, budget, signal);
-          if (consumption.rowCount) state.observedConsumptionAt = now;
+          signal.throwIfAborted();
+          const events = [];
+          if (types === 3) {
+            calls++;
+            const consumption = await client.export(slice, 2, budget, signal);
+            if (consumption.rowCount) state.observedConsumptionAt = now;
+            events.push(...consumption.events);
+          }
           calls++;
           const errors = await client.export(slice, 5, budget, signal);
           signal.throwIfAborted();
+          events.push(...errors.events);
           const updated = {
             ...state,
             gaps: removeGap(state.gaps, slice),
           };
-          storage.commit(slice, updated, consumption.events.concat(errors.events), now, types);
+          storage.commit(slice, updated, events, now, types);
           Object.assign(state, updated);
         } catch (error) {
           if (error instanceof LedgerError) throw error;
@@ -298,9 +328,12 @@ export class GatewayAudit {
       }
       const remaining = state.gaps.some((gap) => overlaps(gap, range));
       if (state.issue && state.issue !== 'limit') {
-        state.failures = (state.failures ?? 0) + 1;
-        state.retryAt =
-          now + Math.min(failureMaxDelayMs, 60_000 * 2 ** Math.min(8, state.failures - 1));
+        const callerCancelled = state.issue === 'timeout' && caller?.aborted && !timeout.aborted;
+        if (!callerCancelled) {
+          state.failures = (state.failures ?? 0) + 1;
+          state.retryAt =
+            now + Math.min(failureMaxDelayMs, 60_000 * 2 ** Math.min(8, state.failures - 1));
+        }
       } else {
         state.failures = 0;
         state.retryAt = undefined;
@@ -319,15 +352,7 @@ export class GatewayAudit {
     } catch (error) {
       if (error instanceof LedgerError && error.code === 'storage_pressure')
         return { ...this.view(), window: state.window, status: 'partial', issue: 'storage_budget' };
-      if (!signal.aborted) throw error;
-      state.issue = 'timeout';
-      state.status = storage
-        .coverage(now)
-        .some((covered) => overlaps(covered, state.window ?? window))
-        ? 'partial'
-        : 'timeout';
-      storage.save(state);
-      return this.view();
+      throw error;
     } finally {
       controller.abort();
       this.running = false;

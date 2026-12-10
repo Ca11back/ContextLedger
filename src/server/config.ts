@@ -1,3 +1,4 @@
+import type { GatewayConfigIssue } from '../gateway-contracts';
 import { type GatewayConfig, loadGatewayConfig } from './gateway-config';
 
 export interface Config {
@@ -12,6 +13,7 @@ export interface Config {
   reserveBytes: number;
   maintenanceMs: number;
   gateway?: GatewayConfig;
+  gatewayIssue?: GatewayConfigIssue;
 }
 export function databasePath(env: Record<string, string | undefined> = process.env) {
   return env.LEDGER_DATABASE ?? './data/ledger.sqlite';
@@ -39,7 +41,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     'LEDGER_RESERVE_BYTES',
     Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Math.floor(maxStorageBytes / 10))),
   );
-  const config = {
+  const config: Config = {
     database: databasePath(env),
     maxStorageBytes,
     maxBodyBytes,
@@ -50,7 +52,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ingestToken: required('LEDGER_INGEST_TOKEN'),
     source: required('LEDGER_SOURCE'),
     maintenanceMs: integer('LEDGER_MAINTENANCE_MS', 30_000),
-    gateway: loadGatewayConfig(env),
   };
   if (
     config.adminPassword.length < 16 ||
@@ -60,5 +61,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error('Use distinct strong administrator and ingestion credentials');
   if (reserveBytes >= maxStorageBytes / 2)
     throw new Error('Storage quota must exceed twice the reserve');
+  const gateway = loadGatewayConfig(env);
+  if (typeof gateway === 'string') config.gatewayIssue = gateway;
+  else if (gateway) config.gateway = gateway;
   return config;
 }

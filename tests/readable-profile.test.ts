@@ -262,39 +262,118 @@ test('structured encryption stripping is recursive, counts encoded value bytes, 
   expect(JSON.stringify(record)).toBe(input);
   expect(result.report.request.body.nested[2]).toEqual({});
 });
-test('wire 2 report omits outer diagnostics without narrowing captured evidence or measurement', () => {
+function envelopeFor(
+  record: object,
+  context: object = {},
+): Normalized & { version: number; context: object } {
+  return runInNewContext(`${source}\ncreateEnvelope(ctx, record, 'upload-fixture');`, {
+    ctx: { format: 'openai_responses', config: { source: 'synthetic' }, ...context },
+    record,
+    TextEncoder,
+  });
+}
+
+test('wire 2 report keeps offline metadata and replaces raw plugin diagnostics with a summary', () => {
   const record = {
     ...fixture(),
-    requestPlugins: [{ diagnostic: '中文' }],
+    requestPlugins: [
+      {
+        plugin: 'request-adjustment',
+        stage: 'ingress',
+        name: { en: 'PRIVATE_TITLE' },
+        changes: [{ op: 'add', path: 'PRIVATE_PATH', value: 'PRIVATE_VALUE_中文' }],
+        more_changes: 2,
+        headers: { set: ['PRIVATE_HEADER'] },
+        findings: [{ category: 'PRIVATE_CATEGORY', count: 2 }],
+        notice: { en: 'PRIVATE_NOTICE' },
+      },
+      { plugin: 'response-check', stage: 'reply', masked: 2 },
+      { plugin: 'audio-check', stage: 'request', unchecked: true, audio: true },
+      {
+        plugin: 'request-guard',
+        stage: 'outbound',
+        rejected: { code: 'PRIVATE_REJECTION' },
+        unchecked: true,
+      },
+    ],
     futureHostField: 'omit the outer field',
   };
   Object.assign(record.response, { contentType: 'text/event-stream', bytes: 123 });
   const before = JSON.stringify(record);
   const channel = { id: 7, type: 1 };
   const instance = { id: 'fixture-instance', name: 'Fixture' };
-  const envelope = runInNewContext(source + '\ncreateEnvelope(ctx, record, "upload-fixture");', {
-    ctx: {
-      format: 'openai_responses',
-      path: '/v1/responses',
-      attempt: 3,
-      channel,
-      instance,
-      config: { source: 'synthetic' },
-    },
-    record,
-    TextEncoder,
-  });
+  const envelope = envelopeFor(record, { path: '/v1/responses', attempt: 3, channel, instance });
   expect(envelope.version).toBe(1);
-  expect(envelope.context).toEqual({ format: 'openai_responses', channel, instance });
+  expect(envelope.context).toEqual({
+    format: 'openai_responses',
+    path: '/v1/responses',
+    channel,
+    attempt: 3,
+    instance,
+  });
   expect(envelope.report.requestPlugins).toBeUndefined();
   expect(envelope.report.futureHostField).toBeUndefined();
-  expect(envelope.report.response.contentType).toBeUndefined();
-  expect(envelope.report.response.bytes).toBeUndefined();
+  expect(envelope.report.response.contentType).toBe('text/event-stream');
+  expect(envelope.report.response.bytes).toBe(123);
   expect(envelope.report.response.body.future_final).toBe('preserved');
   expect(envelope.report.usage).toEqual(record.usage);
   expect(envelope.report.cost).toEqual(record.cost);
+  expect(envelope.capture.request_plugins).toEqual({
+    steps: [
+      { plugin: 'request-adjustment', stage: 'ingress', changes: 3 },
+      { plugin: 'response-check', stage: 'reply', masked: 2 },
+      { plugin: 'audio-check', stage: 'request', action: 'unchecked' },
+      { plugin: 'request-guard', stage: 'outbound', action: 'reject' },
+    ],
+    truncated: false,
+  });
+  expect(JSON.stringify(envelope)).not.toContain('PRIVATE_');
   expect(envelope.capture.original_report_bytes).toBe(Buffer.byteLength(before));
   expect(JSON.stringify(record)).toBe(before);
+});
+
+test('request plugin summaries respect both truncation limits and validate every retained field', () => {
+  const accepted = Array.from({ length: 13 }, (_, i) => ({
+    plugin: `plugin-${i}`,
+    stage: 'reply',
+  }));
+  const oversized = envelopeFor({ requestPlugins: accepted });
+  expect(oversized.capture.request_plugins).toEqual({
+    steps: accepted.slice(0, 12),
+    truncated: true,
+  });
+
+  const partial = envelopeFor({
+    requestPlugins: [
+      { plugin: 'sk-secret', stage: 'reply' },
+      { plugin: 'a'.repeat(65), stage: 'reply' },
+      { plugin: 'invalid', stage: 'private-path' },
+      {
+        plugin: 'numeric-check',
+        stage: 'egress',
+        action: 'reject',
+        unchecked: 'true',
+        rejected: {},
+        changes: [{}],
+        more_changes: Number.MAX_SAFE_INTEGER,
+        masked: -1,
+      },
+      { plugin: 'zero-check', stage: 'reply', more_changes: 0, masked: 0 },
+      { truncated: 4 },
+    ],
+  });
+  expect(partial.capture.request_plugins).toEqual({
+    steps: [
+      { plugin: 'numeric-check', stage: 'egress' },
+      { plugin: 'zero-check', stage: 'reply', changes: 0, masked: 0 },
+    ],
+    truncated: true,
+  });
+  expect(envelopeFor({ requestPlugins: [{ truncated: 1 }] }).capture.request_plugins).toEqual({
+    steps: [],
+    truncated: true,
+  });
+  expect(envelopeFor({ requestPlugins: null }).capture.request_plugins).toBeUndefined();
 });
 test('omitted event byte metadata counts post-strip serialized elements without commas', () => {
   const record = fixture(),

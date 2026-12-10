@@ -228,19 +228,42 @@ export function normalizeReport(ctx, record) {
     encrypted_content: { removed_fields: stripped.fields, removed_value_json_bytes: stripped.removedBytes }, response, lifecycle_residue: residue, lifecycle_omissions: omissions,
   } };
 }
+function pluginCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+// Keep the same safe projection as the public New API log, without copying its patch details.
+function summarizeRequestPlugins(entries) {
+  if (!Array.isArray(entries) || !entries.length) return undefined;
+  const limit = 12, steps = [];
+  let truncated = entries.length > limit;
+  for (const entry of entries.slice(0, limit)) {
+    if (!object(entry)) continue;
+    const { plugin, stage, rejected, unchecked, changes, more_changes, masked } = entry;
+    if ((pluginCount(entry.truncated) ?? 0) > 0) truncated = true;
+    if (typeof plugin !== 'string' || !/^(?!nap_|sk-)[a-z][a-z0-9_-]{0,63}$/i.test(plugin) ||
+      !['ingress', 'request', 'outbound', 'reply', 'egress'].includes(stage)) continue;
+    const step = { plugin, stage };
+    if (object(rejected) && Object.keys(rejected).length) step.action = 'reject';
+    else if (unchecked === true) step.action = 'unchecked';
+    const moreChanges = pluginCount(more_changes);
+    const changeCount = Array.isArray(changes) ? pluginCount(changes.length + (moreChanges ?? 0)) : moreChanges;
+    if (changeCount !== undefined) step.changes = changeCount;
+    const maskedCount = pluginCount(masked);
+    if (maskedCount !== undefined) step.masked = maskedCount;
+    steps.push(step);
+  }
+  return steps.length || truncated ? { steps, truncated } : undefined;
+}
 export function createEnvelope(ctx, record, uploadId) {
   const context = {};
-  for (const key of ['format', 'model', 'upstreamModel', 'group', 'channel', 'instance']) if (ctx[key] !== undefined) context[key] = ctx[key];
+  for (const key of ['format', 'path', 'model', 'upstreamModel', 'group', 'channel', 'attempt', 'instance']) if (ctx[key] !== undefined) context[key] = ctx[key];
   const normalized = normalizeReport(ctx, record);
+  const requestPlugins = summarizeRequestPlugins(record.requestPlugins);
+  if (requestPlugins) normalized.capture.request_plugins = requestPlugins;
   const fields = ['requestId', 'user', 'token', 'startedAt', 'durationMs', 'firstResponseMs',
     'request', 'response', 'usage', 'cost', 'error', 'task'];
   for (const key of Object.keys(normalized.report)) {
     if (!fields.includes(key)) delete normalized.report[key];
-  }
-  const response = normalized.report.response;
-  if (object(response)) {
-    delete response.contentType;
-    delete response.bytes;
   }
   return { version: 1, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
 }

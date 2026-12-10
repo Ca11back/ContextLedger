@@ -1,7 +1,13 @@
 import { expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { GatewayAuditPanel } from '../src/components/GatewayAuditPanel';
-import { GatewayEvent, GatewayLogDetails } from '../src/components/GatewayLogDetails';
+import {
+  ArchivedGatewayFacts,
+  GatewayEvent,
+  GatewayLogDetails,
+} from '../src/components/GatewayLogDetails';
+import type { GatewayArchivedDiagnostics } from '../src/gateway-contracts';
+import { archivedGatewayDiagnostics } from '../src/server/gateway-archive';
 
 test('closed gateway disclosures render without mounting their query consumers', () => {
   // A mounted query consumer would require a QueryClientProvider, even during SSR.
@@ -63,4 +69,44 @@ test('gateway log shows the bounded plugin summary and protocol path', () => {
   expect(markup).toContain('<dt>请求路径</dt><dd>/v1/responses</dd>');
   expect(markup).toContain('fixture · 发往上游 · 继续 · 2 项操作');
   expect(markup).toContain('仅显示部分插件处理步骤');
+});
+
+test('archived gateway facts keep useful local diagnostics and omit sensitive plugin values', () => {
+  const context = { path: '/v1/responses', attempt: 0 };
+  const response = { contentType: 'text/event-stream; boundary=private', bytes: 0 };
+  const legacy = archivedGatewayDiagnostics({
+    context,
+    report: {
+      response,
+      requestPlugins: [{ plugin: 'fixture', stage: 'outbound', changes: [{ value: 'private' }] }],
+    },
+  });
+  const current = archivedGatewayDiagnostics({
+    context,
+    capture: {
+      request_plugins: {
+        steps: [{ plugin: 'fixture', stage: 'outbound', changes: 1, value: 'private' }],
+        truncated: false,
+      },
+    },
+    report: { response },
+  });
+  const expected: GatewayArchivedDiagnostics = {
+    requestPath: '/v1/responses',
+    attempt: 0,
+    responseContentType: 'text/event-stream',
+    responseBytes: 0,
+    requestPlugins: {
+      steps: [{ plugin: 'fixture', stage: 'outbound', changes: 1 }],
+      truncated: false,
+    },
+  };
+  expect(legacy).toEqual(expected);
+  expect(current).toEqual(expected);
+  if (!current) throw new Error('Missing archived gateway facts');
+  const markup = renderToStaticMarkup(<ArchivedGatewayFacts archive={current} />);
+  expect(markup).toContain('归档诊断');
+  expect(markup).toContain('<dt>尝试编号</dt><dd>0</dd>');
+  expect(markup).toContain('fixture · 发往上游 · 1 处修改');
+  expect(markup).not.toContain('private');
 });

@@ -4,6 +4,7 @@ import { LedgerError } from './errors';
 import type { Ledger } from './storage';
 
 export const CONTENT_BUDGET = API_RESPONSE_MAX_BYTES - 2048;
+export const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
 export type TextPosition = [
   recordId: number,
   side: 'input' | 'output',

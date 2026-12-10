@@ -15,7 +15,15 @@ const state = globalThis as typeof globalThis & {
   contextLedgerGatewayTimer?: ReturnType<typeof setInterval>;
 };
 export function ledger() {
-  state.contextLedger ??= new Ledger(loadConfig());
+  if (!state.contextLedger) {
+    const config = loadConfig();
+    state.contextLedger = new Ledger(config);
+    if (config.gatewayIssue) {
+      console.warn(
+        JSON.stringify({ event: 'gateway_connection_disabled', code: config.gatewayIssue }),
+      );
+    }
+  }
   return state.contextLedger;
 }
 export function transport() {

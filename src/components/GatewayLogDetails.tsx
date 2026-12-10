@@ -1,8 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useState } from 'react';
-import { charge, dateTime, duration, tokens } from '../client/format';
+import { charge, dateTime, duration, gatewayConfigMessages, tokens } from '../client/format';
 import { readJson } from '../client/queries';
 import type {
+  GatewayArchivedDiagnostics,
   GatewayLogDiagnostic,
   GatewayLogEvent,
   GatewayLogResult,
@@ -20,7 +21,7 @@ const scopeLabels = {
 const statusLabels = {
   ok: '已找到网关日志。',
   empty: 'New API 当前可见日志中没有匹配项。日志可能已过期或未记录。',
-  disabled: '尚未配置 New API 日志连接，网关诊断不可用。',
+  disabled: '尚未配置 New API 日志连接。',
   missing_request_id: '归档没有网关请求编号，无法查询日志。',
   identity_unverified: '无法核实网关日志与归档的用户或 Key 身份。',
   forbidden: 'New API 拒绝读取日志，请检查日志读取权限。',
@@ -100,6 +101,43 @@ function PluginDiagnostics({ summary }: { summary: GatewayLogDiagnostic['request
       )}
       {summary.truncated && <p className="muted">仅显示部分插件处理步骤。</p>}
     </>
+  );
+}
+
+export function ArchivedGatewayFacts({ archive }: { archive: GatewayArchivedDiagnostics }) {
+  const facts = [
+    ['请求路径', archive.requestPath],
+    ['尝试编号', archive.attempt],
+    ['响应类型', archive.responseContentType],
+    [
+      '原始响应大小',
+      archive.responseBytes === undefined
+        ? undefined
+        : `${archive.responseBytes.toLocaleString()} B`,
+    ],
+  ] as const;
+  return (
+    <div className="gateway-event">
+      <p className="muted">归档诊断</p>
+      <dl className="turn-meta">
+        {facts.map(([label, value]) =>
+          value === undefined ? null : (
+            <Fragment key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </Fragment>
+          ),
+        )}
+        {archive.requestPlugins && (
+          <>
+            <dt>插件处理</dt>
+            <dd>
+              <PluginDiagnostics summary={archive.requestPlugins} />
+            </dd>
+          </>
+        )}
+      </dl>
+    </div>
   );
 }
 
@@ -203,7 +241,11 @@ function GatewayLogContent({ recordId }: { recordId: number }) {
       </p>
       <div className="gateway-event-heading">
         <p role="status">
-          {query.isFetching ? '正在查询网关日志…' : statusLabels[result.status]}
+          {query.isFetching
+            ? '正在查询网关日志…'
+            : result.connectionIssue
+              ? gatewayConfigMessages[result.connectionIssue]
+              : statusLabels[result.status]}
           {result.status === 'partial' &&
             result.issue &&
             (result.issue === 'limit' ? ' 已达到查询上限。' : ` ${statusLabels[result.issue]}`)}
@@ -231,6 +273,7 @@ function GatewayLogContent({ recordId }: { recordId: number }) {
           ))}
         </ul>
       )}
+      {result.archived && <ArchivedGatewayFacts archive={result.archived} />}
     </div>
   );
 }

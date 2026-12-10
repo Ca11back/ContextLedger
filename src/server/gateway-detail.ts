@@ -1,6 +1,7 @@
 import { object } from '../contracts';
 import type { GatewayLogResult, GatewayScope } from '../gateway-contracts';
 import { LedgerError } from './errors';
+import { archivedGatewayDiagnostics } from './gateway-archive';
 import {
   boundedNumber,
   comparableEvent,
@@ -10,7 +11,7 @@ import {
   gatewayRequestId,
   verifiedEvent,
 } from './gateway-client';
-import { bytes, CONTENT_BUDGET } from './read-api';
+import { bytes, CONTENT_BUDGET, MAX_DOCUMENT_BYTES } from './read-api';
 import type { Ledger } from './storage';
 
 const detailPageSize = 50;
@@ -28,6 +29,7 @@ interface Archive {
   completeness: string;
   truncated: number;
   charge_quota: number | null;
+  body_length: number;
 }
 
 interface Pending {
@@ -55,10 +57,34 @@ export class GatewayDetail {
   async lookup(id: number, signal: AbortSignal): Promise<GatewayLogResult> {
     const archive = this.store.db
       .query<Archive, [number]>(
-        'SELECT source,host_request_id,user_id,token_id,protocol,completeness,truncated,charge_quota FROM requests WHERE id=?',
+        'SELECT source,host_request_id,user_id,token_id,protocol,completeness,truncated,charge_quota,body_length FROM requests WHERE id=?',
       )
       .get(id);
     if (!archive) throw new LedgerError(404, 'record_not_found');
+    const client = archive.source === this.store.config.source ? this.client : undefined;
+    if (client && !signal.aborted) {
+      const cached = this.cache.get(id);
+      if (cached && cached.expires > this.now()) return cached.result;
+      this.cache.delete(id);
+    }
+
+    let envelope: unknown;
+    let requestId = gatewayRequestId(archive.host_request_id);
+    // The archive metadata truncates 512 UTF-16 units. Verify the original for
+    // the edge value so it cannot be mistaken for a different full upstream ID.
+    if (client && archive.host_request_id.length === 512) {
+      envelope = this.restoreEnvelope(id);
+      requestId = gatewayRequestId(object(object(envelope).report).requestId);
+    } else if (!signal.aborted && archive.body_length <= MAX_DOCUMENT_BYTES) {
+      try {
+        envelope = this.restoreEnvelope(id);
+      } catch {
+        // The archived diagnostics are optional for this lookup.
+      }
+    }
+    const archived =
+      archive.body_length <= MAX_DOCUMENT_BYTES ? archivedGatewayDiagnostics(envelope) : undefined;
+    const connectionIssue = this.store.config.gatewayIssue;
     const base: GatewayLogResult = {
       status: 'disabled',
       source: archive.source,
@@ -66,31 +92,22 @@ export class GatewayDetail {
       scope: scopeFor(archive.protocol),
       events: [],
       difference: null,
+      ...(archived && { archived }),
+      ...(connectionIssue && { connectionIssue }),
     };
-    if (!this.client || archive.source !== this.store.config.source) return base;
-    let requestId = gatewayRequestId(archive.host_request_id);
-    // The archive metadata truncates 512 UTF-16 units. Verify the original for
-    // the edge value so it cannot be mistaken for a different full upstream ID.
-    if (archive.host_request_id.length === 512) {
-      const envelope = object(JSON.parse(Buffer.from(this.store.restore(id)).toString('utf8')));
-      requestId = gatewayRequestId(object(envelope.report).requestId);
-    }
+    if (!client) return base;
     if (requestId === null) return { ...base, status: 'missing_request_id' };
     const userId = gatewayId(archive.user_id);
     const tokenId = gatewayId(archive.token_id);
     if (userId === null || tokenId === null) return { ...base, status: 'identity_unverified' };
     if (signal.aborted) return { ...base, status: 'timeout' };
 
-    const cached = this.cache.get(id);
-    if (cached && cached.expires > this.now()) return cached.result;
-    this.cache.delete(id);
-
     let pending = this.pending.get(id);
     if (!pending || pending.controller.signal.aborted) {
       if (this.pending.size >= maxConcurrent) return { ...base, status: 'busy' };
       const controller = new AbortController();
       const upstream = AbortSignal.any([controller.signal, AbortSignal.timeout(detailTimeoutMs)]);
-      const promise = this.query(this.client, base, archive, requestId, userId, tokenId, upstream)
+      const promise = this.query(client, base, archive, requestId, userId, tokenId, upstream)
         .then((result) => {
           if (!controller.signal.aborted && (result.status === 'ok' || result.status === 'empty')) {
             if (this.cache.size >= maxCacheKeys) {
@@ -123,6 +140,10 @@ export class GatewayDetail {
       signal.removeEventListener('abort', onAbort);
       if (--pending.callers === 0) pending.controller.abort();
     }
+  }
+
+  private restoreEnvelope(id: number): unknown {
+    return JSON.parse(Buffer.from(this.store.restore(id)).toString('utf8'));
   }
 
   private async query(

@@ -5,7 +5,7 @@ translations:
 ---
 # ContextLedger
 
-Version 0.3.5 keeps the same wire protocol and omits routine gateway diagnostic fields. When configured, ContextLedger can read those details from the gateway logs.
+Version 0.3.5 uses wire 2 and stores a compact request-plugin summary with the archive. ContextLedger can also read diagnostic details from the gateway logs when configured.
 
 new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of eligible finished requests and replies to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
 
@@ -61,6 +61,7 @@ The plugin trims each record so that people can read it:
 - Random padding in Responses stream deltas is removed before upload, including when the stream events are kept.
 - For streamed replies, only the final reply is kept when it provably contains everything the stream fragments said.
 - Images are never sent. new-api already replaces them with placeholders like `[media:N]`.
+- The archive keeps the request path, final attempt number, response content type and byte count. The request-plugin summary contains up to 12 entries with plugin keys, stages, rejection or unchecked status, and counts of changes and masked spans when available. It marks truncated summaries and omits patch paths, values, and plugin messages.
 
 It never sends the plugin configuration or request headers.
 

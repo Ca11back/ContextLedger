@@ -12,4 +12,5 @@ translations:
 
 ### Changed
 
-- Keep request and response evidence, usage, and charges. Omit duplicate gateway diagnostics and optional transport metadata while continuing to use wire 2.
+- Archive up to 12 request-plugin summary entries for offline diagnosis, with plugin keys, stages, rejection or unchecked status, and available counts. Omit raw plugin diagnostics and unrecognized report wrapper fields.
+- Keep the request path, final attempt number, response content type and byte count alongside request and response evidence, usage and charges. Continue to use wire 2.

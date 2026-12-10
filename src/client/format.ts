@@ -1,4 +1,18 @@
 import { type ArchivedCost, safeArchivedAmount } from '../archived-cost-contracts';
+import type { GatewayConfigIssue } from '../gateway-contracts';
+
+export const gatewayConfigMessages = {
+  missing_url: '缺少 New API 地址。',
+  missing_pat: '缺少 New API 只读令牌。',
+  invalid_url: 'New API 地址格式有误。',
+  insecure_url: '外部 New API 地址需要使用 HTTPS。',
+  invalid_pat: 'New API 只读令牌格式有误。',
+  invalid_audit_enabled: '自动对账开关配置有误。',
+  invalid_audit_hours: '自动对账时间段配置有误。',
+  invalid_audit_time_zone: '自动对账时区配置有误。',
+  invalid_consumption_disabled_at: '消费日志关闭时间配置有误。',
+  audit_requires_connection: '自动对账需要先配置 New API 连接。',
+} satisfies Record<GatewayConfigIssue, string>;
 
 export function bytes(n: number) {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
