@@ -48,10 +48,6 @@ export interface GatewayLogDiagnostic {
 }
 
 export interface GatewayArchivedDiagnostics {
-  requestPath?: string;
-  attempt?: number;
-  responseContentType?: string;
-  responseBytes?: number;
   requestPlugins?: GatewayLogDiagnostic['requestPlugins'];
 }
 
@@ -94,11 +90,7 @@ export interface GatewayWindow {
 }
 
 export type GatewayAuditReason =
-  | 'unknown_path'
-  | 'unknown_scope'
-  | 'unverified_identity'
-  | 'zero_output'
-  | 'error_log';
+  'unknown_path' | 'unknown_scope' | 'unverified_identity' | 'zero_output' | 'error_log';
 
 export interface GatewayAuditCandidate {
   requestId: string;

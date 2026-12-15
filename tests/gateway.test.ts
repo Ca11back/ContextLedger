@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Envelope, object } from '../src/contracts';
+import type { Envelope } from '../src/contracts';
 import type { GatewayAuditResult, GatewayLogResult, GatewayWindow } from '../src/gateway-contracts';
 import { type Config, loadConfig } from '../src/server/config';
 import { auditIntervalMs, GatewayAudit } from '../src/server/gateway-audit';
@@ -11,6 +11,7 @@ import { type GatewayConfig, loadGatewayConfig } from '../src/server/gateway-con
 import { GatewayDetail } from '../src/server/gateway-detail';
 import { gatewayAuditHttp, gatewayLogHttp } from '../src/server/gateway-http';
 import { ingestHttp } from '../src/server/http';
+import { SCHEMA_VERSION } from '../src/server/linking';
 import { Ledger } from '../src/server/storage';
 import { Transport } from '../src/server/transport';
 import { literalManifest, transfer } from './transfer-helpers';
@@ -59,7 +60,7 @@ function envelope(
   tokenId: number | null = 22,
 ): Envelope {
   return {
-    version: 1,
+    version: 2,
     source: config.source,
     upload_id: crypto.randomUUID(),
     context: { format, model: 'fixture-model' },
@@ -258,9 +259,6 @@ test('an optional gateway misconfiguration keeps wire ingestion and local diagno
     const store = new Ledger(loaded);
     stores.add(store);
     const value = envelope('optional-gateway-offline');
-    value.context.path = '/v1/responses';
-    value.context.attempt = 2;
-    value.report.response = { ...object(value.report.response), bytes: 0 };
     value.capture = {
       request_plugins: {
         steps: [
@@ -306,9 +304,6 @@ test('an optional gateway misconfiguration keeps wire ingestion and local diagno
       checkedAt: null,
       events: [],
       archived: {
-        requestPath: '/v1/responses',
-        attempt: 2,
-        responseBytes: 0,
         requestPlugins: {
           steps: [{ plugin: 'fixture', stage: 'request', action: 'reject', changes: 1 }],
           truncated: false,
@@ -464,7 +459,6 @@ test('the gateway lookup verifies request IDs at the archive metadata truncation
   const store = open();
   const exact = 'q'.repeat(512);
   const first = envelope(exact);
-  first.context.path = '/v1/responses';
   const firstId = await insert(store, first);
   const longId = await insert(store, envelope(`${exact}z`));
   const requests: string[] = [];
@@ -477,7 +471,6 @@ test('the gateway lookup verifies request IDs at the archive metadata truncation
   );
   expect(await detail.lookup(firstId, liveSignal())).toMatchObject({
     status: 'ok',
-    archived: { requestPath: '/v1/responses' },
   });
   expect((await detail.lookup(longId, liveSignal())).status).toBe('missing_request_id');
   expect(requests).toEqual([exact]);
@@ -750,7 +743,7 @@ test('saturation splits persist across restart and a saturated second leaves an 
   expect(remaining.status).toBe('partial');
   expect(remaining.coverage).toEqual([{ from: second + 1, to: second + 2, types: [2, 5] }]);
   expect(remaining.continuousThrough).toBeNull();
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 11 });
+  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
 });
 
 test('ordinary maintenance physically expires audit state with gateway access disabled', async () => {
@@ -884,7 +877,7 @@ test('a long outage persists the historical break and starts a new proof only af
   });
   expect(recovered?.gaps[0]).toMatchObject({ from: floor() + 300, reason: 'pending' });
   expect(recovered?.gaps.at(-1)).toMatchObject({ to: now / 1000 - 300, reason: 'pending' });
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 11 });
+  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
 });
 
 test('an old stalled frontier can resume from the newer coverage already in the database', async () => {

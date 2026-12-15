@@ -499,3 +499,139 @@ details[open] > .workspace-disclosure {
 .interaction-thread .interaction-count {
   margin-inline-start: 2px;
 }
+
+.metric-switch,
+.metric-switch fieldset {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.metric-switch fieldset {
+  padding: 2px;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+}
+.metric-switch button,
+.metric-switch select {
+  padding: 4px 9px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  border-radius: 5px;
+}
+.metric-switch button[aria-pressed="true"] {
+  background: var(--sheet);
+  color: var(--lineage-ink);
+  box-shadow: 0 1px 3px #191f3526;
+}
+.metric-switch button:hover {
+  color: var(--ink);
+}
+.metric-switch select {
+  border: 0;
+  background: var(--sheet);
+}
+[data-metric]:not([data-metric="requests"]) .activity-months {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 372px), 1fr));
+}
+[data-metric]:not([data-metric="requests"]) .activity-weekday-table {
+  table-layout: fixed;
+  min-inline-size: 42rem;
+}
+[data-metric]:not([data-metric="requests"]) .activity-weekday-table th:first-child {
+  inline-size: 42px;
+}
+[data-metric]:not([data-metric="requests"]) .activity-weekday-table th:last-child {
+  inline-size: 78px;
+}
+[data-metric]:not([data-metric="requests"]) .activity-weekday-table td {
+  font-size: 10px;
+  padding-inline: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-metric] [data-heat="unknown"] {
+  --activity-heat: var(--paper);
+  color: var(--muted);
+}
+/* Keep all 24 hours in view. Long amounts have their own vertical label. */
+[data-metric]:not([data-metric="requests"]) .activity-hour-plot {
+  container-type: inline-size;
+}
+[data-metric]:not([data-metric="requests"]) .activity-hour-bar > span {
+  font-size: clamp(8px, 32cqi, 10px);
+}
+[data-metric]:not([data-metric="requests"]) .activity-hour-bar > span[data-long] {
+  writing-mode: vertical-rl;
+  transform: translateX(-50%) rotate(180deg);
+  max-block-size: 100%;
+  max-inline-size: 60px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-metric]:not([data-metric="requests"])
+  :is(.activity-hours, .overview-hours):has([data-long])
+  .activity-hour-plot {
+  block-size: 130px;
+  padding-block-start: 62px;
+}
+.activity-content .activity-day-detail {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.conversation-index-row .latest-prompt {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  margin-block-start: 2px;
+}
+
+.search-mode {
+  color: var(--lineage-ink);
+  border: 0;
+  border-inline-end: 1px solid var(--rule);
+  padding-inline-end: 5px;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.search-panel {
+  max-block-size: min(60vh, 560px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.body-results ul {
+  margin-block: 5px;
+}
+.body-hit {
+  display: grid;
+  gap: 3px;
+  padding-block: 9px;
+  line-height: 1.55;
+  white-space: normal;
+}
+.body-results li + li {
+  border-block-start: 1px solid var(--rule);
+}
+.body-hit mark,
+.matched-message mark {
+  background: #ffe3a2;
+  color: #38290f;
+  padding-inline: 1px;
+  border-radius: 2px;
+}
+.matched-message p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.interaction-cost {
+  margin-inline-start: auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

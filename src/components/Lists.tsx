@@ -200,7 +200,19 @@ export function ConversationList({
   const navigate = useNavigate({ from: '/' });
   const rows = query.data?.rows ?? [];
   const filtered = hasFilters(search);
-  const target = (id: number) => openAt(search, id);
+  const scoped =
+    search.from !== undefined ||
+    search.to !== undefined ||
+    !!(search.model || search.user || search.token);
+  const target = (id: number) => {
+    const match = scoped ? rows.find((row) => row.id === id)?.match : undefined;
+    if (match?.searchRecordId)
+      return validateAppSearch({ tab: 'requests', r: match.searchRecordId });
+    return {
+      ...openAt(search, id, match?.turnIndex),
+      focus: match ? ('interaction' as const) : undefined,
+    };
+  };
   const open = (id: number) => go(target(id));
   const latest = page.cursor === undefined && query.isSuccess ? rows[0]?.id : undefined;
   const openLatest = canOpenLatest(search);
@@ -241,9 +253,12 @@ export function ConversationList({
       ) : (
         <ul className="rows conversation-index-rows">
           {rows.map((row, index) => {
-            const day = calendarDate(row.lastAt);
+            const at = row.match?.at ?? row.lastAt;
+            const day = calendarDate(at);
+            const preview = row.match?.preview?.trim();
             const showDay =
-              search.sort === undefined && calendarDate(rows[index - 1]?.lastAt) !== day;
+              search.sort === undefined &&
+              calendarDate(rows[index - 1]?.match?.at ?? rows[index - 1]?.lastAt) !== day;
             const title = row.title || '（无标题）';
             const user = row.user || '未知用户';
             const token = row.token || '未知 Key';
@@ -251,9 +266,7 @@ export function ConversationList({
               <li key={row.id}>
                 {showDay && (
                   <h3 className="conversation-index-date">
-                    <time dateTime={day}>
-                      {day === today ? '今天' : listDate.format(row.lastAt)}
-                    </time>
+                    <time dateTime={day}>{day === today ? '今天' : listDate.format(at)}</time>
                   </h3>
                 )}
                 <Link
@@ -276,14 +289,31 @@ export function ConversationList({
                   </span>
                   <time
                     className="conversation-index-time"
-                    dateTime={new Date(row.lastAt).toISOString()}
-                    title={dateTime(row.lastAt)}
+                    dateTime={new Date(at).toISOString()}
+                    title={
+                      (row.match?.timeSource === 'received' ? '收录时间 ' : '请求开始 ') +
+                      dateTime(at)
+                    }
                   >
-                    {search.sort ? when(row.lastAt, now) : listClock.format(row.lastAt)}
+                    {search.sort ? when(at, now) : listClock.format(at)}
                   </time>
+                  {preview && preview !== title.trim() && (
+                    <span className="latest-prompt" title={preview}>
+                      <span className="sr-only">最近提问：</span>
+                      {preview}
+                    </span>
+                  )}
                   <span className="row-meta">
-                    <span className="cost" title="整段已归档会话的网关计费">
-                      {archivedCostLabel(row.archivedCost)}
+                    <span
+                      className="cost"
+                      title={
+                        scoped && row.match
+                          ? '整段费用：' + archivedCostLabel(row.archivedCost)
+                          : '整段已归档会话的网关计费'
+                      }
+                    >
+                      {scoped && row.match ? '范围费用 ' : ''}
+                      {archivedCostLabel(scoped && row.match ? row.match.cost : row.archivedCost)}
                     </span>
                     {row.subagentOf && (
                       <span className="tag lineage">
@@ -383,7 +413,10 @@ export function RequestList({
                   </span>
                 )}
                 <span className="row-meta">
-                  <span>{when(row.receivedAt)}</span>
+                  <span>
+                    {when(row.auditAt ?? row.receivedAt)}
+                    {row.timeSource === 'received' ? ' · 收录' : ''}
+                  </span>
                   <span>{row.user || '未知用户'}</span>
                   <span>{row.model || '未知模型'}</span>
                   <span

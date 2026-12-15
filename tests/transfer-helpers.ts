@@ -29,7 +29,7 @@ export function literalManifest(
   id = JSON.parse(body).upload_id,
 ) {
   return {
-    wire_version: 2,
+    wire_version: 3,
     op: 'manifest',
     source,
     upload_id: id,
@@ -42,7 +42,7 @@ export function literalManifest(
 }
 export function objectBody(t: Transfer, indices: number[]) {
   return JSON.stringify({
-    wire_version: 2,
+    wire_version: 3,
     op: 'objects',
     source: t.manifest.source,
     upload_id: t.manifest.upload_id,

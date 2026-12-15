@@ -30,7 +30,7 @@ function fixture() {
 
 function envelope(report: unknown) {
   return {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
     context: { model: 'synthetic-model' },
@@ -82,6 +82,7 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
             role: 'user',
             content: `${index} ${'中😀'.repeat(100)}`,
           })),
+          unknown: { hidden: 'must remain available' },
         },
       },
       response: {
@@ -89,9 +90,8 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
         body: { output: '<script>never execute</script>' },
         events: [{ type: 'future', unknown: true }],
       },
-      unknown: { hidden: 'must remain available' },
     }),
-  ).replace('"report":', '"duplicate":1e+03,"duplicate":-0,\n"report":');
+  ).replace('"messages":', '"duplicate":1e+03,"duplicate":-0,\n"messages":');
   expect(Buffer.byteLength(body)).toBeGreaterThan(4 * 1024 * 1024);
   const { id } = await store.ingest(Buffer.from(body));
   const root = recordView(store, id, new URLSearchParams());
@@ -99,7 +99,7 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
   expect(root.entries.find((item) => item.key === 'report')).toMatchObject({
     kind: 'object',
     preview: '',
-    count: 3,
+    count: 2,
   });
   expect(root.sections).toEqual([
     { id: 'request', label: '输入', path: ['report', 'request'] },
@@ -126,9 +126,9 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
   bounded(last);
   expect(last.entries.map((item) => item.key)).toEqual(['9995', '9996', '9997', '9998', '9999']);
   expect(last.nextOffset).toBeNull();
-  expect(recordView(store, id, query(['report', 'unknown', 'hidden'])).text).toBe(
-    'must remain available',
-  );
+  expect(
+    recordView(store, id, query(['report', 'request', 'body', 'unknown', 'hidden'])).text,
+  ).toBe('must remain available');
   expect(store.detail(id).received_json).toBe(body);
   expect(Buffer.from(store.restore(id)).toString()).toBe(body);
   expect(store.integrity().mismatches).toBe(0);
@@ -137,12 +137,14 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
 test('long escaped text pages reconstruct exactly across surrogate boundaries', async () => {
   const store = fixture();
   const text = `${'a'.repeat(8191)}😀${'\u0000\\"中😀'.repeat(10000)}<img src="https://invalid.example">`;
-  const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope({ text }))));
+  const { id } = await store.ingest(
+    Buffer.from(JSON.stringify(envelope({ request: { body: { text } } }))),
+  );
   let restored = '',
     offset = 0,
     calls = 0;
   do {
-    const view = recordView(store, id, query(['report', 'text'], offset));
+    const view = recordView(store, id, query(['report', 'request', 'body', 'text'], offset));
     bounded(view);
     expect(view.offset).toBe(offset);
     expect(view.total).toBe(text.length);
@@ -158,11 +160,13 @@ test('long escaped text pages reconstruct exactly across surrogate boundaries', 
   expect(calls).toBeGreaterThan(2);
   expect(restored).toBe(text);
   errorCode(
-    () => recordView(store, id, query(['report', 'text'], 8192)),
+    () => recordView(store, id, query(['report', 'request', 'body', 'text'], 8192)),
     400,
     'invalid_view_offset',
   );
-  expect(recordView(store, id, query(['report', 'text'], text.length))).toMatchObject({
+  expect(
+    recordView(store, id, query(['report', 'request', 'body', 'text'], text.length)),
+  ).toMatchObject({
     text: '',
     nextOffset: null,
   });
@@ -175,8 +179,10 @@ test('large escaped paths reduce pages according to serialized UTF-8 budget', as
     Array.from({ length: 25 }, (_, i) => [String(i), 'value']),
   );
   for (const key of [...path].reverse()) nested = { [key]: nested };
-  const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope(nested))));
-  const requested = ['report', ...path];
+  const { id } = await store.ingest(
+    Buffer.from(JSON.stringify(envelope({ request: { body: nested } }))),
+  );
+  const requested = ['report', 'request', 'body', ...path];
   let offset = 0;
   const seen: string[] = [];
   while (true) {
@@ -197,11 +203,13 @@ test('text chunks also shrink when escaped text and long UTF-8 paths share the r
   const text = '\u0000'.repeat(20000);
   let nested: unknown = text;
   for (const key of [...path].reverse()) nested = { [key]: nested };
-  const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope(nested))));
+  const { id } = await store.ingest(
+    Buffer.from(JSON.stringify(envelope({ request: { body: nested } }))),
+  );
   let offset = 0,
     reconstructed = '';
   while (true) {
-    const view = recordView(store, id, query(['report', ...path], offset));
+    const view = recordView(store, id, query(['report', 'request', 'body', ...path], offset));
     bounded(view);
     expect(view.text!.length).toBeLessThan(8192);
     reconstructed += view.text;
@@ -221,47 +229,55 @@ test('key and depth limits are explicit, and own prototype-named values remain i
   report[oversized] = 'not silently renamed';
   report.deep = { end: true };
   for (let i = 0; i < 31; i++) report.deep = { next: report.deep };
-  const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope(report))));
-  expect(recordView(store, id, query(['report', '__proto__', 'safe'])).node.preview).toBe('true');
-  expect(recordView(store, id, query(['report', 'constructor', 'prototype'])).text).toBe(
-    'own data',
+  const { id } = await store.ingest(
+    Buffer.from(JSON.stringify(envelope({ request: { body: report } }))),
   );
-  errorCode(() => recordView(store, id, query(['report', 'toString'])), 404, 'view_path_not_found');
+  expect(
+    recordView(store, id, query(['report', 'request', 'body', '__proto__', 'safe'])).node.preview,
+  ).toBe('true');
+  expect(
+    recordView(store, id, query(['report', 'request', 'body', 'constructor', 'prototype'])).text,
+  ).toBe('own data');
   errorCode(
-    () => recordView(store, id, query(['report', '__proto__', 'polluted'])),
+    () => recordView(store, id, query(['report', 'request', 'body', 'toString'])),
     404,
     'view_path_not_found',
   );
   errorCode(
-    () => recordView(store, id, query(['report', 'array', '00'])),
-    400,
-    'invalid_array_index',
-  );
-  errorCode(
-    () => recordView(store, id, query(['report', 'array', 'length'])),
-    400,
-    'invalid_array_index',
-  );
-  errorCode(
-    () => recordView(store, id, query(['report', 'array', '1'])),
+    () => recordView(store, id, query(['report', 'request', 'body', '__proto__', 'polluted'])),
     404,
     'view_path_not_found',
   );
-  const view = recordView(store, id, query(['report']));
+  errorCode(
+    () => recordView(store, id, query(['report', 'request', 'body', 'array', '00'])),
+    400,
+    'invalid_array_index',
+  );
+  errorCode(
+    () => recordView(store, id, query(['report', 'request', 'body', 'array', 'length'])),
+    400,
+    'invalid_array_index',
+  );
+  errorCode(
+    () => recordView(store, id, query(['report', 'request', 'body', 'array', '1'])),
+    404,
+    'view_path_not_found',
+  );
+  const view = recordView(store, id, query(['report', 'request', 'body']));
   const unavailable = view.entries.find((item) => item.unavailable === 'key_limit')!;
   expect(unavailable.path).toBeNull();
   expect(unavailable.key.length).toBeLessThanOrEqual(512);
   expect(unavailable.key.endsWith('…')).toBe(true);
-  const deepest = ['report', 'deep', ...Array<string>(30).fill('next')];
+  const deepest = ['report', 'request', 'body', 'deep', ...Array<string>(28).fill('next')];
   const boundary = recordView(store, id, query(deepest));
   bounded(boundary);
   expect(boundary.entries[0]).toMatchObject({ path: null, unavailable: 'path_limit' });
-  expect(recordView(store, id, query(['report', 'empty']))).toMatchObject({
+  expect(recordView(store, id, query(['report', 'request', 'body', 'empty']))).toMatchObject({
     entries: [],
     total: 0,
     nextOffset: null,
   });
-  expect(recordView(store, id, query(['report', 'nil']))).toMatchObject({
+  expect(recordView(store, id, query(['report', 'request', 'body', 'nil']))).toMatchObject({
     node: { kind: 'null', preview: 'null', count: 0 },
     text: null,
   });
@@ -299,9 +315,11 @@ test('invalid ids, paths and pagination fail before restoring stored content', a
 test('view HTTP authenticates independently and returns bounded private errors', async () => {
   const store = fixture();
   const { id } = await store.ingest(
-    Buffer.from(JSON.stringify(envelope({ text: '<script>alert(1)</script>' }))),
+    Buffer.from(
+      JSON.stringify(envelope({ request: { body: { text: '<script>alert(1)</script>' } } })),
+    ),
   );
-  const url = `http://local/api/records/${id}/view?path=${encodeURIComponent('["report","text"]')}`;
+  const url = `http://local/api/records/${id}/view?path=${encodeURIComponent('["report","request","body","text"]')}`;
   const request = (authorization = '') =>
     new Request(url, { headers: { Authorization: authorization } });
   const spy = spyOn(store, 'detail');
@@ -342,12 +360,18 @@ test('retained-away evidence becomes 404 after inspection without serving a cach
   const store = fixture();
   store.config.maxAgeDays = 1;
   const { id } = await store.ingest(
-    Buffer.from(JSON.stringify(envelope({ text: 'expired evidence' }))),
+    Buffer.from(JSON.stringify(envelope({ request: { body: { text: 'expired evidence' } } }))),
     {
       receivedAt: Date.now() - 3 * 86400000,
     },
   );
-  expect(recordView(store, id, query(['report', 'text'])).text).toBe('expired evidence');
+  expect(recordView(store, id, query(['report', 'request', 'body', 'text'])).text).toBe(
+    'expired evidence',
+  );
   await store.maintain();
-  errorCode(() => recordView(store, id, query(['report', 'text'])), 404, 'record_not_found');
+  errorCode(
+    () => recordView(store, id, query(['report', 'request', 'body', 'text'])),
+    404,
+    'record_not_found',
+  );
 });

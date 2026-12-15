@@ -2,7 +2,7 @@
 # 按你自己的环境修改网络名、端口和路径。
 services:
   contextledger:
-    image: ghcr.io/ca11back/contextledger:0.5   # 0.5 系列的最新修复版
+    image: local/contextledger:0.8.0   # 先按 deploy/README.md 构建
     container_name: contextledger
     restart: unless-stopped
     networks:

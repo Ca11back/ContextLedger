@@ -9,7 +9,6 @@ import type {
   Fragment,
   FragmentPage,
   LookupResult,
-  ReadingLocation,
   RequestList,
   RequestRow,
   SearchSummary,
@@ -18,11 +17,28 @@ import type {
   TurnSummary,
 } from '../conversation-contracts';
 import { TEXT_CHUNK_CHARS } from '../conversation-contracts';
-import { activityBucket, activityDays, activityRange, DAY_MS } from './activity-time';
-import { archivedCostUnit, readArchivedConversationCost } from './archived-cost';
+import {
+  type ActivityDb,
+  activityBucket,
+  activityDays,
+  activityMetric,
+  activityMetricColumns,
+  activityRange,
+  auditTimeSource,
+  DAY_MS,
+} from './activity-time';
+import {
+  archivedCostSql,
+  archivedCostUnit,
+  archivedCostView,
+  type CostTotalsRow,
+  readArchivedConversationCost,
+  safeAmountSql,
+} from './archived-cost';
 import { hash } from './codec';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
+import { identityId } from './identity';
 import {
   existingInteraction,
   type InteractionPresentation,
@@ -31,6 +47,7 @@ import {
   interactionPresentation,
   interactions,
   isProcessInputVisible,
+  retainedListPrompt,
   timelineMessageIds,
 } from './interaction-api';
 import { type Completeness, normalizeEnvelope } from './normalize';
@@ -59,6 +76,8 @@ export { boundedJson } from './read-api';
 
 type Args = (string | number | null)[];
 interface RequestDb extends RecordMeta, Statistics {
+  audit_at: number;
+  report_started_at: number | null;
   protocol: string;
   completeness: Completeness;
   input_tokens: number | null;
@@ -111,14 +130,14 @@ interface ConversationDb extends Statistics {
   token_label: string | null;
   search_count: number;
 }
-const requestColumns = `id,received_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
+const requestColumns = `id,received_at,audit_at,report_started_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
   protocol,completeness,input_tokens,output_tokens,charge_quota,cache_read_tokens,cache_write_tokens,input_total_tokens,charge_usd,conversation_id,turn_index,link_rule,parent_id,
   context_reset,evidence_count,parent_coverage,stop_reason,retry_of_turn,superseded,search_summary`;
 const scopedRequestColumns = requestColumns
   .split(',')
   .map((c) => `r.${c.trim()}`)
   .join(',');
-const conversationSelect = `SELECT c.*, t.subagent_of, t.agent_name, t.subagent_kind,
+const conversationFields = `c.*, t.subagent_of, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
   origin.primary_conversation_id AS forked_from_thread,
   CASE WHEN c.id=t.primary_conversation_id THEN (
@@ -127,10 +146,11 @@ const conversationSelect = `SELECT c.*, t.subagent_of, t.agent_name, t.subagent_
       AND branch.forked_from_conversation IS NOT c.id
   ) ELSE 0 END AS declared_branch_count,
   (SELECT user_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS user_label,
-  (SELECT token_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS token_label
-  FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key
+  (SELECT token_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS token_label`;
+const conversationFrom = `FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key
   LEFT JOIN threads origin ON origin.thread_key=t.forked_thread_key AND t.fork_conflict=0
     AND c.id=t.primary_conversation_id`;
+const conversationSelect = `SELECT ${conversationFields} ${conversationFrom}`;
 function id(value: string) {
   return integer(value, 0, 1);
 }
@@ -224,6 +244,8 @@ function turnView(row: RequestDb): TurnSummary {
     recordId: row.id,
     requestId: row.host_request_id,
     receivedAt: row.received_at,
+    auditAt: row.audit_at,
+    timeSource: auditTimeSource(row.report_started_at),
     model: row.model,
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
@@ -256,6 +278,8 @@ function requestView(store: Ledger, row: RequestDb): RequestRow {
     recordId: row.id,
     requestId: row.host_request_id,
     receivedAt: row.received_at,
+    auditAt: row.audit_at,
+    timeSource: auditTimeSource(row.report_started_at),
     source: row.source,
     user: row.user_label,
     token: row.token_label,
@@ -304,37 +328,54 @@ function statisticsView(row: Statistics) {
 function filters(params: URLSearchParams, conversation: boolean) {
   const where: string[] = [];
   const args: Args = [];
+  const conversationWhere: string[] = [];
+  const conversationArgs: Args = [];
   const scope: string[] = [];
-  for (const key of ['request', 'user', 'token', 'model', 'status', 'kind', 'from', 'to']) {
+  const columns = {
+    request: 'host_request_id',
+    source: 'source',
+    user: 'user_label',
+    userId: 'user_id',
+    token: 'token_label',
+    tokenId: 'token_id',
+    model: 'model',
+  } as const;
+  for (const key of [
+    'request',
+    'source',
+    'user',
+    'userId',
+    'token',
+    'tokenId',
+    'model',
+    'status',
+    'kind',
+    'from',
+    'to',
+  ] as const) {
     const value = params.get(key);
     if (value === null) continue;
-    if (value.length === 0 || value.length > 512) bad();
+    if (value.length > 512 || (!value && key !== 'userId' && key !== 'tokenId')) bad();
     if (key === 'request' && conversation) bad();
     scope.push(key, value);
     if (key === 'kind') {
       if (!conversation || !['main', 'subagent', 'all'].includes(value)) bad();
-      if (value !== 'all') where.push(`t.subagent_of IS ${value === 'main' ? '' : 'NOT '}NULL`);
+      if (value !== 'all')
+        conversationWhere.push(`t.subagent_of IS ${value === 'main' ? '' : 'NOT '}NULL`);
     } else if (key === 'from' || key === 'to') {
-      const number = integer(value, 0);
-      where.push(
-        `${conversation ? (key === 'from' ? 'c.last_at' : 'c.first_at') : 'r.received_at'} ${key === 'from' ? '>=' : '<='} ?`,
-      );
-      args.push(number);
+      where.push(`r.audit_at ${key === 'from' ? '>=' : '<='} ?`);
+      args.push(integer(value, 0));
     } else if (key === 'status') {
       if (value !== 'error') bad();
-      where.push(conversation ? 'c.has_error=1' : "r.completeness='error'");
+      where.push(
+        conversation ? "r.completeness='error' AND r.superseded=0" : "r.completeness='error'",
+      );
+    } else if (key === 'userId' || key === 'tokenId') {
+      if (!params.has('source') || (value && identityId(value) === null)) bad();
+      where.push(`r.${columns[key]} IS ?`);
+      args.push(value || null);
     } else {
-      const column = {
-        request: 'host_request_id',
-        user: 'user_label',
-        token: 'token_label',
-        model: 'model',
-      }[key]!;
-      if (conversation)
-        where.push(
-          `EXISTS(SELECT 1 FROM requests f WHERE f.conversation_id=c.id AND f.${column}=?)`,
-        );
-      else where.push(`r.${column}=?`);
+      where.push(`r.${columns[key]}=?`);
       args.push(value);
     }
   }
@@ -342,8 +383,8 @@ function filters(params: URLSearchParams, conversation: boolean) {
   if (title !== null) {
     if (!conversation || title.length > 512 || !title.trim()) bad();
     // Literal substring match. SQLite lower() folds ASCII and leaves other scripts as written.
-    where.push('instr(lower(c.title),lower(?))>0');
-    args.push(title.trim());
+    conversationWhere.push('instr(lower(c.title),lower(?))>0');
+    conversationArgs.push(title.trim());
     scope.push('title', hash(title.trim()));
   }
   if (
@@ -352,14 +393,40 @@ function filters(params: URLSearchParams, conversation: boolean) {
     Number(params.get('from')) > Number(params.get('to'))
   )
     bad();
-  return { where, args, scope: JSON.stringify(scope) };
+  return { where, args, conversationWhere, conversationArgs, scope: JSON.stringify(scope) };
 }
+
+interface ConversationAnchorDb {
+  matchAt: number;
+  turnIndex: number;
+  searchRecordId: number | null;
+  report_started_at: number | null;
+}
+
+interface ConversationMatchDb extends ConversationDb, ConversationAnchorDb, CostTotalsRow {}
+
+function conversationMatch(
+  row: ConversationAnchorDb,
+  cost: ArchivedCost,
+  prompt: () => string | null | undefined,
+): NonNullable<ConversationRow['match']> {
+  return {
+    at: row.matchAt,
+    turnIndex: row.turnIndex,
+    timeSource: auditTimeSource(row.report_started_at),
+    ...(row.searchRecordId === null ? {} : { searchRecordId: row.searchRecordId }),
+    preview: row.searchRecordId === null ? cap(prompt() ?? '', 180) || null : null,
+    cost,
+  };
+}
+
 export function conversations(store: Ledger, params: URLSearchParams): ConversationList {
-  const { where, args, scope: filter } = filters(params, true);
+  const { where, args, conversationWhere, conversationArgs, scope: filter } = filters(params, true);
   const sort = params.get('sort') ?? 'recent';
   if (sort !== 'recent' && sort !== 'cost') bad();
-  // Preserve the existing/default recent scope across upgrades.
-  const scope = sort === 'recent' ? `conversations:${filter}` : `conversations:cost:${filter}`;
+  const unscopedRecent = sort === 'recent' && where.length === 0;
+  const recentColumn = unscopedRecent ? 'c.last_at' : 'rollups.matchAt';
+  const scope = `conversations:audit:${sort}:${hash(filter)}`;
   const limit = integer(params.get('limit'), 50, 1, 50);
   if (params.has('cursor')) {
     const pos = decode<unknown>(store, params.get('cursor')!, scope);
@@ -367,57 +434,139 @@ export function conversations(store: Ledger, params: URLSearchParams): Conversat
       if (
         !Array.isArray(pos) ||
         pos.length !== 2 ||
-        (pos[0] !== null && (typeof pos[0] !== 'number' || !Number.isFinite(pos[0]))) ||
+        (pos[0] !== null && (typeof pos[0] !== 'number' || safeArchivedAmount(pos[0]) === null)) ||
         !Number.isSafeInteger(pos[1]) ||
         pos[1] < 1
       )
         bad('invalid_cursor');
       existingConversation(store, pos[1]);
       if (pos[0] === null) {
-        where.push('(c.charge_quota IS NULL AND c.id<?)');
-        args.push(pos[1]);
+        conversationWhere.push('(rollups.quotaTotal IS NULL AND c.id<?)');
+        conversationArgs.push(pos[1]);
       } else {
-        where.push('(c.charge_quota<? OR (c.charge_quota=? AND c.id<?) OR c.charge_quota IS NULL)');
-        args.push(pos[0], pos[0], pos[1]);
+        conversationWhere.push(
+          '(rollups.quotaTotal<? OR (rollups.quotaTotal=? AND c.id<?) OR rollups.quotaTotal IS NULL)',
+        );
+        conversationArgs.push(pos[0], pos[0], pos[1]);
       }
     } else {
       numbers(pos, 2);
       existingConversation(store, pos[1]!);
-      where.push('(c.last_at<? OR (c.last_at=? AND c.id<?))');
-      args.push(pos[0]!, pos[0]!, pos[1]!);
+      conversationWhere.push(`(${recentColumn},c.id)<(?,?)`);
+      conversationArgs.push(pos[0]!, pos[1]!);
     }
   }
+  const requestWhere = where.length ? `AND ${where.join(' AND ')}` : '';
+  const finalWhere = conversationWhere.length ? `WHERE ${conversationWhere.join(' AND ')}` : '';
+  const preview = store.db.query<{ text: string | null }, Args>(
+    `SELECT substr(coalesce(nullif(trim(json_extract(m.preview_json,'$.text')),''),
+        json_extract(m.preview_json,'$.media.label')),1,180) AS text
+     FROM requests r JOIN interaction_steps s ON s.request_id=r.id
+     JOIN interaction_groups g ON g.id=s.group_id
+     JOIN interaction_messages m ON m.request_id=r.id AND m.side='input' AND m.kind='prompt'
+     WHERE r.conversation_id=? ${requestWhere} AND ${retainedListPrompt()}
+     ORDER BY r.audit_at DESC,r.id DESC,m.message_index DESC LIMIT 1`,
+  );
+  if (unscopedRecent) {
+    const rows = store.db
+      .query<ConversationDb, Args>(
+        `${conversationSelect} ${finalWhere} ORDER BY c.last_at DESC,c.id DESC LIMIT ?`,
+      )
+      .all(...conversationArgs, limit + 1);
+    const anchor = store.db.query<ConversationAnchorDb, [number]>(
+      `SELECT audit_at AS matchAt,turn_index AS turnIndex,report_started_at,NULL AS searchRecordId
+       FROM requests WHERE conversation_id=? AND turn_index IS NOT NULL
+       ORDER BY audit_at DESC,id DESC LIMIT 1`,
+    );
+    return page(
+      store,
+      rows,
+      limit,
+      scope,
+      (row) => {
+        const result = rowView(store, row);
+        const location = anchor.get(row.id);
+        if (location) {
+          result.match = conversationMatch(
+            location,
+            result.archivedCost,
+            () => preview.get(row.id)?.text,
+          );
+        }
+        return result;
+      },
+      (row) => [row.last_at, row.id],
+    );
+  }
   const order =
-    sort === 'cost' ? 'c.charge_quota DESC NULLS LAST,c.id DESC' : 'c.last_at DESC,c.id DESC';
+    sort === 'cost'
+      ? 'rollups.quotaTotal DESC NULLS LAST,c.id DESC'
+      : 'rollups.matchAt DESC,c.id DESC';
+  const matchColumns = `rollups.matchAt,rollups.turnIndex,rollups.searchRecordId,rollups.report_started_at,
+    rollups.costCount,rollups.quotaTotal,rollups.quotaCount,rollups.usdTotal,rollups.usdCount`;
   const rows = store.db
-    .query<ConversationDb, Args>(
-      `${conversationSelect} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${order} LIMIT ?`,
+    .query<ConversationMatchDb, Args>(
+      `WITH matching AS (
+        SELECT coalesce(r.conversation_id,consumer.conversation_id) AS conversationId,
+          coalesce(r.turn_index,consumer.turn_index) AS turnIndex,
+          CASE WHEN l.search_record_id IS NOT NULL THEN r.id END AS searchRecordId,
+          r.id AS requestId,r.audit_at AS matchAt,r.report_started_at,
+          ${safeAmountSql('r.charge_quota')} AS quota,${safeAmountSql('r.charge_usd')} AS usd
+        FROM requests r
+        LEFT JOIN search_links l ON r.conversation_id IS NULL AND l.search_record_id=r.id
+        LEFT JOIN requests consumer ON consumer.id=l.consumer_record_id
+        WHERE conversationId IS NOT NULL AND turnIndex IS NOT NULL ${requestWhere}
+      ), ranked AS (
+        SELECT *,
+          ${archivedCostSql('quota', 'usd', '1', ' OVER conversation')},
+          ROW_NUMBER() OVER conversation AS position
+        FROM matching
+        WINDOW conversation AS (
+          PARTITION BY conversationId ORDER BY searchRecordId IS NOT NULL,matchAt DESC,requestId DESC
+          ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        )
+      ), rollups AS (
+        SELECT conversationId,matchAt,turnIndex,searchRecordId,report_started_at,
+          costCount,${safeAmountSql('quotaTotal')} AS quotaTotal,quotaCount,usdTotal,usdCount
+        FROM ranked WHERE position=1
+      )
+      SELECT ${conversationFields},${matchColumns} ${conversationFrom}
+      JOIN rollups ON rollups.conversationId=c.id
+      ${finalWhere}
+      ORDER BY ${order} LIMIT ?`,
     )
-    .all(...args, limit + 1);
+    .all(...args, ...conversationArgs, limit + 1);
   return page(
     store,
     rows,
     limit,
     scope,
-    (r) => rowView(store, r),
-    (r) => [sort === 'cost' ? r.charge_quota : r.last_at, r.id],
+    (row) => ({
+      ...rowView(store, row),
+      match: conversationMatch(
+        row,
+        archivedCostView(row),
+        () => preview.get(row.id, ...args)?.text,
+      ),
+    }),
+    (row) => [sort === 'cost' ? row.quotaTotal : row.matchAt, row.id],
   );
 }
 export function requests(store: Ledger, params: URLSearchParams): RequestList {
   const { where, args, scope: filter } = filters(params, false);
-  const scope = `requests:${filter}`;
+  const scope = `requests:audit:${hash(filter)}`;
   const limit = integer(params.get('limit'), 50, 1, 50);
   if (params.has('cursor')) {
     const pos = decode<unknown>(store, params.get('cursor')!, scope);
     numbers(pos, 2);
     existingRequest(store, pos[1]!);
-    where.push('(r.received_at<? OR (r.received_at=? AND r.id<?))');
-    args.push(pos[0]!, pos[0]!, pos[1]!);
+    where.push('(r.audit_at,r.id)<(?,?)');
+    args.push(pos[0]!, pos[1]!);
   }
   const rows = store.db
     .query<RequestDb, Args>(
       `SELECT ${scopedRequestColumns} FROM requests r
-       ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.received_at DESC,r.id DESC LIMIT ?`,
+       ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.audit_at DESC,r.id DESC LIMIT ?`,
     )
     .all(...args, limit + 1);
   return page(
@@ -426,7 +575,7 @@ export function requests(store: Ledger, params: URLSearchParams): RequestList {
     limit,
     scope,
     (r) => requestView(store, r),
-    (r) => [r.received_at, r.id],
+    (r) => [r.audit_at, r.id],
   );
 }
 export function requestDetail(store: Ledger, recordId: number): RequestRow {
@@ -436,47 +585,19 @@ export function lookup(store: Ledger, params: URLSearchParams): LookupResult {
   const q = params.get('q');
   if (q === null || q.length === 0 || q.length > 512) bad();
   const candidates = store.db
-    .query<LookupResult['candidates'][number], [string]>(
+    .query<LookupResult['candidates'][number] & { report_started_at: number | null }, [string]>(
       `SELECT r.id AS recordId,r.conversation_id AS conversationId,r.turn_index AS turnIndex,
-       s.group_id AS interactionId,r.source,r.received_at AS receivedAt
+       s.group_id AS interactionId,r.source,r.received_at AS receivedAt,r.audit_at AS auditAt,r.report_started_at
        FROM requests r LEFT JOIN interaction_steps s ON s.request_id=r.id
-       WHERE r.host_request_id=? ORDER BY r.received_at DESC,r.id DESC LIMIT 10`,
+       WHERE r.host_request_id=? ORDER BY r.audit_at DESC,r.id DESC LIMIT 10`,
     )
     .all(q);
-  return { candidates };
-}
-export function readingLocation(
-  store: Ledger,
-  conversationId: number,
-  turnIndex: number | null,
-): ReadingLocation | null {
-  if (turnIndex !== null) {
-    if (
-      store.db
-        .query('SELECT 1 FROM requests WHERE conversation_id=? AND turn_index=?')
-        .get(conversationId, turnIndex)
-    )
-      return null;
-    return store.db
-      .query<ReadingLocation, [number, number]>(
-        `SELECT r.id AS recordId,r.conversation_id AS conversationId,r.turn_index AS turnIndex
-         FROM reading_locations l JOIN requests r ON r.id=l.request_id
-         WHERE l.conversation_id=? AND l.turn_index=?`,
-      )
-      .get(conversationId, turnIndex);
-  }
-  if (store.db.query('SELECT 1 FROM conversations WHERE id=?').get(conversationId)) return null;
-  const candidates = store.db
-    .query<ReadingLocation & { requests: number }, [number]>(
-      `SELECT min(r.id) AS recordId,r.conversation_id AS conversationId,
-        NULL AS turnIndex,count(*) AS requests FROM reading_locations l
-       JOIN requests r ON r.id=l.request_id WHERE l.conversation_id=?
-       GROUP BY r.conversation_id LIMIT 2`,
-    )
-    .all(conversationId);
-  if (candidates.length !== 1) return null;
-  const { requests, ...location } = candidates[0];
-  return location.conversationId !== null || requests === 1 ? location : null;
+  return {
+    candidates: candidates.map(({ report_started_at, ...candidate }) => ({
+      ...candidate,
+      timeSource: auditTimeSource(report_started_at),
+    })),
+  };
 }
 export function relations(
   store: Ledger,
@@ -523,6 +644,19 @@ export function relations(
 export function conversationDetail(store: Ledger, conversationId: number): ConversationDetail {
   const row = existingConversation(store, conversationId);
   const conversation = rowView(store, row);
+  // The activity window must also cover linked searches, including those with
+  // a receipt fallback outside the first and last direct request times.
+  if (conversation.searchCount) {
+    const bounds = store.db
+      .query<{ first: number | null; last: number | null }, [number]>(
+        `SELECT min(r.audit_at) AS first,max(r.audit_at) AS last
+        FROM requests consumer JOIN search_links l ON l.consumer_record_id=consumer.id
+        JOIN requests r ON r.id=l.search_record_id WHERE consumer.conversation_id=?`,
+      )
+      .get(conversationId);
+    conversation.firstAt = Math.min(conversation.firstAt, bounds?.first ?? conversation.firstAt);
+    conversation.lastAt = Math.max(conversation.lastAt, bounds?.last ?? conversation.lastAt);
+  }
   const branches = relations(
     store,
     conversationId,
@@ -645,8 +779,23 @@ export function turns(store: Ledger, conversationId: number, params: URLSearchPa
 
 interface ActivityTurnDb {
   id: number;
+  audit_at: number;
   received_at: number;
+  report_started_at: number | null;
   turn_index: number;
+  search_record_id: number | null;
+}
+
+function activityRootsSql(fields: string) {
+  return `SELECT ${fields},r.turn_index,NULL AS search_record_id
+    FROM requests r WHERE r.conversation_id=?1 AND r.turn_index IS NOT NULL
+      AND r.audit_at BETWEEN ?2 AND ?3
+    UNION ALL
+    SELECT ${fields},consumer.turn_index,r.id AS search_record_id
+    FROM requests consumer JOIN search_links l ON l.consumer_record_id=consumer.id
+    JOIN requests r ON r.id=l.search_record_id
+    WHERE consumer.conversation_id=?1 AND consumer.turn_index IS NOT NULL
+      AND r.audit_at BETWEEN ?2 AND ?3`;
 }
 
 export function conversationActivity(
@@ -655,25 +804,27 @@ export function conversationActivity(
   params: URLSearchParams,
 ): ConversationActivity | ConversationActivityTurns {
   const { from, to, zone, clock } = activityRange(params);
+  const metric = activityMetric(params);
   const date = params.get('date');
   const hour = integer(params.get('hour'), -1, 0, 23);
   const cursor = params.get('cursor');
-  const ownRange = 'conversation_id=? AND received_at BETWEEN ? AND ? AND turn_index IS NOT NULL';
   existingConversation(store, conversationId);
 
   if (date === null && hour === -1) {
     if (cursor !== null || params.has('limit')) bad();
-    const rows = store.db.query<{ received_at: number }, [number, number, number]>(
-      `SELECT received_at FROM requests WHERE ${ownRange}`,
+    const rows = store.db.query<ActivityDb, [number, number, number]>(
+      `SELECT audit_at,report_started_at,amount,missing FROM (
+        ${activityRootsSql(`r.id,r.audit_at,r.report_started_at,${activityMetricColumns(metric, 'r.conversation_id IS NOT NULL')}`)}
+      ) ORDER BY audit_at,id`,
     );
-    return activityDays(clock, rows.iterate(conversationId, from, to));
+    return activityDays(clock, rows.iterate(conversationId, from, to), metric);
   }
 
   if (date === null || hour === -1 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) bad();
   const midnight = Date.parse(`${date}T00:00:00.000Z`);
   if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) bad();
   const limit = integer(params.get('limit'), 50, 1, 100);
-  const scope = JSON.stringify(['activity', conversationId, from, to, zone, date, hour]);
+  const scope = JSON.stringify(['activity:audit', conversationId, from, to, zone, date, hour]);
   // A local hour can map to multiple UTC intervals. Prefilter by the maximum possible
   // offset in either direction and verify the wall-clock bucket for every candidate.
   const wallTime = midnight + hour * 3_600_000;
@@ -686,16 +837,26 @@ export function conversationActivity(
     numbers(position, 2);
     [afterAt, afterId] = position as [number, number];
     const row = existingRequest(store, afterId);
-    if (row.conversation_id !== conversationId || row.received_at !== afterAt || !row.turn_index)
+    const linked =
+      row.conversation_id === null &&
+      store.db
+        .query(`SELECT 1 FROM search_links l JOIN requests r ON r.id=l.consumer_record_id
+        WHERE l.search_record_id=? AND r.conversation_id=?`)
+        .get(afterId, conversationId);
+    if (
+      row.audit_at !== afterAt ||
+      (!linked && (row.conversation_id !== conversationId || !row.turn_index))
+    )
       bad('invalid_cursor');
   }
   const candidates = store.db.query<ActivityTurnDb, [number, number, number, number, number]>(
-    `SELECT id, received_at, turn_index FROM requests WHERE ${ownRange}
-      AND (received_at,id)>(?,?) ORDER BY received_at,id`,
+    `SELECT * FROM (
+      ${activityRootsSql('r.id,r.audit_at,r.received_at,r.report_started_at')}
+    ) WHERE (audit_at,id)>(?4,?5) ORDER BY audit_at,id`,
   );
   const rows: ActivityTurnDb[] = [];
   for (const row of candidates.iterate(conversationId, startAt, endAt, afterAt, afterId)) {
-    const bucket = activityBucket(clock, row.received_at);
+    const bucket = activityBucket(clock, row.audit_at);
     if (bucket.date !== date || bucket.hour !== hour) continue;
     rows.push(row);
     if (rows.length > limit) break;
@@ -705,8 +866,14 @@ export function conversationActivity(
     rows,
     limit,
     scope,
-    (row) => ({ turnIndex: row.turn_index, receivedAt: row.received_at }),
-    (row) => [row.received_at, row.id],
+    (row) => ({
+      turnIndex: row.turn_index,
+      receivedAt: row.received_at,
+      auditAt: row.audit_at,
+      timeSource: auditTimeSource(row.report_started_at),
+      ...(row.search_record_id !== null && { searchRecordId: row.search_record_id }),
+    }),
+    (row) => [row.audit_at, row.id],
   );
   return { turns: result.rows, cursor: result.cursor };
 }
@@ -715,7 +882,7 @@ interface DisplayMessage {
   message: NormalizedMessage;
   leadingHistory: boolean;
 }
-function normalizeRecord(store: Ledger, recordId: number) {
+export function normalizeRecord(store: Ledger, recordId: number) {
   let envelope: Envelope;
   try {
     envelope = JSON.parse(new TextDecoder().decode(store.restore(recordId)));
@@ -839,7 +1006,7 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
         .get(recordId, viewEvidence, index, part)
     )
       throw new LedgerError(404, 'message_not_found');
-    const context = normalizeRecord(store, recordId).input[index]?.codexContext?.find(
+    const context = normalizeRecord(store, recordId).input[index]?.inputContext?.find(
       ({ partIndex }) => partIndex === part,
     );
     if (context === undefined) throw new LedgerError(404, 'message_not_found');
@@ -1122,14 +1289,7 @@ export function conversationHttp(
         result = conversations(store, params);
         break;
       case 'detail':
-        result =
-          params.get('view') === 'location'
-            ? readingLocation(
-                store,
-                id(target ?? ''),
-                params.has('turn') ? id(params.get('turn')!) : null,
-              )
-            : conversationDetail(store, id(target ?? ''));
+        result = conversationDetail(store, id(target ?? ''));
         break;
       case 'branches':
       case 'subagents':

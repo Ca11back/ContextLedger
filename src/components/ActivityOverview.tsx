@@ -6,7 +6,14 @@ import type {
   ActivityOverviewUser as User,
 } from '../activity-overview-contracts';
 import type { ArchivedCost } from '../archived-cost-contracts';
-import { type ActivityDay, activityCalendar, hourLabel, hours } from '../client/activity';
+import {
+  type ActivityDay,
+  activityCalendar,
+  hourLabel,
+  hours,
+  metricLabel,
+  metricNames,
+} from '../client/activity';
 import { overviewDates, overviewDayRange, overviewMaxDays } from '../client/activity-overview';
 import { dateRangeLabel, recentDays } from '../client/dates';
 import { archivedCostLabel, count } from '../client/format';
@@ -17,11 +24,13 @@ import {
   activityOverviewKeysQuery,
   activityOverviewUsersQuery,
 } from '../client/queries';
+import type { ActivityMetric } from '../conversation-contracts';
 import {
   ActivityHourBar,
   ActivityLegend,
   ActivityMonths,
   localDayLabel,
+  MetricSelector,
   WeekdayActivity,
 } from './ActivityCharts';
 import { ActivityConversationRanking } from './ActivityConversationRanking';
@@ -79,25 +88,33 @@ function MoreButton({
   );
 }
 
-function HourlyRequests({ day, maxHourly }: { day: ActivityDay; maxHourly: number }) {
+function HourlyRequests({
+  day,
+  maxHourly,
+  metric,
+}: {
+  day: ActivityDay;
+  maxHourly: number;
+  metric: ActivityMetric;
+}) {
   const caption = useId();
   return (
     <div className="activity-day-detail">
       <h3 aria-live="polite">
-        {localDayLabel(day.date)} · {count(day.total)} 条请求
+        {localDayLabel(day.date)} · {metricLabel(metric, day.total)}
       </h3>
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll all 24 hours if needed. */}
       <section className="overview-hours-scroll" tabIndex={0} aria-labelledby={caption}>
         <table
           className="overview-hours"
           style={
-            maxHourly >= 100
+            metric === 'requests' && maxHourly >= 100
               ? { minInlineSize: `calc(24 * (${count(maxHourly).length}ch + 3px))` }
               : undefined
           }
         >
           <caption id={caption} className="sr-only">
-            按小时统计请求数量，本地时间
+            按小时统计{metricNames[metric]}，本地时间
           </caption>
           <thead>
             <tr>
@@ -118,10 +135,10 @@ function HourlyRequests({ day, maxHourly }: { day: ActivityDay; maxHourly: numbe
               {hours.map((hour) => {
                 const value = day.hours[hour];
                 return (
-                  <td key={hour}>
+                  <td title={metricLabel(metric, value)} key={hour}>
                     <span className="activity-hour-plot">
-                      {value ? (
-                        <ActivityHourBar value={value} maxHourly={maxHourly} />
+                      {value.requests ? (
+                        <ActivityHourBar bucket={value} metric={metric} maxHourly={maxHourly} />
                       ) : (
                         <span className="overview-hour-zero">0</span>
                       )}
@@ -153,7 +170,9 @@ function ActivityCost({
     <section className="overview-card overview-cost">
       <div className="overview-card-heading">
         <h2>已归档费用</h2>
-        <span className="muted small">{date ?? '整个时段'} · ContextLedger 收录时间</span>
+        <span className="muted small">
+          {date ?? '整个时段'} · 按请求开始时间，缺失时使用收录时间
+        </span>
       </div>
       {pending ? (
         <Loading label="正在统计费用…" />
@@ -187,11 +206,12 @@ function ScopedActivity({
   sort: ActivityOverviewSort;
   setSort: (sort: ActivityOverviewSort) => void;
 }) {
+  const [metric, setMetric] = useState<ActivityMetric>('requests');
   const [previewDate, selectPreviewDate] = useState<string>();
   const scope = { source: user.source, userId: user.userId, tokenId: selectedKey?.tokenId };
-  const query = useQuery(activityOverviewHeatmapQuery(range, scope));
+  const query = useQuery(activityOverviewHeatmapQuery(range, scope, metric));
   const ranking = useQuery(activityOverviewConversationsQuery(rankingRange, scope, sort));
-  const calendar = query.data && activityCalendar(range.from, range.to, query.data);
+  const calendar = query.data && activityCalendar(range.from, range.to, query.data, metric);
   const selected =
     calendar &&
     (calendar.days.find((day) => day.date === (costDate ?? previewDate)) ??
@@ -200,10 +220,11 @@ function ScopedActivity({
   return (
     <>
       <ActivityCost cost={ranking.data?.cost} date={costDate} pending={ranking.isPending} />
-      <section className="overview-card overview-activity">
+      <section className="overview-card overview-activity" data-metric={metric}>
         <div className="overview-card-heading">
-          <h2>请求活动日历</h2>
-          {calendar ? <strong>{count(calendar.total)} 条请求</strong> : null}
+          <h2>活动日历</h2>
+          <MetricSelector metric={metric} change={setMetric} />
+          {calendar ? <strong>{metricLabel(metric, calendar.total)}</strong> : null}
         </div>
         <p className="overview-scope muted small">
           {userLabel(user)} / {selectedKey ? keyLabel(selectedKey) : '全部 Key'}
@@ -215,7 +236,7 @@ function ScopedActivity({
         {calendar && selected ? (
           <>
             <ActivityMonths
-              months={calendar.months}
+              calendar={calendar}
               selectedDate={selected.date}
               reselect
               select={(day) => {
@@ -225,14 +246,14 @@ function ScopedActivity({
             />
             <div className="overview-heatmap-footer">
               <p className="muted small">
-                {calendar.total
-                  ? '选择日期查看当天的请求量、归档费用和会话排行。'
+                {calendar.total.requests
+                  ? '选择日期查看当天的小时分布、费用和会话排行。'
                   : '这个时间范围内没有保留的请求。'}
               </p>
-              <ActivityLegend label="每日请求数" />
+              <ActivityLegend calendar={calendar} />
             </div>
-            <HourlyRequests day={selected} maxHourly={calendar.maxHourly} />
-            <WeekdayActivity weekdaysByHour={calendar.weekdays} total={calendar.total} />
+            <HourlyRequests metric={metric} day={selected} maxHourly={calendar.maxHourly} />
+            <WeekdayActivity calendar={calendar} />
           </>
         ) : null}
       </section>

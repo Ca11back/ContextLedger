@@ -16,6 +16,7 @@ import {
   MAX_ACTIVITY_TIMESTAMP,
 } from '../src/conversation-contracts';
 import { activityOverviewHttp } from '../src/server/activity-overview';
+import { type ActivityDb, activityDays, activityRange } from '../src/server/activity-time';
 import { conversationHttp } from '../src/server/conversation-api';
 import { Ledger } from '../src/server/storage';
 
@@ -55,6 +56,7 @@ interface RequestOptions {
   usage?: JsonObject;
   cost?: JsonObject;
   format?: string;
+  startedAt?: number | string;
 }
 
 async function insert(
@@ -71,19 +73,21 @@ async function insert(
     usage,
     cost,
     format = thread ? 'openai_responses' : 'openai',
+    startedAt,
   }: RequestOptions = {},
 ) {
   const message = { role: 'user', content: question };
   const receivedAt = Date.parse(iso);
   const envelope: Envelope = {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source,
     context: { format, model: 'synthetic-model' },
     report: {
       requestId: crypto.randomUUID(),
+      startedAt,
       user: { id: userId, username },
-      token: { id: tokenId, name: keyName, key: 'raw-gateway-key-must-not-appear' },
+      token: { id: tokenId, name: keyName },
       usage,
       cost,
       request: {
@@ -168,7 +172,7 @@ async function boundedResponse<T>(response: Response): Promise<T> {
 function activityDay(date: string, ...counts: [hour: number, count: number][]) {
   const hours = Array<number>(24).fill(0);
   for (const [hour, count] of counts) hours[hour] = count;
-  return { date, hours };
+  return { date, hours, fallbackHours: [...hours] };
 }
 
 function archived(
@@ -426,6 +430,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
         conversationId: root.conversationId,
         title: 'Conversation title',
         lastAt: anchor.receivedAt,
+        timeSource: 'received',
         turnIndex: anchor.turnIndex,
         requestCount: 6,
         missingUsageRequests: 0,
@@ -480,6 +485,75 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
       cost: archived(8),
     },
   ]);
+});
+
+test('overview buckets reported starts and retains missing usage, known zero and receipt fallback', async () => {
+  const store = fixture();
+  const startedAt = Date.parse('2026-11-01T05:15:00.000Z');
+  const delayed = await insertConversation(store, '2026-11-02T11:00:00.000Z', {
+    startedAt,
+    usage: { promptTokens: 5 },
+    cost: { quota: 0, usd: 0 },
+  });
+  await insert(store, '2026-11-01T06:15:00.000Z', {
+    startedAt: 'invalid',
+    usage: { completionTokens: 3 },
+    cost: { quota: 6 },
+  });
+  const selectedDay = {
+    from: String(startedAt),
+    to: String(Date.parse('2026-11-01T06:15:00.000Z')),
+  };
+  const heatmap = (metric: string) =>
+    boundedResponse<ActivityOverviewHeatmap>(
+      activity(store, { view: 'heatmap', ...user, ...selectedDay, metric }),
+    );
+  const tokens = (await heatmap('tokens')).days[0]!;
+  expect(tokens.date).toBe('2026-11-01');
+  expect(tokens.hours[1]).toBe(2);
+  expect(tokens.metricHours?.[1]).toBe(8);
+  expect(tokens.missingHours?.[1]).toBe(2);
+  expect(tokens.fallbackHours?.[1]).toBe(1);
+  const usd = (await heatmap('usd')).days[0]!;
+  expect(usd.metricHours?.[1]).toBe(0);
+  expect(usd.missingHours?.[1]).toBe(1);
+  const matched = await boundedResponse<ActivityOverviewConversations>(
+    activity(store, { view: 'conversations', ...user, ...selectedDay, sort: 'cost' }),
+  );
+  expect(
+    matched.items.find(({ conversationId }) => conversationId === delayed.conversationId),
+  ).toMatchObject({ lastAt: startedAt, timeSource: 'started' });
+  expect(activity(store, { view: 'heatmap', ...user, metric: 'input' }).status).toBe(400);
+});
+
+test('94 dense days keep high-precision hourly USD responses within the response budget', () => {
+  const first = Date.UTC(2026, 8, 1);
+  const cost = Number('1.2345678901234567e-300');
+  const { clock } = activityRange(
+    new URLSearchParams({
+      from: String(first),
+      to: String(first + 94 * 86400000 - 1),
+      zone: 'UTC',
+    }),
+  );
+  function* rows(): Iterable<ActivityDb> {
+    for (let hour = 0; hour < 94 * 24; hour++) {
+      const audit_at = first + hour * 3600000;
+      yield { audit_at, report_started_at: audit_at, amount: cost, missing: 0 };
+      yield { audit_at, report_started_at: null, amount: null, missing: 1 };
+    }
+  }
+  const result = activityDays(clock, rows(), 'usd');
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(API_RESPONSE_MAX_BYTES);
+  expect(result.days).toHaveLength(94);
+  expect(result.days.at(-1)).toMatchObject({
+    hours: Array<number>(24).fill(2),
+    fallbackHours: Array<number>(24).fill(1),
+    missingHours: Array<number>(24).fill(1),
+  });
+  for (const value of result.days.at(-1)!.metricHours!) {
+    expect((value ?? 0) / cost).toBeCloseTo(1, 8);
+  }
 });
 
 test('conversation rankings cap results and titles and rank partial and complete token sums together', async () => {

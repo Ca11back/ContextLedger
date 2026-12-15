@@ -8,7 +8,7 @@ export const conversationKinds = [
 
 export const metadataFilterFields = [
   { key: 'user', label: '用户' },
-  { key: 'token', label: '令牌' },
+  { key: 'token', label: 'Key' },
   { key: 'model', label: '模型' },
 ] as const;
 

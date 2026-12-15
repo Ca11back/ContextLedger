@@ -1,6 +1,8 @@
 import { object } from '../../contracts';
 import { isCodexEnvironment } from './codex-environment';
-import type { CodexContextPart } from './types';
+import type { InputContextPart } from './types';
+
+type CodexContextPart = Omit<InputContextPart, 'attachToPrompt'>;
 
 const userKinds = new Map([
   ['environments.environment_context', { kind: 'environment_context', label: '环境上下文' }],
@@ -51,12 +53,6 @@ export function isCodexTurnAborted(value: unknown): boolean {
     Array.isArray(kinds) &&
     kinds.length === 1 &&
     kinds[0] === codexTurnAbortedKind
-  );
-}
-
-export function isCodexPromptContext(part: CodexContextPart): boolean {
-  return (
-    part.kind === 'environment_context' || part.kind === 'client_time' || part.kind === 'agents_md'
   );
 }
 

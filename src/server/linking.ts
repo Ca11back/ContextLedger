@@ -1,16 +1,9 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import type { Envelope } from '../contracts';
 import { object } from '../contracts';
-import { isCodexPrewarm } from './codex-prewarm';
-import {
-  dropRetiredReadingColumns,
-  InteractionIndex,
-  installInteractionSchema,
-  interactionTables,
-} from './interaction-index';
+import { InteractionIndex, installInteractionSchema, interactionTables } from './interaction-index';
 import { normalizeEnvelope } from './normalize';
 import type { AnnouncedOutputItem, NormalizedRequest } from './normalize/types';
-import { purgeConfirmedPrewarms } from './root-deletion';
 import {
   projectSearch,
   type SearchProjection,
@@ -27,7 +20,7 @@ import {
 } from './search-index';
 import { type Statistics, statisticColumns, statistics } from './statistics';
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const requestIndexColumns = {
   user_id: 'TEXT',
@@ -58,9 +51,9 @@ export const requestIndexColumns = {
   parent_coverage: 'INTEGER NOT NULL DEFAULT 0',
   client_kind: 'TEXT',
   thread_key: 'TEXT',
-  codex_turn_key: 'TEXT',
-  codex_prewarm: 'INTEGER NOT NULL DEFAULT 0',
-  codex_compaction: 'INTEGER NOT NULL DEFAULT 0',
+  turn_key: 'TEXT',
+  request_kind:
+    "TEXT NOT NULL DEFAULT 'turn' CHECK(request_kind IN ('turn','memory','prewarm','compaction'))",
   report_started_at: 'INTEGER',
   session_key: 'TEXT',
   parent_thread_key: 'TEXT',
@@ -106,7 +99,8 @@ CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_key);
 CREATE INDEX IF NOT EXISTS requests_session ON requests(session_key);
 CREATE INDEX IF NOT EXISTS requests_parent_thread ON requests(parent_thread_key);
 CREATE INDEX IF NOT EXISTS requests_conversation ON requests(conversation_id,turn_index);
-CREATE INDEX IF NOT EXISTS requests_conversation_time ON requests(conversation_id,received_at,id);
+CREATE INDEX IF NOT EXISTS requests_conversation_time ON requests(conversation_id,audit_at,id);
+CREATE INDEX IF NOT EXISTS requests_audit_time ON requests(audit_at,id);
 CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent_id);
 CREATE INDEX IF NOT EXISTS requests_parent_eligible ON requests(parent_id,continuation_eligible);
 CREATE INDEX IF NOT EXISTS requests_retry ON requests(source,user_id,token_id,protocol,parent_id,thread_key,retry_input_chain,previous_response_id,received_at,id);
@@ -115,22 +109,20 @@ const forkColumns = {
   forked_thread_key: 'TEXT',
   fork_conflict: 'INTEGER NOT NULL DEFAULT 0',
 };
-const readingLocationSchema = `
+const forkOriginIndex = `
 CREATE INDEX IF NOT EXISTS threads_fork_origin ON threads(forked_thread_key,thread_key)
   WHERE forked_thread_key IS NOT NULL AND fork_conflict=0;
-CREATE TABLE IF NOT EXISTS reading_locations (
-  conversation_id INTEGER NOT NULL, turn_index INTEGER NOT NULL,
-  request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-  PRIMARY KEY(conversation_id,turn_index)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS reading_locations_request ON reading_locations(request_id);
 `;
 export function installConversationSchema(db: Database) {
   const existing = new Set(
-    (db.query('PRAGMA table_info(requests)').all() as { name: string }[]).map((c) => c.name),
+    (db.query('PRAGMA table_xinfo(requests)').all() as { name: string }[]).map((c) => c.name),
   );
   for (const [column, definition] of Object.entries(requestIndexColumns))
     if (!existing.has(column)) db.exec(`ALTER TABLE requests ADD COLUMN ${column} ${definition}`);
+  if (!existing.has('audit_at'))
+    db.exec(
+      'ALTER TABLE requests ADD COLUMN audit_at INTEGER GENERATED ALWAYS AS (coalesce(report_started_at,received_at)) VIRTUAL',
+    );
   db.exec(conversationSchema);
   const threadColumns = new Set(
     db
@@ -141,7 +133,7 @@ export function installConversationSchema(db: Database) {
   for (const [column, declaration] of Object.entries(forkColumns))
     if (!threadColumns.has(column))
       db.exec(`ALTER TABLE threads ADD COLUMN ${column} ${declaration}`);
-  db.exec(readingLocationSchema);
+  db.exec(forkOriginIndex);
   const conversationColumns = new Set(
     (db.query('PRAGMA table_info(conversations)').all() as { name: string }[]).map((c) => c.name),
   );
@@ -158,9 +150,6 @@ export function installConversationSchema(db: Database) {
     if (!conversationColumns.has(name))
       db.exec(`ALTER TABLE conversations ADD COLUMN ${name} ${definition}`);
   db.exec(searchSchema);
-  db.exec(
-    'CREATE INDEX IF NOT EXISTS conversations_cost ON conversations(charge_quota DESC,id DESC)',
-  );
 }
 interface Parent {
   id: number;
@@ -188,8 +177,8 @@ interface Retry {
   retry_input_chain: string;
   previous_response_id: string | null;
   thread_key: string | null;
-  codex_turn_key: string | null;
-  codex_compaction: number;
+  turn_key: string | null;
+  request_kind: NormalizedRequest['requestKind'];
 }
 interface Thread {
   thread_key: string;
@@ -211,13 +200,10 @@ export interface IndexMeta {
   source: string;
   received_at: number;
   model: string;
-  usage_json: string;
-  cost_json: string;
-  /** Ephemeral received usage preserves field presence lost by numeric metadata. */
-  rawUsage?: unknown;
+  rawUsage: unknown;
+  rawCost: unknown;
   searchProjection?: SearchProjection | null;
   searchEvidence?: SearchToolEvidence;
-  codexPrewarm?: boolean;
 }
 export interface PreparedIndex {
   normalized: NormalizedRequest;
@@ -252,7 +238,7 @@ export function projectContinuationEvidence(n: NormalizedRequest) {
     announcedJson: announcementsValid ? announcedJson : '[]',
     announcementsValid,
     continuationEligible: n.previousResponseId
-      ? !n.codexCompaction &&
+      ? n.requestKind !== 'compaction' &&
         n.completeness !== 'error' &&
         n.output.some(
           (m) =>
@@ -319,14 +305,14 @@ export class ConversationIndex {
     let parent: Parent | null = null;
     let parentCoverage = 0;
     const projected = projectContinuationEvidence(n);
-    if (n.chat && n.domain && !meta.codexPrewarm) {
+    if (n.chat && n.domain && n.requestKind !== 'prewarm') {
       const domain = [meta.source, n.userId, n.tokenId, n.protocol];
       const scope = n.identity ? ' AND thread_key=?' : '';
       const args = n.identity ? [...domain, n.identity.threadKey] : domain;
       if (n.previousResponseId) {
         const rows = this.db
           .query<Parent, SQLQueryBindings[]>(
-            `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND response_id=? AND codex_prewarm=0 AND completeness!='error' LIMIT 2`,
+            `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND response_id=? AND request_kind!='prewarm' AND completeness!='error' LIMIT 2`,
           )
           .all(...args, n.previousResponseId);
         if (rows.length === 1) parent = rows[0];
@@ -347,14 +333,14 @@ export class ConversationIndex {
           const batch = hashes.slice(i, i + 500);
           for (const row of this.db
             .query<Parent, SQLQueryBindings[]>(
-              `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND codex_prewarm=0 AND completeness!='error' AND evidence_chain IN (${batch.map(() => '?').join(',')})`,
+              `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=?${scope} AND request_kind!='prewarm' AND completeness!='error' AND evidence_chain IN (${batch.map(() => '?').join(',')})`,
             )
             .iterate(...args, ...batch))
             consider(row, row.evidence_count, row.evidence_count);
           if (n.identity) {
             for (const row of this.db
               .query<Parent, SQLQueryBindings[]>(
-                `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND thread_key=? AND codex_prewarm=0 AND completeness='partial' AND announcements_valid=1 AND input_chain IN (${batch.map(() => '?').join(',')})`,
+                `SELECT ${parentColumns} FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND thread_key=? AND request_kind!='prewarm' AND completeness='partial' AND announcements_valid=1 AND input_chain IN (${batch.map(() => '?').join(',')})`,
               )
               .iterate(...args, ...batch)) {
               const coverage = announcementsMatch(row, n);
@@ -373,16 +359,16 @@ export class ConversationIndex {
     if (
       n.chat &&
       n.domain &&
-      !meta.codexPrewarm &&
+      n.requestKind !== 'prewarm' &&
       (parent || n.identity || n.previousResponseId)
     ) {
       retry = this.db
         .query<
           Retry,
           SQLQueryBindings[]
-        >(`SELECT id,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,codex_turn_key,codex_compaction FROM requests
+        >(`SELECT id,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,turn_key,request_kind FROM requests
         WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND parent_id IS ? AND thread_key IS ?
-        AND retry_input_chain=? AND previous_response_id IS ? AND codex_turn_key IS ? AND codex_compaction=? AND conversation_id IS NOT NULL
+        AND retry_input_chain=? AND previous_response_id IS ? AND turn_key IS ? AND request_kind=? AND conversation_id IS NOT NULL
         ORDER BY received_at DESC,id DESC LIMIT 1`)
         .get(
           meta.source,
@@ -394,28 +380,24 @@ export class ConversationIndex {
           n.retryInputChain,
           n.previousResponseId,
           n.identity?.turnKey ?? null,
-          n.codexCompaction ? 1 : 0,
+          n.requestKind,
         );
     }
     const start = n.previousResponseId ? 0 : parent ? parentCoverage : n.leadingHistoryCount;
     const title = n.input.slice(start).find((m) => m.userText)?.userText || n.lastUserText;
-    const usage = object(JSON.parse(meta.usage_json)),
-      cost = object(JSON.parse(meta.cost_json));
+    const usage = object(meta.rawUsage),
+      cost = object(meta.rawCost);
     return {
       normalized: n,
       parent,
       retry,
       parentCoverage,
       ...projected,
-      title: n.codexCompaction ? '' : title.slice(0, 120),
+      title: n.requestKind === 'compaction' ? '' : title.slice(0, 120),
       inputTokens: numeric(usage.promptTokens),
       outputTokens: numeric(usage.completionTokens),
       charge: numeric(cost.quota),
-      statistics: statistics(
-        n.protocol,
-        Object.hasOwn(meta, 'rawUsage') ? meta.rawUsage : usage,
-        cost,
-      ),
+      statistics: statistics(n.protocol, usage, cost),
     };
   }
   /** Call synchronously in the root transaction immediately after prepare, with no await. */
@@ -458,7 +440,7 @@ export class ConversationIndex {
           },
           [number]
         >(
-          'SELECT id,source,user_id,token_id,protocol,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,codex_turn_key,codex_compaction FROM requests WHERE id=?',
+          'SELECT id,source,user_id,token_id,protocol,conversation_id,turn_index,parent_id,retry_input_chain,previous_response_id,thread_key,turn_key,request_kind FROM requests WHERE id=?',
         )
         .get(retry.id);
       if (
@@ -471,8 +453,8 @@ export class ConversationIndex {
         live.thread_key !== (n.identity?.threadKey ?? null) ||
         live.retry_input_chain !== n.retryInputChain ||
         live.previous_response_id !== n.previousResponseId ||
-        live.codex_turn_key !== (n.identity?.turnKey ?? null) ||
-        live.codex_compaction !== (n.codexCompaction ? 1 : 0) ||
+        live.turn_key !== (n.identity?.turnKey ?? null) ||
+        live.request_kind !== n.requestKind ||
         (!parent && !n.identity && !n.previousResponseId)
       )
         retry = null;
@@ -485,7 +467,7 @@ export class ConversationIndex {
           .query<Thread, [string]>('SELECT * FROM threads WHERE thread_key=?')
           .get(n.identity.threadKey)
       : null;
-    if (n.chat && !meta.codexPrewarm) {
+    if (n.chat && n.requestKind !== 'prewarm') {
       const explicitTurn = Boolean(n.identity?.turnKey);
       if (explicitTurn && thread) {
         conversation = this.db
@@ -623,7 +605,7 @@ export class ConversationIndex {
       retry_of: retry?.id ?? null,
       retry_of_turn: retry?.turn_index ?? null,
       superseded: 0,
-      continuation_eligible: !meta.codexPrewarm && prepared.continuationEligible ? 1 : 0,
+      continuation_eligible: n.requestKind !== 'prewarm' && prepared.continuationEligible ? 1 : 0,
       last_user_text: n.lastUserText,
       evidence_chain: n.evidenceChain,
       response_id: n.responseId,
@@ -634,10 +616,9 @@ export class ConversationIndex {
       parent_coverage: parent && !n.previousResponseId ? prepared.parentCoverage : 0,
       client_kind: n.identity?.clientKind ?? null,
       thread_key: n.identity?.threadKey ?? null,
-      codex_turn_key: n.identity?.turnKey ?? null,
-      codex_prewarm: meta.codexPrewarm ? 1 : 0,
-      codex_compaction: n.codexCompaction ? 1 : 0,
-      report_started_at: n.identity?.turnKey ? n.startedAt : null,
+      turn_key: n.identity?.turnKey ?? null,
+      request_kind: n.requestKind,
+      report_started_at: n.startedAt,
       session_key: n.identity?.sessionKey ?? null,
       parent_thread_key: n.identity?.parentThreadKey ?? null,
       window_key: n.identity?.windowKey ?? null,
@@ -668,8 +649,8 @@ export class ConversationIndex {
         input_tokens=input_tokens+?,output_tokens=output_tokens+?,known_charge=known_charge+?,unknown_charge=unknown_charge+?,
         error_turns=error_turns+? WHERE id=?`)
         .run(
-          meta.received_at,
-          meta.received_at,
+          n.startedAt ?? meta.received_at,
+          n.startedAt ?? meta.received_at,
           prepared.inputTokens ?? 0,
           prepared.outputTokens ?? 0,
           prepared.charge ?? 0,
@@ -688,7 +669,7 @@ export class ConversationIndex {
         .query('UPDATE threads SET primary_next_turn=? WHERE primary_conversation_id=?')
         .run(conversation.next_turn + 1, conversation.id);
     }
-    if (!meta.codexPrewarm && !n.codexCompaction)
+    if (n.requestKind !== 'prewarm' && n.requestKind !== 'compaction')
       new SearchIndex(this.db).insert(
         id,
         n,
@@ -751,11 +732,11 @@ export class ConversationIndex {
         p.normalized.userId,
         p.normalized.tokenId,
         p.normalized.protocol,
-        parent || p.normalized.previousResponseId || p.normalized.codexCompaction
+        parent || p.normalized.previousResponseId || p.normalized.requestKind === 'compaction'
           ? p.title
           : p.normalized.title,
-        meta.received_at,
-        meta.received_at,
+        p.normalized.startedAt ?? meta.received_at,
+        p.normalized.startedAt ?? meta.received_at,
         inherited,
         parent?.conversation_id ?? null,
         parent?.turn_index ?? null,
@@ -923,8 +904,8 @@ export class ConversationIndex {
           parent_id: number | null;
           retry_input_chain: string | null;
           previous_response_id: string | null;
-          codex_turn_key: string | null;
-          codex_compaction: number;
+          turn_key: string | null;
+          request_kind: NormalizedRequest['requestKind'];
         },
         [number]
       >('SELECT * FROM requests WHERE id=?')
@@ -934,7 +915,7 @@ export class ConversationIndex {
     // The root is still present here. Explicitly exclude it from end-state/supersession queries.
     this.db
       .query(`UPDATE requests SET superseded=0 WHERE id=(SELECT id FROM requests
-      WHERE conversation_id=? AND parent_id IS ? AND retry_input_chain IS ? AND previous_response_id IS ? AND thread_key IS ? AND codex_turn_key IS ? AND codex_compaction=? AND id!=?
+      WHERE conversation_id=? AND parent_id IS ? AND retry_input_chain IS ? AND previous_response_id IS ? AND thread_key IS ? AND turn_key IS ? AND request_kind=? AND id!=?
       ORDER BY turn_index DESC LIMIT 1)`)
       .run(
         cid,
@@ -942,8 +923,8 @@ export class ConversationIndex {
         row.retry_input_chain,
         row.previous_response_id,
         row.thread_key,
-        row.codex_turn_key,
-        row.codex_compaction,
+        row.turn_key,
+        row.request_kind,
         id,
       );
     this.db
@@ -978,7 +959,7 @@ export class ConversationIndex {
     } else {
       this.db
         .query(
-          'UPDATE conversations SET first_at=(SELECT min(received_at) FROM requests WHERE conversation_id=? AND id!=?),last_at=(SELECT max(received_at) FROM requests WHERE conversation_id=? AND id!=?) WHERE id=?',
+          'UPDATE conversations SET first_at=(SELECT min(audit_at) FROM requests WHERE conversation_id=? AND id!=?),last_at=(SELECT max(audit_at) FROM requests WHERE conversation_id=? AND id!=?) WHERE id=?',
         )
         .run(cid, id, cid, id, cid);
       this.refreshFlags(cid, id);
@@ -991,40 +972,32 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
   const staged = new Database(':memory:');
   try {
     staged.exec(
-      'CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY,received_at INTEGER,source TEXT,model TEXT,usage_json TEXT,cost_json TEXT)',
+      'CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY,received_at INTEGER,source TEXT,model TEXT)',
     );
     installConversationSchema(staged);
     installInteractionSchema(staged);
     const index = new ConversationIndex(staged);
     const reading = new InteractionIndex(staged, restore);
     for (const row of db
-      .query<IndexMeta & { id: number }, []>(
-        'SELECT id,received_at,source,model,usage_json,cost_json FROM requests ORDER BY received_at,id',
+      .query<Pick<IndexMeta, 'source' | 'model' | 'received_at'> & { id: number }, []>(
+        'SELECT id,received_at,source,model FROM requests ORDER BY received_at,id',
       )
       .iterate()) {
       const envelope = JSON.parse(
         new TextDecoder('utf-8', { fatal: true }).decode(restore(row.id)),
       ) as Envelope;
       const normalized = normalizeEnvelope(envelope);
-      // New statistics come from verified evidence even when older metadata
-      // projections did not allowlist these fields. Keep legacy projections intact.
       const meta: IndexMeta = {
         ...row,
-        codexPrewarm: isCodexPrewarm(envelope),
+        rawUsage: envelope.report.usage,
+        rawCost: envelope.report.cost,
         searchProjection: projectSearch(envelope, normalized),
         searchEvidence: searchToolEvidence(envelope, normalized),
       };
       const prepared = index.prepare(normalized, meta);
-      prepared.statistics = statistics(
-        normalized.protocol,
-        envelope.report.usage,
-        envelope.report.cost,
-      );
       staged
-        .query(
-          'INSERT INTO requests(id,received_at,source,model,usage_json,cost_json) VALUES(?,?,?,?,?,?)',
-        )
-        .run(row.id, row.received_at, row.source, row.model, row.usage_json, row.cost_json);
+        .query('INSERT INTO requests(id,received_at,source,model) VALUES(?,?,?,?)')
+        .run(row.id, row.received_at, row.source, row.model);
       staged
         .transaction(() => {
           const membership = index.insert(row.id, meta, prepared);
@@ -1035,7 +1008,6 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
     db.transaction(() => {
       installConversationSchema(db);
       installInteractionSchema(db);
-      dropRetiredReadingColumns(db);
       for (const table of [...searchTables, ...interactionTables].reverse())
         db.exec(`DELETE FROM ${table}`);
       db.exec('DELETE FROM conversation_models; DELETE FROM threads; DELETE FROM conversations;');
@@ -1055,133 +1027,6 @@ export function backfillConversations(db: Database, restore: (id: number) => Uin
         ...interactionTables,
       ])
         copyRows(staged, db, table);
-      purgeConfirmedPrewarms(db);
-      db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
-    }).immediate();
-  } finally {
-    staged.close();
-  }
-}
-
-/** Schemas5/6 have stable membership. Verify and stage projections without rebuilding it. */
-export function backfillSearches(db: Database, restore: (id: number) => Uint8Array) {
-  const staged = new Database(':memory:');
-  try {
-    staged.exec(
-      'CREATE TABLE requests(id INTEGER PRIMARY KEY,received_at INTEGER,source TEXT,model TEXT,usage_json TEXT,cost_json TEXT)',
-    );
-    installConversationSchema(staged);
-    for (const table of ['conversations', 'threads', 'conversation_models'])
-      copyRows(
-        db,
-        staged,
-        table,
-        table === 'conversations' ? ['has_partial', 'partial_turns'] : [],
-      );
-    const existing = new Set(
-      (db.query('PRAGMA table_info(requests)').all() as { name: string }[]).map((c) => c.name),
-    );
-    const preserved = [
-      'id',
-      'received_at',
-      'source',
-      'model',
-      'usage_json',
-      'cost_json',
-      ...Object.keys(requestIndexColumns).filter((c) => existing.has(c)),
-    ];
-    const insert = staged.query(
-      `INSERT INTO requests(${preserved.join(',')}) VALUES(${preserved.map(() => '?').join(',')})`,
-    );
-    const search = new SearchIndex(staged);
-    const projected = [
-      'completeness',
-      'search_session_key',
-      'search_output_hash',
-      'search_summary',
-      'stop_reason',
-      ...statisticColumns,
-    ];
-    for (const row of db
-      .query<Record<string, SQLQueryBindings>, []>(
-        `SELECT ${preserved.join(',')} FROM requests ORDER BY received_at,id`,
-      )
-      .iterate()) {
-      const id = Number(row.id);
-      const envelope = JSON.parse(
-        new TextDecoder('utf-8', { fatal: true }).decode(restore(id)),
-      ) as Envelope;
-      const n = normalizeEnvelope(envelope);
-      const projection = projectSearch(envelope, n);
-      const evidence = searchToolEvidence(envelope, n);
-      insert.run(...preserved.map((c) => row[c]));
-      const values = {
-        completeness: n.protocol === 'openai_alpha_search' ? n.completeness : row.completeness,
-        search_session_key: projection?.sessionKey ?? null,
-        search_output_hash: projection?.outputHash ?? null,
-        search_summary: projection
-          ? JSON.stringify({
-              operations: projection.operations,
-              resultCount: projection.resultCount,
-            })
-          : null,
-        stop_reason: n.stopReason?.slice(0, 128) ?? row.stop_reason,
-        ...statistics(n.protocol, envelope.report.usage, envelope.report.cost),
-      };
-      staged
-        .query(`UPDATE requests SET ${projected.map((c) => `${c}=?`).join(',')} WHERE id=?`)
-        .run(...projected.map((c) => values[c as keyof typeof values]), id);
-      // Stored coverage remains valid after retention removed its source parent.
-      const boundary =
-        row.parent_id !== null && row.context_reset === null
-          ? row.previous_response_id
-            ? 0
-            : Number(row.parent_coverage)
-          : null;
-      search.insert(id, n, projection, evidence, boundary);
-    }
-    const counters = statisticColumns.flatMap((c) => [`known_${c}`, `unknown_${c}`]);
-    for (const row of staged
-      .query<Record<string, number>, []>(`SELECT conversation_id AS id,
-      ${statisticColumns.flatMap((c) => [`coalesce(sum(${c}),0) AS known_${c}`, `count(*)-count(${c}) AS unknown_${c}`]).join(',')}
-      FROM requests WHERE conversation_id IS NOT NULL GROUP BY conversation_id`)
-      .iterate())
-      staged
-        .query(`UPDATE conversations SET ${counters.map((c) => `${c}=?`).join(',')} WHERE id=?`)
-        .run(...counters.map((c) => row[c]), row.id);
-    staged.exec(
-      `UPDATE conversations SET ${statisticColumns.map((c) => `${c}=CASE WHEN unknown_${c}=0 THEN known_${c} ELSE NULL END`).join(',')}`,
-    );
-    for (const row of staged.query<{ id: number }, []>('SELECT id FROM conversations').iterate())
-      publishCharges(staged, row.id);
-    const conversationColumns = [
-      ...statisticColumns,
-      ...counters,
-      ...Object.keys(searchConversationColumns),
-      'charge_quota',
-      'known_charge',
-      'charge_partial',
-    ];
-    db.transaction(() => {
-      installConversationSchema(db);
-      for (const row of staged
-        .query<Record<string, SQLQueryBindings>, []>('SELECT * FROM requests')
-        .iterate())
-        db.query(`UPDATE requests SET ${projected.map((c) => `${c}=?`).join(',')} WHERE id=?`).run(
-          ...projected.map((c) => row[c]),
-          row.id,
-        );
-      for (const table of searchTables) {
-        db.exec(`DELETE FROM ${table}`);
-        copyRows(staged, db, table);
-      }
-      for (const row of staged
-        .query<Record<string, SQLQueryBindings>, []>('SELECT * FROM conversations')
-        .iterate())
-        db.query(
-          `UPDATE conversations SET ${conversationColumns.map((c) => `${c}=?`).join(',')} WHERE id=?`,
-        ).run(...conversationColumns.map((c) => row[c]), row.id);
-      db.exec('PRAGMA user_version=7');
     }).immediate();
   } finally {
     staged.close();

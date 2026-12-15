@@ -1,6 +1,6 @@
 # 部署和运维
 
-ContextLedger 服务有现成的 Docker 镜像：`ghcr.io/ca11back/contextledger`，支持 amd64 和 arm64，不需要自己构建。
+当前源码 0.8.0 配套插件 0.3.6。下文示例使用[自行构建的镜像](#构建当前源码的运行镜像)。如使用 GHCR，请先核实具体版本和协议。
 
 ## 快速开始
 
@@ -26,7 +26,7 @@ chmod 600 contextledger/ledger.env
 
 ```yaml
   contextledger:
-    image: ghcr.io/ca11back/contextledger:0.5
+    image: local/contextledger:0.8.0
     container_name: contextledger
     restart: unless-stopped
     networks:
@@ -67,17 +67,7 @@ ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
 
 ## 版本和升级
 
-镜像标签：
-
-| 标签 | 含义 |
-| --- | --- |
-| `0.5` | 0.5 系列的最新修复版，**推荐** |
-| `0.5.0` | 固定这一个版本 |
-| `latest` | 最新版本，可能包含不兼容的变化，不建议用 |
-
-插件和服务端各有版本号，靠上传协议的版本对接，目前只有一版协议。以后协议升级时，新服务端会同时兼容上一版，所以**先升级服务端，再升级插件**。插件 README 里写了它需要的最低服务端版本。
-
-升级到推荐标签以外的系列（比如从 `0.3` 改成 `0.5`）前，先看更新说明。
+本版只接收 wire 3 上传，归档格式为 envelope 2。数据库仅支持 schema 12。旧插件与当前服务不能混用。版本号与上传协议号独立，切换前核对健康检查和插件说明。
 
 ### 构建当前源码的运行镜像
 
@@ -86,25 +76,32 @@ ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
 ```sh
 bun install --frozen-lockfile
 bun run build
-bun run package:runtime --output artifacts/contextledger-0.5.0
-docker build -t local/contextledger:0.5.0 artifacts/contextledger-0.5.0
+bun run package:runtime --output artifacts/contextledger-0.8.0
+docker build -t local/contextledger:0.8.0 artifacts/contextledger-0.8.0
 ```
 
-### 升级桌面阅读索引
+### 从旧版切换
 
-服务端 0.5.0 继续使用 wire-v2，现有采集插件可继续上报。首次打开 schema 8 历史库时，从已有归档重建 schema 9 的轮次与答复索引。旧阅读坐标可以定位到保留的记录。迁移会清理经同一规则确认的历史预热、其专属上传回执和未共享的存储对象；真实续跑、原始请求编号和其余费用保留。为生产升级预留迁移时间和快照空间；先用一致性副本验证历史请求数、归档哈希和按编号定位，再切换采集服务。迁移期间只运行一个生产写入进程。若以已迁移的副本切换，切换前核对线上原库自复制以来的写入、待完成上传和回执。保留原库和切换后写入以备回退。服务端就绪后再启用采集插件 0.3.4，原实例的来源、地址、令牌和名单配置继续使用。使用本地构建的 0.5.0 制品时，将 Compose 的 `image` 指向该制品。
+**旧库需要单独离线迁移。** 服务启动前只读检查库版本，遇到不支持的库会退出。当前源码不含旧库转换器，也不在启动时自动备份或迁移。
 
-### 升级服务端
+1. 安排维护窗口，记录服务镜像、插件版本和配置，确认待完成上传和网关日志覆盖。停采期间可能漏记请求。
+2. 暂停旧插件和旧服务，制作经过验证的一致性快照。保留原始库和 WAL，禁止用空库覆盖原库。
+3. 在独立路径完成一次性数据转换，重建索引。核对请求数、请求编号、问答原文、分支、费用和时间。确认完整性检查通过后才切换。若先前只演练了副本，须补齐演练后写入的数据。
+4. 将配套服务指向验收后的新库。确认 `/healthz` 支持 wire 3，再启用配套插件。用一条可核验请求检查上报、阅读和金额。保留回退所需的旧版本和旧库。
+
+### 同格式升级服务端
+
+下列步骤仅适用于数据库和上传协议均未变化的升级。
 
 1. 记下现在用的镜像版本，回滚时要用：`docker compose images contextledger`。
-2. 拉取新镜像，停掉旧服务：
+2. 准备好新镜像（本地构建可跳过 pull），停掉旧服务：
 
    ```sh
    docker compose pull contextledger
    docker compose stop contextledger
    ```
 
-3. 想另外留一份手动备份的话，用新镜像备份（旧镜像可能还没有备份命令）：
+3. 创建手动备份：
 
    ```sh
    docker compose run --rm --no-deps contextledger bun run server.ts backup /data/backups/before-upgrade-2026-11-19.sqlite
@@ -120,9 +117,9 @@ docker build -t local/contextledger:0.5.0 artifacts/contextledger-0.5.0
 
 停机这段时间插件上传不了，会漏记，挑空闲时段升级。
 
-新版本需要升级数据库格式时，服务会在启动前自动备份一份到 `data/backups/`，备份成功才升级。数据库大的话启动会慢一些，等状态变成 healthy 就好。备份失败（比如磁盘满了、`backups` 目录权限不是 700）时服务直接退出，旧数据不会被改动，解决问题后重新启动即可。自动备份要求数据目录所在的文件系统支持硬链接，普通 Linux 磁盘都可以，部分网络盘不行。
-
 ### 回滚
+
+暂停采集，恢复配套插件与镜像。确认旧服务恢复后再启用旧插件。
 
 - **数据库格式没变**：把 `image` 改回记下的旧版本，`docker compose up -d --no-deps contextledger`。
 - **数据库格式变了**：旧版本读不了新格式，要用升级前的备份。先把 compose 里的 `image` 改回记下的旧版本，再把下面的内容保存成 `rollback.sh`，按你的挂载目录和备份文件名改好路径，用 `bash rollback.sh` 运行。任何一步失败都会停下，不会启动一个空库。不要直接粘贴进终端，`set -e` 出错时会关掉当前终端。
@@ -130,7 +127,7 @@ docker build -t local/contextledger:0.5.0 artifacts/contextledger-0.5.0
   ```sh
   set -eu
   data=contextledger/data
-  snapshot="$data/backups/ledger-schema7-20261119T010000Z.sqlite"   # 换成实际要恢复的备份
+  snapshot="$data/backups/before-upgrade-2026-11-19.sqlite"   # 换成实际要恢复的备份
   sudo test -s "$snapshot"                                           # 文件不存在或为空就停下
 
   docker compose stop contextledger
@@ -165,7 +162,7 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 - 每次用新文件名，目标已存在会拒绝（`backup_destination_exists`）。
 - 备份被强行中断（比如容器被杀、断电）时可能留下 `.contextledger-backup-*.tmp` 文件。确认没有备份命令在运行后，可以把它和同名的 `-wal`、`-shm`、`-journal` 文件一起删掉。
 - 运行时备份期间数据库没法整理日志文件，流量大时可能有几条上传被暂时拒绝（HTTP 507）而漏记。尽量挑空闲时段；不能接受漏记的话，停服务再备份。
-- `backups` 目录权限必须是 700，服务会自动创建。自动备份（升级前那种）只保留最近两份；手动备份不会自动删除，自己清理。
+- `backups` 目录权限必须是 700，服务会自动创建。备份文件需自行清理。目标文件系统需支持硬链接。
 - 备份里是完整的对话内容，和数据库一样要保管好。
 
 恢复：按上面「数据库格式变了」的步骤，把要恢复的备份放回去。
@@ -174,7 +171,7 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 
 `LEDGER_MAX_STORAGE_MB` 只限制数据库本身（含 `-wal`、`-shm`），快满时自动从最旧的记录开始删。备份、日志和镜像另算。
 
-按存储上限 10 GB 估算：数据库本身、保留的两份自动备份、升级时正在写的新备份，每份都可能接近 10 GB，这几项合计约 40 GB。在此之外再给数据库升级留些余量，加上你的手动备份、日志、镜像和同一块盘上的其他服务。调低过存储上限，或者备份来自更大的旧库时，按实际文件大小算。
+额外预留一致性快照、新库、临时文件和回退副本所需空间。按实际大小评估，备份文件不受数据库配额控制。
 
 运行镜像默认设置 `SQLITE_TMPDIR=/data`。SQLite 迁移大量历史记录时会在此目录使用磁盘临时空间，升级前须确认数据卷有足够余量，并且容器内的 Bun 用户可写入。
 
@@ -190,7 +187,7 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 | `LEDGER_SOURCE` | 是 | 数据来源名称，要和插件里填的一致 |
 | `LEDGER_MAX_STORAGE_MB` | 是 | 存储上限，十进制 MB；`10000` 就是 10 GB |
 | `LEDGER_MAX_AGE_DAYS` | 否 | 记录最多保留几天，默认不限 |
-| `LEDGER_DATABASE` | 否 | 数据库路径，镜像里默认 `/data/ledger.sqlite`，自动备份放在同目录的 `backups/` |
+| `LEDGER_DATABASE` | 否 | 数据库路径，镜像里默认 `/data/ledger.sqlite` |
 | `LEDGER_HOST` / `PORT` | 否 | 监听地址和端口，镜像里是 `0.0.0.0:3000` |
 | `LEDGER_MAX_BODY_BYTES` | 否 | 单次上传大小上限，默认 1 MiB |
 | `LEDGER_RESERVE_BYTES` | 否 | 额外预留空间 |
@@ -207,8 +204,6 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 网关配置留空可继续使用归档、读取和费用统计。网关地址、令牌或对账配置有误时，CL 暂停 New API 日志查询与对账，并在网关详情显示固定原因。
 
 CL 的费用展示使用本地归档。对账按日志时间查找缺档候选，手动对账最大选择 24 小时。低频定时对账可用上表设置开启，建议先观察短窗耗时和日志量。确认关掉了消耗日志时，记录核实时间以便界面提示覆盖不足。
-
-0.7.0 的对账表沿用现有 SQLite 版本号。回退时将 Compose 换回旧 CL 镜像，再恢复旧插件版本（如果已升级），继续使用原 SQLite 文件即可保留已归档的对话。
 
 ## 安全
 
@@ -236,7 +231,7 @@ Compose 里把 `image` 换成 `contextledger:local`。
 
 ## 附录：数据校验
 
-源码仓库里的 `scripts/integrity.ts` 可以检查所有数据能否完整还原，镜像里没有，要用和服务**相同版本**的源码运行（不同版本可能会顺手升级数据库格式）。
+源码仓库里的 `scripts/integrity.ts` 可以检查所有数据能否完整还原，镜像里没有，要用和服务**相同版本**的源码运行。
 
 1. 停掉服务。
 2. 复制一份服务用的 `ledger.env`（权限 `0600`），把里面的 `LEDGER_DATABASE` 改成宿主机上数据库文件的绝对路径，其他配置保持不变。

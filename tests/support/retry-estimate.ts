@@ -18,7 +18,7 @@ const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const SELECTED = new Set([
   1, 5, 7, 8, 18, 21, 23, 24, 30, 32, 33, 34, 35, 36, 37, 38, 72, 74, 76, 78, 79, 81, 83, 86, 218,
 ]);
-interface RootMeta extends IndexMeta {
+interface RootMeta extends Pick<IndexMeta, 'source' | 'model' | 'received_at'> {
   id: number;
   body_hash: string;
   body_length: number;
@@ -107,7 +107,7 @@ export function estimateRetry(database: string, maxId = CUTOFF) {
     // restoration, decompression or normalization; concurrent retention fails closed.
     const snapshot = source.transaction(() => {
       const rows = source
-        .query<RootMeta, [number]>(`SELECT id,source,received_at,model,usage_json,cost_json,
+        .query<RootMeta, [number]>(`SELECT id,source,received_at,model,
         body_hash,body_length,storage_mode,conversation_id,turn_index,completeness${version === 4 ? ',retry_of_turn,superseded' : ''}
         FROM requests WHERE id<=? ORDER BY received_at,id`)
         .all(maxId);
@@ -123,7 +123,7 @@ export function estimateRetry(database: string, maxId = CUTOFF) {
       return { rows, conversations };
     })();
     stage.exec(`CREATE TABLE requests(id INTEGER PRIMARY KEY,source TEXT NOT NULL,received_at INTEGER NOT NULL,
-      model TEXT NOT NULL,usage_json TEXT NOT NULL,cost_json TEXT NOT NULL,body_hash TEXT NOT NULL,body_length INTEGER NOT NULL)`);
+      model TEXT NOT NULL,body_hash TEXT NOT NULL,body_length INTEGER NOT NULL)`);
     installConversationSchema(stage);
     const index = new ConversationIndex(stage);
     const baselineStatuses = new Map<number, { error: boolean; partial: boolean }>();
@@ -147,32 +147,31 @@ export function estimateRetry(database: string, maxId = CUTOFF) {
       }
       const envelope = JSON.parse(
         new TextDecoder('utf-8', { fatal: true }).decode(restore(source, meta)),
-      ) as Envelope;
+      ) as Omit<Envelope, 'version'> & { version: 1 | 2 };
       if (
-        envelope.version !== 1 ||
+        (envelope.version !== 1 && envelope.version !== 2) ||
         envelope.source !== meta.source ||
         !envelope.report ||
         !envelope.context
       )
         throw new Error('source_envelope_integrity');
       verified++;
-      const prepared = index.prepare(normalizeEnvelope(envelope), meta);
+      const indexMeta = { ...meta, rawUsage: envelope.report.usage, rawCost: envelope.report.cost };
+      const prepared = index.prepare(normalizeEnvelope({ ...envelope, version: 2 }), indexMeta);
       stage.transaction(() => {
         stage
           .query(
-            'INSERT INTO requests(id,source,received_at,model,usage_json,cost_json,body_hash,body_length) VALUES(?,?,?,?,?,?,?,?)',
+            'INSERT INTO requests(id,source,received_at,model,body_hash,body_length) VALUES(?,?,?,?,?,?)',
           )
           .run(
             meta.id,
             meta.source,
             meta.received_at,
             meta.model,
-            meta.usage_json,
-            meta.cost_json,
             meta.body_hash,
             meta.body_length,
           );
-        index.insert(meta.id, meta, prepared);
+        index.insert(meta.id, indexMeta, prepared);
       })();
     }
     const afterRows = stage

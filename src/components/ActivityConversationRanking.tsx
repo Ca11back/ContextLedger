@@ -173,6 +173,7 @@ export function ActivityConversationRanking({
                   <td className="mono">
                     <time dateTime={new Date(item.lastAt).toISOString()}>
                       {dateTime(item.lastAt)}
+                      {item.timeSource === 'received' ? ' · 收录' : ''}
                     </time>
                   </td>
                   <td className="mono">{count(item.requestCount)}</td>

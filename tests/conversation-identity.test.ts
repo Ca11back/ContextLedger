@@ -1,13 +1,9 @@
 import { expect, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import { hash } from '../src/server/codec';
-import {
-  type IsolationDomain,
-  identityKey,
-  isolationDomain,
-  parseCodexIdentity,
-} from '../src/server/identity';
+import { type IsolationDomain, identityKey, isolationDomain } from '../src/server/identity';
 import { normalizeEnvelope } from '../src/server/normalize';
+import { parseCodexIdentity } from '../src/server/normalize/codex';
 
 const domain: IsolationDomain = {
   source: 'source',
@@ -87,7 +83,7 @@ test('identity bounds apply to full strings, window fallback and display fields'
 
 test('missing user/token ids prevent linking; labels never substitute for IDs', () => {
   const raw: Envelope = {
-    version: 1,
+    version: 2,
     upload_id: 'test',
     source: 'source',
     context: { format: 'openai_responses' },

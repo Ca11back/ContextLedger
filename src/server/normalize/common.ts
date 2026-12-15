@@ -77,6 +77,7 @@ export function roleKind(role: unknown): MessageKind {
           ? 'tool_result'
           : 'other';
 }
+export type InputEnhancer = (item: unknown, message: NormalizedMessage) => void;
 export interface AdapterResult {
   input: NormalizedMessage[];
   output: NormalizedMessage[];

@@ -77,8 +77,8 @@ function hasReplyIdentity(message: NormalizedMessage): boolean {
 
 function* observations(normalized: NormalizedRequest) {
   for (const message of normalized.input)
-    if (message.responsesCompletedStatus && hasReplyIdentity(message)) yield message;
-  if (!normalized.codexCompaction)
+    if (message.declaredComplete && hasReplyIdentity(message)) yield message;
+  if (normalized.requestKind !== 'compaction')
     for (const message of normalized.output) if (hasReplyIdentity(message)) yield message;
 }
 
@@ -86,7 +86,7 @@ function replayable(message: NormalizedMessage): boolean {
   return (
     message.side === 'output' &&
     !message.completed &&
-    message.responsesTextParts?.some((part) => part.text.trim().length) === true
+    message.replayParts?.some((part) => part.text.trim().length) === true
   );
 }
 
@@ -98,15 +98,15 @@ export function replyReplayProjectionCost(normalized: NormalizedRequest): number
     // proof per scope and its preview can take six bytes per UTF-16 code unit.
     bytes += 768;
     if (replayable(message)) bytes += 256 + readingPreviewLimit * 6;
-    else if (message.side === 'input' && message.responsesTextParts)
+    else if (message.side === 'input' && message.replayParts)
       bytes += 256 + Math.min(interactionText(message).length, readingPreviewLimit) * 6;
   }
   return bytes;
 }
 
 function confirms(origin: NormalizedMessage, witness: NormalizedMessage): boolean {
-  const observed = origin.responsesTextParts;
-  const history = witness.responsesTextParts;
+  const observed = origin.replayParts;
+  const history = witness.replayParts;
   return Boolean(
     observed &&
       history &&
@@ -144,7 +144,7 @@ export function indexReplyReplay(
         ? null
         : hash(
             JSON.stringify(
-              message.responsesTextParts?.map(({ kind, text }) => [kind, text]) ?? [
+              message.replayParts?.map(({ kind, text }) => [kind, text]) ?? [
                 'non-text',
                 message.itemHash,
               ],

@@ -10,7 +10,6 @@ import {
   interactionRequestsQuery,
   interactionStepsQuery,
   interactionsQuery,
-  readingLocationQuery,
   requestsQuery,
 } from '../src/client/queries';
 import { initialStart } from '../src/client/reading';
@@ -157,7 +156,7 @@ test('conversation chips describe each criterion and remove only that criterion'
     '最近 7 天',
     '子代理',
     '用户：demo',
-    '令牌：audit',
+    'Key：audit',
     '模型：review',
     '标题：部署记录',
     '费用从高到低',
@@ -385,28 +384,6 @@ test('interaction pages open directly at a request, the start or the latest grou
     '/api/conversations/4/steps?interaction=8&turn=12&view=input',
     '/api/conversations/4/steps?interaction=8&turn=12&view=history',
     '/api/conversations/4/fragments?',
-  ]);
-});
-
-test('legacy conversation and request bookmarks use independent location lookups', async () => {
-  const urls: string[] = [];
-  const original = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    urls.push(String(input));
-    return Response.json(null);
-  }) as typeof fetch;
-  const client = createDashboardQueryClient();
-  try {
-    await client.fetchQuery(readingLocationQuery(10));
-    await client.fetchQuery(readingLocationQuery(10, 8));
-    await client.fetchQuery(readingLocationQuery(10));
-  } finally {
-    globalThis.fetch = original;
-    client.clear();
-  }
-  expect(urls).toEqual([
-    '/api/conversations/10?view=location',
-    '/api/conversations/10?view=location&turn=8',
   ]);
 });
 

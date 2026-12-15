@@ -827,7 +827,7 @@ label.activity-hour:hover .activity-hour-plot {
 }
 .activity-turns ul {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   inline-size: 100%;
   gap: 3px 12px;
 }

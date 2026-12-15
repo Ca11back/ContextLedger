@@ -4,7 +4,7 @@ import { canonicalJson, normalizeEnvelope } from '../src/server/normalize';
 
 function envelope(format: string, body: unknown, response: Record<string, unknown> = {}): Envelope {
   return {
-    version: 1,
+    version: 2,
     source: 'synthetic',
     upload_id: 'synthetic',
     context: { format },
@@ -181,12 +181,12 @@ test('Responses reads interleaved, numbered text and refusal events without doub
     readerText: ['Initial samesame', 'Refusal text'],
     refusal: true,
   });
-  expect(result.output[0]!.responsesTextParts).toBeUndefined();
+  expect(result.output[0]!.replayParts).toBeUndefined();
   expect(result.evidence).toEqual([]);
   const withoutDone = normalize('openai_responses', {}, { events: rawEvents.slice(0, 5) });
   expect(withoutDone.output[0]).toMatchObject({
     readerText: ['Initial samesame', 'Refusal text'],
-    responsesTextParts: [
+    replayParts: [
       { kind: 'text', text: 'Initial samesame', complete: false },
       { kind: 'refusal', text: 'Refusal text', complete: false },
     ],
@@ -1381,4 +1381,110 @@ test('partial Chat prefix stops at unknown content before later completed tool c
   expect(result.output[1]!.kind).toBe('tool_call');
   expect(result.evidence).toEqual([]);
   expect(result.evidenceChain).toBeNull();
+});
+
+test('equal audit semantics for four protocols without requiring any client metadata', () => {
+  const system = '中文回答';
+  const answer = '已解决';
+  const reply = { role: 'assistant', content: answer };
+  const call = { name: 'test', id: 'call-id' };
+  const asParts = (text: string) => [{ text }];
+  const fixtures = [
+    envelope(
+      'openai',
+      {
+        messages: [
+          { role: 'system', content: system },
+          user,
+          {
+            role: 'assistant',
+            tool_calls: [
+              { type: 'function', id: call.id, function: { name: call.name, arguments: '{}' } },
+            ],
+          },
+          { role: 'tool', tool_call_id: call.id, content: 'ok' },
+        ],
+      },
+      { body: { choices: [{ message: reply, finish_reason: 'stop' }] } },
+    ),
+    envelope(
+      'openai_responses',
+      {
+        instructions: system,
+        input: [
+          user,
+          { type: 'function_call', name: call.name, call_id: call.id, arguments: '{}' },
+          { type: 'function_call_output', call_id: call.id, output: 'ok' },
+        ],
+      },
+      responseFinal([responseMessage(answer)]),
+    ),
+    envelope(
+      'claude',
+      {
+        system,
+        messages: [
+          user,
+          { role: 'assistant', content: [{ type: 'tool_use', ...call, input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'ok' }] },
+        ],
+      },
+      { body: { content: [{ type: 'text', text: answer }], stop_reason: 'end_turn' } },
+    ),
+    envelope(
+      'gemini',
+      {
+        systemInstruction: { parts: asParts(system) },
+        contents: [
+          { role: 'user', parts: asParts(user.content) },
+          { role: 'model', parts: [{ functionCall: { ...call, args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { ...call, response: { result: 'ok' } } }] },
+        ],
+      },
+      { body: { candidates: [{ content: { parts: asParts(answer) }, finishReason: 'STOP' }] } },
+    ),
+  ];
+  for (const fixture of fixtures) {
+    fixture.report.startedAt = 1_800_000_000_000;
+    const n = normalizeEnvelope(fixture);
+    expect(n).toMatchObject({
+      identity: null,
+      requestKind: 'turn',
+      startedAt: fixture.report.startedAt,
+      completeness: 'complete',
+      lastUserText: user.content,
+      leadingHistoryCount: 3,
+      answer: { start: 0, incomplete: false },
+    });
+    expect(n.input.map((m) => m.kind)).toEqual(['system', 'user', 'tool_call', 'tool_result']);
+    expect(n.input[0]!.readerText).toEqual([system]);
+    expect(n.input.slice(2).map((m) => m.callId)).toEqual([call.id, call.id]);
+    expect(n.output[0]).toMatchObject({ kind: 'assistant', readerText: [answer] });
+  }
+});
+
+test('unverified client assertions do not suppress billable turns or contaminate other protocols', () => {
+  const declaration = {
+    client_metadata: {
+      'x-codex-turn-metadata': JSON.stringify({
+        thread_id: 'thread',
+        turn_id: 'turn',
+        request_kind: 'prewarm',
+      }),
+    },
+  };
+  const n = normalize(
+    'openai_responses',
+    { ...declaration, input: [user] },
+    responseFinal([responseMessage('real answer')]),
+  );
+  expect(n.requestKind).toBe('turn');
+  expect(n.identity?.turnKey).toBeTruthy();
+  const other = envelope('claude', { ...declaration, messages: [user] });
+  other.report.startedAt = Number.MAX_SAFE_INTEGER;
+  expect(normalizeEnvelope(other)).toMatchObject({
+    identity: null,
+    startedAt: null,
+    requestKind: 'turn',
+  });
 });

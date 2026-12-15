@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  useContext,
   useEffect,
   useEffectEvent,
   useId,
@@ -14,13 +15,14 @@ import { lookupQuery, metricsQuery, uploadsQuery } from '../client/queries';
 import { type AppSearch, validateAppSearch } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
 import type { LookupCandidate } from '../conversation-contracts';
+import { BodyResults, SearchSelection } from './BodySearch';
 import { Icon } from './Icon';
 
 type Navigate = (next: AppSearch) => void;
 
 const searchFields = [
   ['user', '用户'],
-  ['token', '令牌'],
+  ['token', 'Key'],
   ['model', '模型'],
 ] as const;
 
@@ -43,6 +45,9 @@ function SearchBox({
   const container = useRef<HTMLElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const panel = useRef<HTMLElement>(null);
+  const { select } = useContext(SearchSelection);
+  const [bodyMode, setBodyMode] = useState(false);
+  const [term, setTerm] = useState('');
   const activeLookup = useRef('');
   const id = useId();
   const [draft, setDraft] = useState('');
@@ -59,6 +64,7 @@ function SearchBox({
   const cancelLookup = () => {
     activeLookup.current = '';
     setSubmitted('');
+    setTerm('');
   };
   const dismiss = () => {
     cancelLookup();
@@ -94,12 +100,14 @@ function SearchBox({
   }, []);
   const openCandidate = (candidate: LookupCandidate) => {
     finish();
+    select();
     if (candidate.conversationId !== null) {
       if (search.c === candidate.conversationId && search.t === candidate.turnIndex)
         revisitTurn?.();
       go({
         ...search,
         tab: undefined,
+        focus: undefined,
         c: candidate.conversationId,
         t: candidate.turnIndex ?? undefined,
         r: undefined,
@@ -178,18 +186,39 @@ function SearchBox({
           event.preventDefault();
           if (!value) return;
           setExpanded(true);
+          if (bodyMode) {
+            input.current?.focus();
+            setTerm(value);
+            return;
+          }
           activeLookup.current = value;
           if (value === submitted) void lookup.refetch();
           else setSubmitted(value);
         }}
       >
+        <select
+          className="search-mode"
+          value={bodyMode ? 'body' : 'lookup'}
+          aria-label="搜索范围"
+          onChange={(e) => {
+            const body = e.target.value === 'body';
+            cancelLookup();
+            setBodyMode(body);
+            setExpanded(true);
+            input.current?.focus();
+            if (body && value) setTerm(value);
+          }}
+        >
+          <option value="lookup">查找</option>
+          <option value="body">正文</option>
+        </select>
         <label id={id} htmlFor={`${id}-query`} className="sr-only">
-          搜索会话标题、请求编号、用户、令牌或模型
+          {bodyMode ? '搜索提问和答复' : '搜索会话标题、请求编号、用户、Key 或模型'}
         </label>
         <input
           ref={input}
           id={`${id}-query`}
-          name="title"
+          name={bodyMode ? undefined : 'title'}
           type="search"
           value={draft}
           onChange={(event) => {
@@ -199,7 +228,7 @@ function SearchBox({
           }}
           onFocus={() => setExpanded(true)}
           onClick={() => setExpanded(true)}
-          placeholder="搜索会话、用户、Key 或请求编号"
+          placeholder={bodyMode ? '搜索用户提问或模型答复' : '会话标题、用户、Key 或请求编号'}
           aria-controls={showPanel ? `${id}-options` : undefined}
           maxLength={512}
           spellCheck={false}
@@ -212,55 +241,101 @@ function SearchBox({
       </form>
       {showPanel && (
         <section id={`${id}-options`} ref={panel} className="search-panel" aria-label="搜索选项">
-          {submitted && lookup.isFetching ? (
-            <p className="muted" role="status">
-              正在搜索…
-            </p>
-          ) : submitted && lookup.isError ? (
-            <p className="danger" role="alert">
-              {lookup.error.message}
-            </p>
-          ) : submitted && candidates.length > 1 ? (
+          {bodyMode ? (
+            term ? (
+              <BodyResults
+                search={search}
+                query={term}
+                open={(hit) => {
+                  finish();
+                  select(hit);
+                  if (search.c === hit.conversationId && search.t === hit.turnIndex)
+                    revisitTurn?.();
+                  go({
+                    ...search,
+                    tab: undefined,
+                    title: undefined,
+                    c: hit.conversationId,
+                    t: hit.turnIndex,
+                    r: undefined,
+                    focus: 'interaction',
+                  });
+                }}
+              />
+            ) : (
+              <p className="muted small">按回车搜索提问和答复，不含工具结果和携带历史。</p>
+            )
+          ) : (
             <>
-              <p className="muted">这个请求编号对应 {candidates.length} 条记录，选一条打开：</p>
-              <ul>
-                {candidates.map((candidate) => (
-                  <li key={candidate.recordId}>
+              {submitted && lookup.isFetching ? (
+                <p className="muted" role="status">
+                  正在搜索…
+                </p>
+              ) : submitted && lookup.isError ? (
+                <p className="danger" role="alert">
+                  {lookup.error.message}
+                </p>
+              ) : submitted && candidates.length > 1 ? (
+                <>
+                  <p className="muted">这个请求编号对应 {candidates.length} 条记录，选一条打开：</p>
+                  <ul>
+                    {candidates.map((candidate) => (
+                      <li key={candidate.recordId}>
+                        <button
+                          type="button"
+                          className="option"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => openCandidate(candidate)}
+                        >
+                          {dateTime(candidate.auditAt ?? candidate.receivedAt)} · 来源{' '}
+                          {candidate.source}
+                          {candidate.turnIndex
+                            ? ` · 请求步骤 ${candidate.turnIndex}`
+                            : ' · 单条请求'}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+              <ul aria-label="按字段筛选">
+                <li>
+                  <button
+                    type="button"
+                    className="option"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      cancelLookup();
+                      setBodyMode(true);
+                      setTerm(value);
+                      input.current?.focus();
+                    }}
+                  >
+                    搜索正文「{value}」
+                  </button>
+                </li>
+                {searchFields.map(([key, label]) => (
+                  <li key={key}>
                     <button
                       type="button"
                       className="option"
+                      disabled={!canFilterByField}
                       onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => openCandidate(candidate)}
+                      onClick={() => {
+                        finish();
+                        go({ ...search, [key]: value });
+                      }}
                     >
-                      {dateTime(candidate.receivedAt)} · 来源 {candidate.source}
-                      {candidate.turnIndex ? ` · 请求步骤 ${candidate.turnIndex}` : ' · 单条请求'}
+                      按{label}搜索「{value}」
                     </button>
                   </li>
                 ))}
               </ul>
+              {!canFilterByField && (
+                <p className="muted small">用户、Key 和模型筛选最多支持 256 个字符。</p>
+              )}
             </>
-          ) : null}
-          <ul aria-label="按字段筛选">
-            {searchFields.map(([key, label]) => (
-              <li key={key}>
-                <button
-                  type="button"
-                  className="option"
-                  disabled={!canFilterByField}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    finish();
-                    go({ ...search, [key]: value });
-                  }}
-                >
-                  按{label}搜索「{value}」
-                </button>
-              </li>
-            ))}
-          </ul>
-          {!canFilterByField && (
-            <p className="muted small">用户、令牌和模型筛选最多支持 256 个字符。</p>
-          )}
+          )}{' '}
         </section>
       )}
     </search>

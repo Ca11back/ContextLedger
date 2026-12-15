@@ -245,8 +245,7 @@ function emptyReasoning(message: MessageView, pending: boolean) {
 }
 
 type MessageRun =
-  | { type: 'message'; message: MessageView }
-  | { type: 'reasoning'; key: string; count: number };
+  { type: 'message'; message: MessageView } | { type: 'reasoning'; key: string; count: number };
 
 /** Groups consecutive empty reasoning messages into one run; everything else stays as is. */
 export function groupMessages(messages: readonly MessageView[], pendingId?: string): MessageRun[] {

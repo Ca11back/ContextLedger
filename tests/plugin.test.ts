@@ -70,7 +70,7 @@ test('public plugin negotiates safe envelope with one manifest and onlymissing o
         return {
           status: missing.length ? 202 : 200,
           body: {
-            wire_version: 2,
+            wire_version: 3,
             upload_id: manifest.upload_id,
             state: missing.length ? 'partial' : 'complete',
             missing,
@@ -140,7 +140,7 @@ test('public plugin finitebudget leaves explicitpartial, fits allPOSTs and prior
         return {
           status: 202,
           body: {
-            wire_version: 2,
+            wire_version: 3,
             upload_id: manifest.upload_id,
             state: 'partial',
             missing,
@@ -186,7 +186,7 @@ test('plugin reports a bounded failure code while preserving the original except
   };
   expect(() => runInNewContext(code, sandbox)).toThrow(secret);
   let nested: any = {};
-  sandbox.record = nested;
+  sandbox.record = { request: { body: nested } };
   for (let i = 0; i < 100; i++) nested = nested.next = {};
   expect(() => runInNewContext(code, sandbox)).toThrow('contextledger_profile_budget');
   expect(uploads).toHaveLength(3);
@@ -221,7 +221,7 @@ test('a failure on the fourth upload uses only the gateway debug diagnostic', ()
           status: 202,
           body: {
             state: 'partial',
-            wire_version: 2,
+            wire_version: 3,
             upload_id: manifest.upload_id,
             missing_count: 1,
             missing: [0],
@@ -379,11 +379,11 @@ test.each(reportFilterCases)('reporting scope handles %s', (_name, policy, ident
         expect(headers['Content-Type']).toBe('application/json');
         const manifest = JSON.parse(body);
         expect(manifest.op).toBe('manifest');
-        expect(manifest.wire_version).toBe(2);
+        expect(manifest.wire_version).toBe(3);
         return {
           status: 200,
           body: {
-            wire_version: 2,
+            wire_version: 3,
             upload_id: manifest.upload_id,
             state: 'complete',
             missing_count: 0,
@@ -469,7 +469,7 @@ test('Codex prewarm acknowledgements share the same filter at upload and histori
     const context = { format, config: { source: 'source', url: 'http://local', token: 'token' } };
     const report = JSON.parse(JSON.stringify({ request: { body: request }, ...rest }));
     expect(
-      isCodexPrewarm({ version: 1, upload_id: 'test', source: 'source', context, report }),
+      isCodexPrewarm({ version: 2, upload_id: 'test', source: 'source', context, report }),
       label,
     ).toBe(skip);
     const calls: string[] = [];

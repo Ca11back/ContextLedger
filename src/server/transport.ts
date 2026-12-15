@@ -3,7 +3,7 @@ import { decodeParts, hash, type Part, type Prepared, verify } from './codec';
 import { LedgerError } from './errors';
 import type { Ledger } from './storage';
 
-const WIRE_VERSION = 2;
+const WIRE_VERSION = 3;
 export const SUPPORTED_WIRE_VERSIONS: readonly number[] = [WIRE_VERSION];
 
 export type Recipe = (['l', string] | ['r', string, number])[];
@@ -571,7 +571,7 @@ export class Transport {
             ...row,
             hint: JSON.parse(String(row.hint)),
             hint_verified: false,
-            transport: 'assembled-wire-v2',
+            transport: `assembled-wire-v${WIRE_VERSION}`,
           };
         }),
     };

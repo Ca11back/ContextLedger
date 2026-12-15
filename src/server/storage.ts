@@ -4,31 +4,23 @@ import { dirname } from 'node:path';
 import { type Envelope, metadata, object, type RecordMeta } from '../contracts';
 import { backupOpenDatabase, prepareDatabase, readDatabaseVersion } from './backup';
 import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
-import { isCodexPrewarm } from './codex-prewarm';
 import type { Config } from './config';
 import { LedgerError } from './errors';
 import { installGatewayAudit, pruneGatewayAudit } from './gateway-audit-storage';
 import {
   assertInteractions,
   InteractionIndex,
-  installInteractionPromptIndex,
   installInteractionSchema,
   interactionProjectionCost,
 } from './interaction-index';
 import {
   backfillConversations,
-  backfillSearches,
   ConversationIndex,
   installConversationSchema,
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
-import { backfillProcess } from './process-index';
-import {
-  assertCodexReading,
-  migrateCodexContext,
-  migrateConversationReading,
-} from './reading-migration';
+import { assertReadingMembership } from './reading-integrity';
 import { deleteRequestRoot } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
 
@@ -116,11 +108,13 @@ export class Ledger {
       const journal = this.db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
       if (config.database !== ':memory:' && journal?.journal_mode !== 'wal')
         throw new Error('Database requires WAL mode');
-      this.db.exec(`CREATE TABLE IF NOT EXISTS requests (
+      if (version === 0)
+        this.transaction(() => {
+          this.db.exec(`CREATE TABLE IF NOT EXISTS requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT, received_at INTEGER NOT NULL, source TEXT NOT NULL, upload_id TEXT NOT NULL,
       host_request_id TEXT NOT NULL, model TEXT NOT NULL, channel TEXT NOT NULL, user_label TEXT NOT NULL, token_label TEXT NOT NULL,
       outcome TEXT NOT NULL, truncated INTEGER NOT NULL, media INTEGER NOT NULL, duration_ms REAL,
-      usage_json TEXT NOT NULL, cost_json TEXT NOT NULL, body_hash TEXT NOT NULL, body_length INTEGER NOT NULL, wire_manifest_hash TEXT,
+      body_hash TEXT NOT NULL, body_length INTEGER NOT NULL, wire_manifest_hash TEXT,
       storage_mode TEXT NOT NULL CHECK(storage_mode IN ('item_cas','whole_zstd')), payload BLOB NOT NULL,
       UNIQUE(source, upload_id));
       CREATE INDEX IF NOT EXISTS requests_time ON requests(received_at,id);
@@ -139,23 +133,10 @@ export class Ledger {
       CREATE TABLE IF NOT EXISTS pending_pins(upload_id TEXT NOT NULL REFERENCES uploads(upload_id) ON DELETE CASCADE, hash TEXT NOT NULL, length INTEGER NOT NULL, idx INTEGER NOT NULL, priority INTEGER NOT NULL, PRIMARY KEY(upload_id,hash));
       CREATE INDEX IF NOT EXISTS pending_pins_hash ON pending_pins(hash);
       `);
-      if (version === 2 || version === 3 || version === 4) {
-        backfillConversations(this.db, (id) => this.restore(id));
-      } else if (version === 0) {
-        this.transaction(() => {
           installConversationSchema(this.db);
           installInteractionSchema(this.db);
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
-      } else if (version === 9 || version === 10) {
-        migrateCodexContext(this.db, (id) => this.restore(id));
-      } else if (version < SCHEMA_VERSION) {
-        if (version === 5 || version === 6) backfillSearches(this.db, (id) => this.restore(id));
-        migrateConversationReading(this.db, (id) => this.restore(id));
-      } else {
-        installInteractionPromptIndex(this.db);
-      }
-      backfillProcess(this.db, (id) => this.restore(id));
       if (config.gateway) installGatewayAudit(this.db);
       this.hasGatewayAudit = Boolean(
         this.db
@@ -215,7 +196,7 @@ export class Ledger {
       ...this.storageSpace(),
       logical:
         scalar(
-          "SELECT coalesce(sum(length(payload)+length(usage_json)+length(cost_json)+length(CAST(coalesce(response_id,'') AS BLOB))+length(CAST(coalesce(user_id,'') AS BLOB))+length(CAST(coalesce(token_id,'') AS BLOB))+length(CAST(protocol AS BLOB))+length(CAST(last_user_text AS BLOB))+length(CAST(announced_output AS BLOB))+length(CAST(coalesce(previous_response_id,'') AS BLOB))+2048),0) FROM requests",
+          "SELECT coalesce(sum(length(payload)+length(CAST(coalesce(response_id,'') AS BLOB))+length(CAST(coalesce(user_id,'') AS BLOB))+length(CAST(coalesce(token_id,'') AS BLOB))+length(CAST(protocol AS BLOB))+length(CAST(last_user_text AS BLOB))+length(CAST(announced_output AS BLOB))+length(CAST(coalesce(previous_response_id,'') AS BLOB))+2048),0) FROM requests",
         ) +
         scalar('SELECT coalesce(sum(length(compressed)+128),0) FROM objects') +
         scalar(
@@ -234,9 +215,11 @@ export class Ledger {
         scalar('SELECT coalesce(sum(length(CAST(call_id AS BLOB))+256),0) FROM search_links') +
         scalar('SELECT coalesce(sum(length(group_key)+256),0) FROM interaction_groups') +
         scalar('SELECT count(*)*256 FROM interaction_steps') +
+        scalar(
+          'SELECT coalesce(sum(coalesce(length(signature),0)+192),0) FROM body_search_candidates',
+        ) +
         scalar('SELECT coalesce(sum(96+coalesce(length(inputs),0)),0) FROM interaction_process') +
         scalar('SELECT count(*)*256 FROM interaction_input_context') +
-        scalar('SELECT count(*)*128 FROM reading_locations') +
         scalar('SELECT count(*)*768 FROM reply_replay_observations') +
         scalar(
           'SELECT coalesce(sum(length(CAST(preview_json AS BLOB))+256),0) FROM reply_replay_proofs',
@@ -294,7 +277,7 @@ export class Ledger {
     try {
       const parsed = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
       if (
-        parsed.version !== 1 ||
+        parsed.version !== 2 ||
         typeof parsed.upload_id !== 'string' ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
           parsed.upload_id,
@@ -308,17 +291,7 @@ export class Ledger {
         typeof parsed.context !== 'object'
       )
         throw new Error();
-      const allowed = new Set([
-        'format',
-        'path',
-        'model',
-        'upstreamModel',
-        'group',
-        'channel',
-        'attempt',
-        'instance',
-      ]);
-      if (Object.keys(object(parsed.context)).some((key) => !allowed.has(key))) throw new Error();
+      if (!validEnvelopeWrappers(parsed)) throw new Error();
       envelope = parsed as unknown as Envelope;
     } catch {
       throw new LedgerError(400, 'invalid_envelope');
@@ -334,7 +307,6 @@ export class Ledger {
     const prepared = options.prepared ?? (await prepare(bytes, options.forceWhole));
     const meta = metadata(envelope);
     const normalized = normalizeEnvelope(envelope);
-    const codexPrewarm = isCodexPrewarm(envelope);
     const searchProjection = projectSearch(envelope, normalized);
     const searchEvidence = searchToolEvidence(envelope, normalized);
     // Conservative B-tree/WAL expansion reserve; reject an inadmissible single record before deleting history.
@@ -349,7 +321,7 @@ export class Ledger {
         (sum, part) => sum + 3 * Buffer.byteLength(part.callId) + 2048,
         0,
       ) +
-      (codexPrewarm ? 0 : interactionProjectionCost(normalized)) +
+      (normalized.requestKind === 'prewarm' ? 0 : interactionProjectionCost(normalized)) +
       16_384 +
       Buffer.byteLength(normalized.responseId ?? '') +
       Buffer.byteLength(normalized.previousResponseId ?? '') +
@@ -398,7 +370,7 @@ export class Ledger {
     const indexMeta = {
       ...meta,
       rawUsage: envelope.report.usage,
-      codexPrewarm,
+      rawCost: envelope.report.cost,
       searchProjection,
       searchEvidence,
       source: envelope.source,
@@ -450,7 +422,7 @@ export class Ledger {
       }
       const result = this.db
         .query(
-          `INSERT INTO requests(received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,usage_json,cost_json,body_hash,body_length,storage_mode,payload,wire_manifest_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO requests(received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,body_hash,body_length,storage_mode,payload,wire_manifest_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           options.receivedAt ?? committedAt,
@@ -465,8 +437,6 @@ export class Ledger {
           meta.truncated,
           meta.media,
           meta.duration_ms,
-          meta.usage_json,
-          meta.cost_json,
           bodyHash,
           bytes.length,
           prepared.mode,
@@ -564,7 +534,6 @@ export class Ledger {
         this.interactions.remove(requestId);
         this.conversations.remove(requestId);
       },
-      false,
       this.config.gateway ? retention : undefined,
     );
   }
@@ -715,7 +684,7 @@ export class Ledger {
         }
       }
       assertInteractions(this.db);
-      assertCodexReading(this.db);
+      assertReadingMembership(this.db);
       return { checked, mismatches: errors.length, rebuilt: rebuild };
     };
     return rebuild ? this.transaction(check) : this.db.transaction(check).deferred();
@@ -739,5 +708,72 @@ interface InsertOptions {
   completedBy?: string;
   now?: () => number;
 }
+const envelopeKeys = ['version', 'upload_id', 'source', 'context', 'report', 'capture'];
+const captureKeys = [
+  'profile',
+  'input_capture_bytes',
+  'encrypted_content',
+  'response',
+  'lifecycle_residue',
+  'lifecycle_omissions',
+  'request_plugins',
+];
+const contextKeys = ['format', 'model', 'upstreamModel', 'group', 'channelId', 'instanceId'];
+const reportKeys = [
+  'requestId',
+  'user',
+  'token',
+  'startedAt',
+  'durationMs',
+  'firstResponseMs',
+  'request',
+  'response',
+  'usage',
+  'cost',
+  'error',
+  'task',
+];
+const reportWrappers = {
+  user: ['id', 'username'],
+  token: ['id', 'name'],
+  request: ['body', 'media'],
+  response: ['status', 'stream', 'body', 'events', 'truncated'],
+  usage: [
+    'promptTokens',
+    'completionTokens',
+    'cacheTokens',
+    'cacheWriteTokens',
+    'cacheCreationTokens',
+    'cacheCreationTokens5m',
+    'cacheCreationTokens1h',
+    'cacheCreationTokens12h',
+    'inputTokensTotal',
+    'totalTokens',
+    'textInput',
+    'textOutput',
+    'audioInput',
+    'audioOutput',
+    'audioInputTokenCount',
+    'imageOutput',
+    'imageCacheTokens',
+    'imageCount',
+  ],
+  cost: ['quota', 'usd'],
+  error: ['status', 'code', 'type', 'message'],
+  task: ['id', 'status', 'reason', 'finishedAt', 'result'],
+};
+function validEnvelopeWrappers(envelope: Record<string, unknown>) {
+  const allowed = (value: unknown, keys: string[]) =>
+    Object.keys(object(value)).every((key) => keys.includes(key));
+  const report = object(envelope.report);
+  return (
+    allowed(envelope, envelopeKeys) &&
+    allowed(envelope.context, contextKeys) &&
+    allowed(report, reportKeys) &&
+    allowed(envelope.capture, captureKeys) &&
+    allowed(object(report.task).result, ['urls', 'texts', 'truncated']) &&
+    Object.entries(reportWrappers).every(([key, keys]) => allowed(report[key], keys))
+  );
+}
 const metaColumns =
-  'id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,usage_json,cost_json,body_hash,body_length,storage_mode';
+  'id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,audit_at,report_started_at,body_hash,body_length,storage_mode';

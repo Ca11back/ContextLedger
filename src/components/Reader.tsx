@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { CatchBoundary, Link } from '@tanstack/react-router';
 import { lazy, type ReactNode, Suspense, useId, useLayoutEffect, useRef, useState } from 'react';
-import { hasActivityCalendar } from '../client/activity';
 import {
   archivedCostLabel,
   count,
@@ -44,10 +43,6 @@ export function ConversationHeader({
   const models = c.models.join('、') || '未知模型';
   return (
     <header className="reader-head conversation-head">
-      <p className="conversation-reference">
-        <Icon name="sessions" size={14} />
-        会话 #{c.id}
-      </p>
       <div className="conversation-heading">
         <h1 title={title}>{title}</h1>
         {controls}
@@ -68,7 +63,7 @@ export function ConversationHeader({
           </span>
           <span>{count(c.ownTurns)} 条请求</span>
           <span className="cost conversation-cost" title="整段已归档会话的网关计费">
-            会话费用 <b>{archivedCostLabel(c.archivedCost)}</b>
+            整段费用 <b>{archivedCostLabel(c.archivedCost)}</b>
           </span>
         </p>
         <details className="conversation-properties">
@@ -97,16 +92,7 @@ function ConversationMetadata({
   return (
     <div className="conversation-metadata-content">
       <p className="facts">
-        <span>
-          用户 <b>{c.user || '未知'}</b>
-        </span>
-        <span>
-          令牌 <b>{c.token || '未知'}</b>
-        </span>
-        <span>
-          模型 <b>{c.models.join('、') || '未知'}</b>
-          {c.moreModels ? ' 等' : ''}
-        </span>
+        <span>会话 #{c.id}</span>
         {c.inheritedTurns > 0 && (
           <span>
             继承 <b>{c.inheritedTurns}</b> 条请求
@@ -114,7 +100,7 @@ function ConversationMetadata({
         )}
         <span>
           输入 <b title={exactTokens(c.inputTokens)}>{formatTokens(c.inputTokens)}</b> · 输出{' '}
-          <b title={exactTokens(c.outputTokens)}>{formatTokens(c.outputTokens)}</b> tokens
+          <b title={exactTokens(c.outputTokens)}>{formatTokens(c.outputTokens)}</b> Token
         </span>
         {(c.cacheReadTokens != null || c.cacheWriteTokens != null) && (
           <span>
@@ -132,9 +118,7 @@ function ConversationMetadata({
             含联网搜索 <b>{c.searchCount.toLocaleString()}</b> 次
           </span>
         )}
-        <span className="muted">
-          {dateTimeRange(c.firstAt, c.lastAt)} · {count(c.ownTurns)} 条请求
-        </span>
+        <span className="muted">{dateTimeRange(c.firstAt, c.lastAt)}</span>
       </p>
       {detail.subagentOf && (
         <p className="banner">
@@ -353,7 +337,6 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
   if (detail.isPending) return <Loading label="正在打开会话…" />;
   if (detail.isError)
     return <ErrorState error={detail.error} retry={() => void detail.refetch()} />;
-  const c = detail.data.conversation;
   const windowKey = `${instance}:${view.revision}`;
   return (
     <div className="conversation-reader">
@@ -364,11 +347,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
           <JumpControls
             toTop={() => restart({ kind: 'top' })}
             toEnd={() => restart({ kind: 'tail' })}
-            toActivity={
-              hasActivityCalendar(c.firstAt, c.lastAt, c.ownTurns)
-                ? () => setActivityOpen(true)
-                : undefined
-            }
+            toActivity={() => setActivityOpen(true)}
           />
         }
       />
@@ -381,7 +360,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
       />
       {activityOpen && (
         <ActivityDialog
-          conversation={c}
+          conversation={detail.data.conversation}
           search={search}
           dismiss={() => setActivityOpen(false)}
           selectTurn={(turn) => {
@@ -496,7 +475,10 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
         {meta && (
           <p className="facts">
             {title && <span>{meta.model || '未知模型'}</span>}
-            <span>{dateTime(meta.received_at)}</span>
+            <span title={'收录时间 ' + dateTime(meta.received_at)}>
+              {dateTime(meta.audit_at)}
+              {meta.report_started_at === null ? ' · 收录' : ''}
+            </span>
             <span className="mono" title={meta.host_request_id}>
               {shortId(meta.host_request_id || '无请求编号', 10)}
             </span>
@@ -504,14 +486,14 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
               用户 <b>{meta.user_label || '未知'}</b>
             </span>
             <span>
-              令牌 <b>{meta.token_label || '未知'}</b>
+              Key <b>{meta.token_label || '未知'}</b>
             </span>
             {row && (
               <>
                 <span
                   title={`${exactTokens(row.inputTokens) ?? '未知'} → ${exactTokens(row.outputTokens) ?? '未知'}`}
                 >
-                  {formatTokens(row.inputTokens)} → {formatTokens(row.outputTokens)} tokens
+                  {formatTokens(row.inputTokens)} → {formatTokens(row.outputTokens)} Token
                 </span>
                 <span>{duration(row.durationMs)}</span>
                 <span className="cost" title="归档中的网关计费">

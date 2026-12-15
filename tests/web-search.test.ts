@@ -2,7 +2,15 @@ import { afterEach, expect, test } from 'bun:test';
 import type { ActivityOverviewConversations } from '../src/activity-overview-contracts';
 import type { Envelope } from '../src/contracts';
 import { activityOverviewHttp } from '../src/server/activity-overview';
-import { conversationDetail, fragments, requests, turns } from '../src/server/conversation-api';
+import {
+  conversationActivity,
+  conversationDetail,
+  conversations,
+  fragments,
+  requests,
+  turns,
+} from '../src/server/conversation-api';
+import { interactions } from '../src/server/interaction-api';
 import { Ledger } from '../src/server/storage';
 
 const stores: Ledger[] = [];
@@ -56,7 +64,7 @@ function response(
   opts: { thread?: string; session?: string; previous?: string; responseId?: string } = {},
 ): Envelope {
   return {
-    version: 1,
+    version: 2,
     source: 'synthetic',
     upload_id: crypto.randomUUID(),
     context: { format: 'openai_responses', model: 'test-model' },
@@ -97,7 +105,6 @@ function search(
 ): Envelope {
   const envelope = response([], []);
   envelope.context.format = 'openai_alpha_search';
-  envelope.context.path = '/v1/alpha/search';
   envelope.report.startedAt = since + 50;
   envelope.report.cost = cost;
   envelope.report.usage = null;
@@ -197,13 +204,22 @@ test('Code Mode links two exact text parts on one result, including either arriv
   ).toBe(true);
 });
 
-test('rankings charge a verified search once in its own receipt window and drill into that request', async () => {
+test('rankings charge a verified search once in its own audit window and drill into that request', async () => {
   const store = fixture();
   const midnight = Date.UTC(2026, 10, 2);
-  await ingest(store, response([prompt], [execCall]), midnight - 2);
-  const found = await ingest(store, search(), midnight - 1);
-  const consumer = await ingest(store, response([prompt, execCall, execResult()]), midnight);
-  await ingest(store, search(secondText, 'different-session'), midnight - 1);
+  const initial = response([prompt], [execCall]);
+  initial.report.startedAt = midnight - 2;
+  await ingest(store, initial, midnight - 2);
+  const firstSearch = search();
+  firstSearch.report.startedAt = midnight - 1;
+  const followup = response([prompt, execCall, execResult()]);
+  followup.report.startedAt = midnight;
+  const unrelatedSearch = search(secondText, 'different-session');
+  unrelatedSearch.report.startedAt = midnight - 1;
+  const receipt = midnight + 100000;
+  const found = await ingest(store, firstSearch, receipt);
+  const consumer = await ingest(store, followup, receipt);
+  await ingest(store, unrelatedSearch, receipt);
   expect(row(store, found.id).search?.linked?.turnIndex).toBe(row(store, consumer.id).turnIndex!);
 
   async function rank(from: number, to: number, sort = 'cost') {
@@ -257,6 +273,36 @@ test('rankings charge a verified search once in its own receipt window and drill
   });
   expect(complete.items[0]?.searchRecordId).toBeUndefined();
   expect(conversation(store, consumer.id).archivedCost).toEqual(complete.items[0]?.cost);
+
+  const conversationId = row(store, consumer.id).conversationId!;
+  const turnIndex = row(store, consumer.id).turnIndex!;
+  const scope = { from: String(midnight - 1), to: String(midnight - 1) };
+  const match = conversations(store, new URLSearchParams(scope)).rows[0]?.match;
+  expect(match).toMatchObject({
+    at: midnight - 1,
+    timeSource: 'started',
+    turnIndex,
+    searchRecordId: found.id,
+    preview: null,
+    cost: { requestCount: 1, usd: { total: 0.01 } },
+  });
+  const heatmap = conversationActivity(
+    store,
+    conversationId,
+    new URLSearchParams({ ...scope, zone: 'UTC', metric: 'usd' }),
+  );
+  expect('days' in heatmap && heatmap.days[0]?.metricHours?.[23]).toBe(0.01);
+  const options = conversationActivity(
+    store,
+    conversationId,
+    new URLSearchParams({ ...scope, zone: 'UTC', date: '2026-11-01', hour: '23' }),
+  );
+  expect(options).toMatchObject({ turns: [{ turnIndex, searchRecordId: found.id }] });
+  const cards = interactions(store, conversationId, params).interactions;
+  expect(cards.reduce((sum, card) => sum + (card.archivedCost?.requestCount ?? 0), 0)).toBe(3);
+  expect(cards.reduce((sum, card) => sum + (card.archivedCost?.usd.total ?? 0), 0)).toBeCloseTo(
+    0.014,
+  );
 });
 
 test('whole-conversation cost verification keeps safe own fees and the safe unit of an attached search', async () => {
@@ -565,4 +611,30 @@ test('distinguish capture truncation, missing stream terminal, and explicit mode
     stopReason: 'max_output_tokens',
   });
   expect(row(store, failed.id)).toMatchObject({ failed: true, truncated: false });
+});
+
+test('conversation calendar reaches a linked search received after the last direct step', async () => {
+  const store = fixture();
+  await ingest(store, response([prompt], [execCall]), since);
+  const consumer = await ingest(store, response([prompt, execCall, execResult()]), since + 200);
+  const late = search();
+  delete late.report.startedAt;
+  const receipt = since + 86_400_000;
+  await ingest(store, late, receipt);
+  const detail = conversation(store, consumer.id);
+  expect(detail.searchCount).toBe(1);
+  expect(detail.lastAt).toBe(receipt);
+  const days = conversationActivity(
+    store,
+    detail.id,
+    new URLSearchParams({
+      from: String(detail.firstAt),
+      to: String(detail.lastAt),
+      zone: 'UTC',
+      metric: 'quota',
+    }),
+  );
+  expect('days' in days && days.days.flatMap((day) => day.hours).reduce((a, b) => a + b, 0)).toBe(
+    3,
+  );
 });

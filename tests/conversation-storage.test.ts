@@ -1,25 +1,17 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { Envelope } from '../src/contracts';
 import { hash } from '../src/server/codec';
 import type { Config } from '../src/server/config';
-import {
-  conversationActivity,
-  conversationDetail,
-  interactionSteps,
-  lookup,
-  readingLocation,
-} from '../src/server/conversation-api';
+import { conversationDetail, interactionSteps, lookup } from '../src/server/conversation-api';
 import { interactions } from '../src/server/interaction-api';
-import { backfillInteractions } from '../src/server/interaction-index';
-import { requestIndexColumns, SCHEMA_VERSION } from '../src/server/linking';
-import { chainHashes, normalizeEnvelope } from '../src/server/normalize';
+import { SCHEMA_VERSION } from '../src/server/linking';
+import { normalizeEnvelope } from '../src/server/normalize';
 import { interactionText } from '../src/server/reply-reading';
-import { statisticColumns } from '../src/server/statistics';
 import { Ledger } from '../src/server/storage';
 
 const stores: Ledger[] = [],
@@ -91,7 +83,7 @@ function envelope(input: unknown[], answer = 'answer', o: Options = {}): Envelop
     { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: answer }] },
   ];
   return {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
     context: { format: o.format ?? 'openai_responses', model: o.model ?? 'test-model' },
@@ -419,63 +411,6 @@ test('a failed reading index write rolls back source archive, objects and member
   expect(readingMessages(s, saved.id)).toHaveLength(2);
 });
 
-test('schema7 keeps immutable evidence and resumes historical reading index batches', async () => {
-  const c = config();
-  const s = store(c);
-  const options = { thread: 'migration', turn: 'interaction' };
-  const first = await put(s, [user('historical prompt')], 'ordinary result', options);
-  for (let i = 0; i < 18; i++)
-    await putOutput(s, [user('historical prompt')], [surfaced('process', 'commentary')], options);
-  const expectedGroups = s.db.query('SELECT * FROM interaction_groups ORDER BY id').all();
-  const expectedSteps = s.db.query('SELECT * FROM interaction_steps ORDER BY request_id').all();
-  const expectedMessages = readingMessages(s, first.id);
-  const immutable =
-    'SELECT id,host_request_id,upload_id,body_hash,body_length,payload,storage_mode FROM requests ORDER BY id';
-  const roots = s.db.query(immutable).all();
-  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
-  s.db.exec(`
-    DROP TABLE interaction_messages; DROP TABLE interaction_steps; DROP TABLE interaction_groups;
-    ALTER TABLE requests ADD COLUMN incomplete_reason TEXT;
-    ALTER TABLE conversations ADD COLUMN has_partial INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE conversations ADD COLUMN partial_turns INTEGER NOT NULL DEFAULT 0;
-    PRAGMA user_version=7;
-  `);
-  expect(() =>
-    backfillInteractions(s.db, (id) => {
-      if (id === first.id + 16) throw new Error('synthetic interruption');
-      return s.restore(id);
-    }),
-  ).toThrow('synthetic interruption');
-  expect(s.db.query('SELECT count(*) n FROM interaction_steps').get()).toEqual({ n: 16 });
-  expect(s.db.query('PRAGMA user_version').get()).toEqual({ user_version: 7 });
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  const reopened = store(c);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(reopened.db.query('SELECT * FROM interaction_groups ORDER BY id').all()).toEqual(
-    expectedGroups,
-  );
-  expect(reopened.db.query('SELECT * FROM interaction_steps ORDER BY request_id').all()).toEqual(
-    expectedSteps,
-  );
-  expect(readingMessages(reopened, first.id)).toEqual(expectedMessages);
-  expect(reopened.db.query(immutable).all()).toEqual(roots);
-  expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-  expect(
-    reopened.db
-      .query("SELECT 1 FROM pragma_table_info('requests') WHERE name='incomplete_reason'")
-      .get(),
-  ).toBeNull();
-  expect(
-    reopened.db
-      .query(
-        "SELECT name FROM pragma_table_info('conversations') WHERE name IN ('has_partial','partial_turns')",
-      )
-      .all(),
-  ).toEqual([]);
-  expect(reopened.integrity()).toEqual({ checked: 19, mismatches: 0, rebuilt: false });
-});
-
 test('exact prefix chains, same-input retries, edited branches, longest coverage and immutable own turn sequence', async () => {
   const s = store(),
     a = await put(s, [user('a')], 'A'),
@@ -677,40 +612,6 @@ test('retention preserves primary tombstone numbering, declared origins and incr
   expect(s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 0 });
   expect(s.db.query('SELECT count(*) AS n FROM conversation_models').get()).toEqual({ n: 0 });
 });
-function downgrade(s: Ledger) {
-  s.db.exec('DROP INDEX requests_search_output');
-  s.db.exec(
-    'DROP TABLE conversation_models; DROP TABLE threads; DROP TABLE conversations; DROP INDEX requests_evidence; DROP INDEX requests_response; DROP INDEX requests_thread; DROP INDEX requests_session; DROP INDEX requests_parent_thread; DROP INDEX requests_conversation; DROP INDEX requests_parent; DROP INDEX requests_conversation_time; DROP INDEX requests_retry; DROP INDEX requests_parent_eligible; DROP INDEX requests_partial_input;',
-  );
-  for (const col of Object.keys(requestIndexColumns))
-    s.db.exec(`ALTER TABLE requests DROP COLUMN ${col}`);
-  s.db.exec('PRAGMA user_version=2');
-}
-test('v2 restart backfill verifies evidence, preserves bytes and refs, and publishes atomically', async () => {
-  const c = config(),
-    s = store(c);
-  const a = await put(s, [user('a')], 'A');
-  const b = await put(s, [user('a'), assistant('A'), user('b')]);
-  const bytes = s.restore(a.id);
-  downgrade(s);
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  const restarted = store(c);
-  expect(row(restarted, b.id).parent_id).toBe(a.id);
-  expect(restarted.restore(a.id)).toEqual(bytes);
-  expect(restarted.integrity().mismatches).toBe(0);
-  expect(restarted.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  downgrade(restarted);
-  restarted.db.query('UPDATE requests SET body_hash=? WHERE id=?').run('0'.repeat(64), a.id);
-  restarted.close();
-  stores.splice(stores.indexOf(restarted), 1);
-  expect(() => new Ledger(c)).toThrow();
-  const db = new Database(c.database);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
-  expect(db.query("SELECT name FROM sqlite_master WHERE name='conversations'").get()).toBeNull();
-  db.close();
-});
-
 test('longer partial evidence outranks complete ancestor and disappearing parents fail closed', async () => {
   const s = store();
   const first = await put(s, [user('a')], 'A');
@@ -873,97 +774,74 @@ test('real-user title fallback, one-time fill and latest-state retention use bou
   expect(child.last_user_text).toBe('real first');
 });
 
-const schema4Only = [
-  'retry_input_chain',
-  'previous_response_id',
-  'retry_of',
-  'retry_of_turn',
-  'superseded',
-  'continuation_eligible',
-  'last_user_text',
-];
-function downgradeV4(s: Ledger) {
-  s.db.exec(
-    'DROP INDEX requests_partial_input; ALTER TABLE requests DROP COLUMN announced_output; ALTER TABLE requests DROP COLUMN announcements_valid; PRAGMA user_version=4;',
-  );
-}
-function downgradeV3(s: Ledger) {
-  downgradeV4(s);
-  s.db.exec('DROP INDEX requests_retry; DROP INDEX requests_parent_eligible;');
-  for (const column of schema4Only) s.db.exec(`ALTER TABLE requests DROP COLUMN ${column}`);
-  s.db.exec('PRAGMA user_version=3');
-}
-for (const oldVersion of [3, 4] as const)
-  test(`v${oldVersion} rebuild and explicit rebuild preserve immutable roots, CAS, usage, charges, uploads and pins`, async () => {
-    const c = config(),
-      s = store(c);
-    const input = [user(`large root ${'x'.repeat(2500)}`)];
-    const p = await put(s, input, 'P', { thread: 'main' });
-    const retryInput = [...input, assistant('P'), user('next')];
-    const failed = await put(s, retryInput, '', { thread: 'main', error: true });
-    const success = await put(s, retryInput, 'OK', { thread: 'main' });
-    const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
-    expect(objects.length).toBeGreaterThan(0);
-    const firstObject = s.db
-      .query<{ hash: string; length: number }, []>('SELECT hash,length FROM objects LIMIT 1')
-      .get()!;
-    s.db
-      .query(
-        'INSERT INTO uploads(upload_id,source,manifest_hash,manifest,envelope_hash,envelope_bytes,state,created_at,expires_at,updated_at,hint) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-      )
-      .run(
-        'pending-synthetic',
-        'synthetic',
-        'm',
-        '{}',
-        'e',
-        firstObject.length,
-        'partial',
-        1,
-        Date.now() + 60_000,
-        1,
-        '{}',
-      );
-    s.db
-      .query('INSERT INTO pending_pins(upload_id,hash,length,idx,priority) VALUES(?,?,?,?,?)')
-      .run('pending-synthetic', firstObject.hash, firstObject.length, 0, 0);
-    const immutableSQL =
-      'SELECT id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,usage_json,cost_json,body_hash,body_length,wire_manifest_hash,storage_mode,payload FROM requests ORDER BY id';
-    const original = s.db.query(immutableSQL).all(),
-      uploads = s.db.query('SELECT * FROM uploads').all(),
-      pins = s.db.query('SELECT * FROM pending_pins').all();
-    const expectedBytes = s.restore(p.id);
-    if (oldVersion === 3) downgradeV3(s);
-    else downgradeV4(s);
-    s.db
-      .query('UPDATE requests SET conversation_id=999,turn_index=99,parent_id=NULL WHERE id=?')
-      .run(success.id);
-    s.close();
-    stores.splice(stores.indexOf(s), 1);
-    const reopened = store(c);
-    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
-      user_version: SCHEMA_VERSION,
-    });
-    expect(row(reopened, success.id).conversation_id).toBe(row(reopened, p.id).conversation_id);
-    expect(row(reopened, success.id).retry_of).toBe(failed.id);
-    expect(reopened.db.query(immutableSQL).all()).toEqual(original);
-    expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-    expect(reopened.db.query('SELECT * FROM uploads').all()).toEqual(uploads);
-    expect(reopened.db.query('SELECT * FROM pending_pins').all()).toEqual(pins);
-    expect(reopened.restore(p.id)).toEqual(expectedBytes);
-    reopened.rebuildConversations();
-    expect(reopened.db.query(immutableSQL).all()).toEqual(original);
-    expect(reopened.integrity().mismatches).toBe(0);
+test('explicit rebuild preserves immutable roots, CAS, usage, charges, uploads and pins', async () => {
+  const c = config(),
+    s = store(c);
+  const input = [user(`large root ${'x'.repeat(2500)}`)];
+  const p = await put(s, input, 'P', { thread: 'main' });
+  const retryInput = [...input, assistant('P'), user('next')];
+  const failed = await put(s, retryInput, '', { thread: 'main', error: true });
+  const success = await put(s, retryInput, 'OK', { thread: 'main' });
+  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
+  expect(objects.length).toBeGreaterThan(0);
+  const firstObject = s.db
+    .query<{ hash: string; length: number }, []>('SELECT hash,length FROM objects LIMIT 1')
+    .get()!;
+  s.db
+    .query(
+      'INSERT INTO uploads(upload_id,source,manifest_hash,manifest,envelope_hash,envelope_bytes,state,created_at,expires_at,updated_at,hint) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+    )
+    .run(
+      'pending-synthetic',
+      'synthetic',
+      'm',
+      '{}',
+      'e',
+      firstObject.length,
+      'partial',
+      1,
+      Date.now() + 60_000,
+      1,
+      '{}',
+    );
+  s.db
+    .query('INSERT INTO pending_pins(upload_id,hash,length,idx,priority) VALUES(?,?,?,?,?)')
+    .run('pending-synthetic', firstObject.hash, firstObject.length, 0, 0);
+  const immutableSQL =
+    'SELECT id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,body_hash,body_length,wire_manifest_hash,storage_mode,payload FROM requests ORDER BY id';
+  const original = s.db.query(immutableSQL).all(),
+    uploads = s.db.query('SELECT * FROM uploads').all(),
+    pins = s.db.query('SELECT * FROM pending_pins').all();
+  const expectedBytes = s.restore(p.id);
+  s.db
+    .query('UPDATE requests SET conversation_id=999,turn_index=99,parent_id=NULL WHERE id=?')
+    .run(success.id);
+  s.close();
+  stores.splice(stores.indexOf(s), 1);
+  const reopened = store(c);
+  reopened.rebuildConversations();
+  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
+    user_version: SCHEMA_VERSION,
   });
-test('backfill command backs up schema4 before opening and explicitly rebuilds the current schema', async () => {
+  expect(row(reopened, success.id).conversation_id).toBe(row(reopened, p.id).conversation_id);
+  expect(row(reopened, success.id).retry_of).toBe(failed.id);
+  expect(reopened.db.query(immutableSQL).all()).toEqual(original);
+  expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
+  expect(reopened.db.query('SELECT * FROM uploads').all()).toEqual(uploads);
+  expect(reopened.db.query('SELECT * FROM pending_pins').all()).toEqual(pins);
+  expect(reopened.restore(p.id)).toEqual(expectedBytes);
+  reopened.rebuildConversations();
+  expect(reopened.db.query(immutableSQL).all()).toEqual(original);
+  expect(reopened.integrity().mismatches).toBe(0);
+});
+test('backfill command backs up the ledger before explicitly rebuilding it', async () => {
   const c = config(),
     s = store(c);
   const record = await put(s, [user('backup me')], 'OK', { thread: 'main' });
   const bytes = s.restore(record.id);
-  downgradeV4(s);
   s.close();
   stores.splice(stores.indexOf(s), 1);
-  const destination = join(c.database, '..', 'before-v6.sqlite');
+  const destination = join(c.database, '..', 'before-rebuild.sqlite');
   const env = {
     ...process.env,
     LEDGER_DATABASE: c.database,
@@ -981,7 +859,7 @@ test('backfill command backs up schema4 before opening and explicitly rebuilds t
   expect(refused.status).not.toBe(0);
   expect(refused.stderr).toContain('Backup destination exists');
   const unchanged = new Database(c.database, { readonly: true });
-  expect(unchanged.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(unchanged.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(unchanged.query('SELECT body_hash FROM requests WHERE id=?').get(record.id)).toEqual({
     body_hash: hash(bytes),
   });
@@ -994,7 +872,7 @@ test('backfill command backs up schema4 before opening and explicitly rebuilds t
   expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout).schema).toBe(SCHEMA_VERSION);
   const before = new Database(destination, { readonly: true });
-  expect(before.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(before.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
   expect(before.query('SELECT body_hash FROM requests WHERE id=?').get(record.id)).toEqual({
     body_hash: hash(bytes),
   });
@@ -1003,351 +881,6 @@ test('backfill command backs up schema4 before opening and explicitly rebuilds t
   expect(reopened.restore(record.id)).toEqual(bytes);
   expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
 });
-
-function downgradeV5(s: Ledger) {
-  downgradeV6(s);
-  s.db.exec('DROP INDEX conversations_cost');
-  for (const key of statisticColumns) {
-    s.db.exec(`ALTER TABLE requests DROP COLUMN ${key}`);
-    for (const column of [key, `known_${key}`, `unknown_${key}`])
-      s.db.exec(`ALTER TABLE conversations DROP COLUMN ${column}`);
-  }
-  s.db.exec('PRAGMA user_version=5');
-}
-
-function downgradeV6(s: Ledger) {
-  s.db.exec('DROP INDEX requests_search_output');
-  for (const table of [
-    'tool_call_origins',
-    'tool_output_candidates',
-    'tool_output_parts',
-    'search_links',
-  ])
-    s.db.exec(`DROP TABLE ${table}`);
-  for (const column of ['search_session_key', 'search_output_hash', 'search_summary'])
-    s.db.exec(`ALTER TABLE requests DROP COLUMN ${column}`);
-  for (const column of [
-    'search_count',
-    'search_known_charge',
-    'search_unknown_charge',
-    'search_known_charge_usd',
-    'search_unknown_charge_usd',
-  ])
-    s.db.exec(`ALTER TABLE conversations DROP COLUMN ${column}`);
-  s.db.exec('PRAGMA user_version=6');
-}
-
-for (const version of [5, 6]) {
-  test(`schema${version} projects searches atomically without changing membership, evidence, CAS or receipts`, async () => {
-    const c = config();
-    const s = store(c);
-    const input = [user(`migration ${'x'.repeat(2500)}`)];
-    const call = {
-      type: 'function_call',
-      name: 'web.run',
-      call_id: 'migration-call',
-      arguments: '{}',
-    };
-    const initial = envelope(input, '', { thread: 'migration', session: 'migration-session' });
-    initial.report.response = {
-      status: 200,
-      body: { id: 'migration-parent', status: 'completed', output: [call] },
-    };
-    initial.report.cost = { quota: 2, usd: 0.002 };
-    const first = await s.ingest(Buffer.from(JSON.stringify(initial)));
-    const consumer = envelope(
-      [
-        ...input,
-        call,
-        { type: 'function_call_output', call_id: call.call_id, output: 'migration search output' },
-      ],
-      'done',
-      { thread: 'migration', session: 'migration-session' },
-    );
-    consumer.report.cost = { quota: 3, usd: 0.003 };
-    const consumed = await s.ingest(Buffer.from(JSON.stringify(consumer)));
-    const search = envelope([], '', { format: 'openai_alpha_search' });
-    search.report.request = {
-      body: { id: 'migration-session', commands: { search_query: [{ q: 'migration' }] } },
-    };
-    search.report.response = {
-      status: 200,
-      stream: false,
-      body: { output: 'migration search output', results: [{ title: 'source' }] },
-    };
-    search.report.cost = { quota: 5000, usd: 0.01 };
-    const searched = await s.ingest(Buffer.from(JSON.stringify(search)));
-    const cid = row(s, consumed.id).conversation_id;
-    expect(conv(s, cid)).toMatchObject({
-      own_turns: 2,
-      search_count: 1,
-      charge_quota: 5005,
-      charge_usd: 0.015,
-    });
-    const partial = await put(s, [user('truncated')], '', { partial: true });
-    const noTerminal = envelope([user('missing terminal')]);
-    noTerminal.report.response = { status: 200, events: [] };
-    const interrupted = await s.ingest(Buffer.from(JSON.stringify(noTerminal)));
-    const explicitIncomplete = envelope([user('explicit model stop')]);
-    explicitIncomplete.report.response = {
-      status: 200,
-      body: {
-        id: 'explicit-incomplete',
-        status: 'incomplete',
-        incomplete_details: { reason: 'max_output_tokens' },
-        output: [],
-      },
-    };
-    const incomplete = await s.ingest(Buffer.from(JSON.stringify(explicitIncomplete)));
-    // Old adapters considered this terminal a complete capture and missed the stop reason.
-    s.db
-      .query("UPDATE requests SET completeness='complete',stop_reason=NULL WHERE id=?")
-      .run(incomplete.id);
-    const bodies = s.db
-      .query<{ id: number }, []>('SELECT id FROM requests ORDER BY id')
-      .all()
-      .map(({ id }) => ({ id, bytes: s.restore(id) }));
-    if (version === 5) downgradeV5(s);
-    else downgradeV6(s);
-    s.db.query("UPDATE requests SET completeness='partial' WHERE id=?").run(searched.id);
-    const membership = s.db
-      .query(
-        'SELECT id,conversation_id,turn_index,parent_id,parent_coverage,link_rule,retry_of,superseded FROM requests ORDER BY id',
-      )
-      .all();
-    const statuses = s.db
-      .query<{ id: number; completeness: string }, []>(
-        'SELECT id,completeness FROM requests WHERE conversation_id IS NOT NULL ORDER BY id',
-      )
-      .all()
-      .map((projection) =>
-        projection.id === incomplete.id ? { ...projection, completeness: 'partial' } : projection,
-      );
-    const flags = s.db
-      .query('SELECT id,has_error,error_turns FROM conversations ORDER BY id')
-      .all();
-    const threads = s.db.query('SELECT * FROM threads ORDER BY thread_key').all();
-    const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
-    const immutable =
-      'SELECT id,upload_id,body_hash,body_length,usage_json,cost_json,wire_manifest_hash,payload FROM requests ORDER BY id';
-    const roots = s.db.query(immutable).all();
-    const receipts = s.db.query('SELECT * FROM uploads').all();
-    const pins = s.db.query('SELECT * FROM pending_pins').all();
-    s.close();
-    stores.splice(stores.indexOf(s), 1);
-    const reopened = store(c);
-    expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
-      user_version: SCHEMA_VERSION,
-    });
-    expect(
-      reopened.db
-        .query(
-          'SELECT id,conversation_id,turn_index,parent_id,parent_coverage,link_rule,retry_of,superseded FROM requests ORDER BY id',
-        )
-        .all(),
-    ).toEqual(membership);
-    expect(reopened.db.query('SELECT * FROM threads ORDER BY thread_key').all()).toEqual(threads);
-    expect(
-      reopened.db
-        .query('SELECT id,completeness FROM requests WHERE conversation_id IS NOT NULL ORDER BY id')
-        .all(),
-    ).toEqual(statuses);
-    expect(
-      reopened.db.query('SELECT id,has_error,error_turns FROM conversations ORDER BY id').all(),
-    ).toEqual(flags);
-    expect(
-      reopened.db
-        .query('SELECT completeness,stop_reason FROM requests WHERE id=?')
-        .get(incomplete.id),
-    ).toEqual({ completeness: 'partial', stop_reason: 'max_output_tokens' });
-    expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-    expect(reopened.db.query(immutable).all()).toEqual(roots);
-    expect(reopened.db.query('SELECT * FROM uploads').all()).toEqual(receipts);
-    expect(reopened.db.query('SELECT * FROM pending_pins').all()).toEqual(pins);
-    for (const body of bodies) expect(reopened.restore(body.id)).toEqual(body.bytes);
-    expect(row(reopened, searched.id)).toMatchObject({
-      completeness: 'complete',
-      conversation_id: null,
-    });
-    expect(reopened.db.query('SELECT truncated FROM requests WHERE id=?').get(partial.id)).toEqual({
-      truncated: 1,
-    });
-    expect(row(reopened, interrupted.id).completeness).toBe('partial');
-    expect(conv(reopened, cid)).toMatchObject({
-      own_turns: 2,
-      next_turn: 3,
-      search_count: 1,
-      charge_quota: 5005,
-      charge_usd: 0.015,
-    });
-    expect(reopened.db.query('SELECT * FROM search_links').get()).toMatchObject({
-      search_record_id: searched.id,
-      consumer_record_id: consumed.id,
-      item_index: 2,
-      part_index: 0,
-      call_id: call.call_id,
-    });
-    expect(reopened.integrity().mismatches).toBe(0);
-    const plan = reopened.db
-      .query(
-        'EXPLAIN QUERY PLAN SELECT id FROM requests WHERE search_session_key=? AND search_output_hash=? LIMIT 2',
-      )
-      .all('session', 'hash');
-    expect(JSON.stringify(plan)).toContain('requests_search_output');
-    reopened.db.transaction(() => remove(reopened, searched.id)).immediate();
-    expect(conv(reopened, cid)).toMatchObject({
-      own_turns: 2,
-      search_count: 0,
-      charge_quota: 5,
-      charge_usd: 0.005,
-    });
-    expect(row(reopened, first.id).turn_index).toBe(1);
-  });
-}
-
-test('schema5 migration backfills projected statistics from evidence with retained turn IDs', async () => {
-  const c = config();
-  const s = store(c);
-  const input = [user(`first ${'x'.repeat(2500)}`)];
-  const a = await put(s, input, 'A', { thread: 'main' });
-  const env = envelope([...input, assistant('A'), user('second')], 'B', { thread: 'main' });
-  env.report.usage = {
-    promptTokens: 45,
-    cacheTokens: 18,
-    cacheWriteTokens: 7,
-    inputTokensTotal: 60,
-  };
-  env.report.cost = { quota: 50000, usd: 0.1 };
-  const bytes = Buffer.from(JSON.stringify(env));
-  const retained = await s.ingest(bytes);
-  s.db.transaction(() => remove(s, a.id)).immediate();
-  const omittedWrites = envelope([user('no writes')], 'C');
-  omittedWrites.report.usage = { promptTokens: 45, cacheTokens: 18 };
-  const zero = await s.ingest(Buffer.from(JSON.stringify(omittedWrites)));
-  const zeroConversation = row(s, zero.id).conversation_id;
-  downgradeV5(s);
-  s.db
-    .query('UPDATE requests SET usage_json=? WHERE id=?')
-    .run('{"promptTokens":45,"cacheTokens":18}', retained.id);
-  const roots = s.db.query('SELECT * FROM requests').all();
-  const threads = s.db.query('SELECT * FROM threads').all();
-  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
-  const before = conv(s, a.conversation_id);
-  expect(before).toMatchObject({ own_turns: 1, next_turn: 3, charge_quota: 50000 });
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-
-  const reopened = store(c);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  const backupDirectory = join(dirname(c.database), 'backups');
-  const backupNames = readdirSync(backupDirectory);
-  expect(backupNames).toHaveLength(1);
-  const backupPath = join(backupDirectory, backupNames[0]!);
-  expect(statSync(backupDirectory).mode & 0o777).toBe(0o700);
-  expect(statSync(backupPath).mode & 0o777).toBe(0o600);
-  const backup = new Database(backupPath, { readonly: true });
-  try {
-    expect(backup.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
-    expect(backup.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
-    expect(backup.query('SELECT * FROM requests').all()).toEqual(roots);
-    expect(backup.query('SELECT * FROM threads').all()).toEqual(threads);
-    expect(backup.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-    expect(backup.query('SELECT * FROM conversations WHERE id=?').get(a.conversation_id)).toEqual(
-      before,
-    );
-  } finally {
-    backup.close();
-  }
-  expect(
-    reopened.db.query(`SELECT ${Object.keys(roots[0] as object).join(',')} FROM requests`).all(),
-  ).toEqual(roots);
-  expect(reopened.db.query('SELECT * FROM threads').all()).toEqual(threads);
-  expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-  expect(reopened.restore(retained.id)).toEqual(bytes);
-  expect(row(reopened, retained.id)).toMatchObject({
-    conversation_id: a.conversation_id,
-    turn_index: 2,
-    cache_read_tokens: 18,
-    cache_write_tokens: 7,
-    input_total_tokens: 60,
-    charge_usd: 0.1,
-  });
-  expect(conv(reopened, a.conversation_id)).toMatchObject({
-    ...before,
-    cache_read_tokens: 18,
-    cache_write_tokens: 7,
-    input_total_tokens: 60,
-    charge_usd: 0.1,
-  });
-  expect(row(reopened, zero.id)).toMatchObject({ cache_read_tokens: 18, cache_write_tokens: 0 });
-  expect(conv(reopened, zeroConversation)).toMatchObject({
-    cache_read_tokens: 18,
-    cache_write_tokens: 0,
-  });
-  expect(reopened.integrity().mismatches).toBe(0);
-  const future = await put(reopened, [user('unmatched new window')], 'C', { thread: 'main' });
-  expect(future).toMatchObject({ conversation_id: a.conversation_id, turn_index: 3 });
-  reopened.rebuildConversations();
-  const rebuilt = row(reopened, zero.id);
-  expect(rebuilt).toMatchObject({ cache_read_tokens: 18, cache_write_tokens: 0 });
-  expect(conv(reopened, rebuilt.conversation_id)).toMatchObject({ cache_write_tokens: 0 });
-});
-
-test('schema5 publication failure rolls back columns, search projections, statistics and schema version', async () => {
-  const c = config();
-  const s = store(c);
-  await put(s, [user('publish first')]);
-  const last = await put(s, [user('publish last')]);
-  downgradeV5(s);
-  s.db.exec(`CREATE TRIGGER reject_projection BEFORE UPDATE ON requests WHEN NEW.id=${last.id}
-    BEGIN SELECT RAISE(ABORT,'synthetic publication failure'); END`);
-  const roots = s.db.query('SELECT * FROM requests ORDER BY id').all();
-  const conversations = s.db.query('SELECT * FROM conversations ORDER BY id').all();
-  const schema = s.db.query('SELECT * FROM sqlite_master ORDER BY name').all();
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  expect(() => new Ledger(c)).toThrow('synthetic publication failure');
-  const db = new Database(c.database, { readonly: true });
-  try {
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
-    expect(db.query('SELECT * FROM requests ORDER BY id').all()).toEqual(roots);
-    expect(db.query('SELECT * FROM conversations ORDER BY id').all()).toEqual(conversations);
-    expect(db.query('SELECT * FROM sqlite_master ORDER BY name').all()).toEqual(schema);
-  } finally {
-    db.close();
-  }
-});
-
-for (const version of [5, 6])
-  test(`schema${version} migration leaves projections and version untouched when evidence fails verification`, async () => {
-    const c = config();
-    const s = store(c);
-    await put(s, [user('first')]);
-    const last = await put(s, [user('second')]);
-    if (version === 5) downgradeV5(s);
-    else downgradeV6(s);
-    s.db.query('UPDATE requests SET body_hash=? WHERE id=?').run('0'.repeat(64), last.id);
-    const before = s.db.query('SELECT * FROM conversations ORDER BY id').all();
-    const roots = s.db.query('SELECT * FROM requests ORDER BY id').all();
-    s.close();
-    stores.splice(stores.indexOf(s), 1);
-
-    expect(() => new Ledger(c)).toThrow();
-    const db = new Database(c.database, { readonly: true });
-    try {
-      expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: version });
-      expect(db.query('SELECT * FROM conversations ORDER BY id').all()).toEqual(before);
-      expect(db.query('SELECT * FROM requests ORDER BY id').all()).toEqual(roots);
-      expect(
-        db
-          .query("SELECT 1 FROM pragma_table_info('requests') WHERE name='incomplete_reason'")
-          .get(),
-      ).toBeNull();
-      expect(db.query("SELECT 1 FROM sqlite_master WHERE name='search_links'").get()).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
 
 test('incremental previous-response input titles use the first new real user text', async () => {
   const s = store();
@@ -1729,27 +1262,6 @@ test('completed partial-body output cannot use announced ids to accept an edited
   expect(exact.parent_id).toBe(parent.id);
   expect(s.restore(parent.id)).toEqual(bytes);
 });
-test('v4 corrupt evidence never partially publishes newer metadata', async () => {
-  const c = config(),
-    s = store(c);
-  const p = await streamPut(s, [user('base')], announcedEvents('r', 'c'));
-  downgradeV4(s);
-  s.db.query('UPDATE requests SET body_hash=? WHERE id=?').run('0'.repeat(64), p.id);
-  const original = s.db.query('SELECT id,conversation_id,turn_index FROM requests').all();
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  expect(() => new Ledger(c)).toThrow();
-  const db = new Database(c.database);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
-  expect(db.query('SELECT id,conversation_id,turn_index FROM requests').all()).toEqual(original);
-  expect(
-    (db.query('PRAGMA table_info(requests)').all() as { name: string }[]).some(
-      (c) => c.name === 'announced_output',
-    ),
-  ).toBe(false);
-  db.close();
-});
-
 test('announced continuation preserves empty and system-only input parent exclusion', async () => {
   for (const base of [[], [{ role: 'system', content: 'system-only' }]]) {
     const s = store(),
@@ -1819,180 +1331,6 @@ test('complete Codex turns override inferred branches without losing source link
   expect(noDeclaration.conversation_id).toBeNull();
 });
 
-test('schema8 preserves legitimate evidence and positions while unifying scoped steps and purging confirmed warmups', async () => {
-  const c = config();
-  const s = store(c);
-  const scope = { thread: 'migration-thread', turn: 'main-turn', session: 'migration' };
-  const root = await put(s, [user('migration task')], 'working', {
-    ...scope,
-    responseId: 'previous',
-  });
-  const finalBody = envelope([user('follow-up')], '', { ...scope, previous: 'previous' });
-  finalBody.report.response = {
-    status: 200,
-    truncated: false,
-    body: { status: 'completed', output: [surfaced('migration final', 'final_answer')] },
-  };
-  const { id: finalId } = await s.ingest(Buffer.from(JSON.stringify(finalBody)));
-  const nextTurn = await put(s, [user('next client turn')], 'next answer', {
-    ...scope,
-    turn: 'another-turn',
-  });
-  const compact = await putOutput(
-    s,
-    [user('migration task')],
-    [{ type: 'compaction', encrypted_content: 'opaque' }],
-    {
-      ...scope,
-      kind: 'compaction',
-      format: 'openai_responses_compaction',
-    },
-  );
-  const warmBody = envelope([], '', {
-    thread: 'warm-thread',
-    kind: 'prewarm',
-    responseId: 'warm-response',
-  });
-  warmBody.report.response = {
-    status: 200,
-    truncated: false,
-    body: { id: 'warm-response', status: 'completed', output: [] },
-  };
-  warmBody.report.usage = { promptTokens: 8, completionTokens: 0 };
-  const { id: warmId } = await s.ingest(Buffer.from(JSON.stringify(warmBody)));
-  const real = await put(s, [], 'first real answer', {
-    thread: 'warm-thread',
-    turn: 'real',
-    previous: 'warm-response',
-  });
-  expect(real.parent_id).toBeNull();
-  expect(row(s, warmId).conversation_id).toBeNull();
-  const conflictingWarmLabel = await put(s, [user('ordinary usage')], 'actual generated output', {
-    thread: 'different-thread',
-    kind: 'prewarm',
-  });
-  const immutableSQL =
-    'SELECT id,host_request_id,upload_id,body_hash,body_length,usage_json,cost_json,payload FROM requests ORDER BY id';
-  const immutable = s.db
-    .query<{ id: number }, []>(immutableSQL)
-    .all()
-    .filter(({ id }) => id !== warmId);
-  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
-  const legacyBranch = Number(
-    s.db
-      .query(`INSERT INTO conversations(source,user_id,token_id,protocol,title,first_at,last_at,
-    thread_key,own_turns,next_turn,forked_from_conversation,forked_from_turn,known_charge)
-    SELECT source,user_id,token_id,protocol,'legacy false split',received_at,received_at,thread_key,1,2,?,1,2
-    FROM requests WHERE id=?`)
-      .run(root.conversation_id, finalId).lastInsertRowid,
-  );
-  s.db
-    .query('UPDATE requests SET conversation_id=?,turn_index=1 WHERE id=?')
-    .run(legacyBranch, finalId);
-  s.db
-    .query('UPDATE requests SET conversation_id=?,turn_index=2 WHERE id=?')
-    .run(real.conversation_id, warmId);
-  s.db.query("UPDATE requests SET parent_id=?,link_rule='prev_id' WHERE id=?").run(warmId, real.id);
-  s.db.query('UPDATE conversations SET next_turn=3 WHERE id=?').run(real.conversation_id);
-  s.db
-    .query(
-      "UPDATE requests SET conversation_id=NULL,turn_index=NULL,protocol='openai_responses_compaction' WHERE id=?",
-    )
-    .run(compact.id);
-  s.db.exec(`DROP TABLE reading_locations;
-    DROP INDEX threads_fork_origin;
-    ALTER TABLE threads DROP COLUMN fork_conflict;
-    ALTER TABLE threads DROP COLUMN forked_thread_key;
-    ALTER TABLE requests DROP COLUMN codex_compaction;
-    ALTER TABLE requests DROP COLUMN codex_turn_key;
-    ALTER TABLE requests DROP COLUMN codex_prewarm;
-    ALTER TABLE requests DROP COLUMN report_started_at;
-    PRAGMA user_version=8;`);
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  const migrated = store(c);
-  expect(migrated.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(migrated.db.query(immutableSQL).all()).toEqual(immutable);
-  expect(migrated.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-  expect(migrated.integrity().mismatches).toBe(0);
-  const primary = root.conversation_id!;
-  const latest = row(migrated, finalId);
-  expect(latest).toMatchObject({ conversation_id: primary, parent_id: root.id });
-  expect(row(migrated, compact.id).conversation_id).toBe(primary);
-  expect(conv(migrated, primary)).toMatchObject({ own_turns: 4, charge_quota: 8, branch_count: 0 });
-  expect(conv(migrated, real.conversation_id)).toMatchObject({ own_turns: 1, charge_quota: 2 });
-  expect(row(migrated, warmId)).toBeNull();
-  expect(() => migrated.restore(warmId)).toThrow();
-  expect(row(migrated, conflictingWarmLabel.id)).toMatchObject({
-    conversation_id: conflictingWarmLabel.conversation_id,
-  });
-  expect(row(migrated, real.id)).toMatchObject({
-    conversation_id: real.conversation_id,
-    parent_id: null,
-    link_rule: null,
-    previous_response_id: 'warm-response',
-  });
-  expect(
-    interactions(migrated, real.conversation_id!, new URLSearchParams()).interactions[0]?.messages,
-  ).toEqual([expect.objectContaining({ kind: 'assistant', text: 'first real answer' })]);
-  const backupDirectory = join(dirname(c.database), 'backups');
-  const [snapshot] = readdirSync(backupDirectory);
-  const backup = new Database(join(backupDirectory, snapshot!), { readonly: true });
-  try {
-    expect(backup.query('SELECT upload_id FROM requests WHERE id=?').get(warmId)).toEqual({
-      upload_id: warmBody.upload_id,
-    });
-  } finally {
-    backup.close();
-  }
-  expect(readingLocation(migrated, legacyBranch, 1)).toEqual({
-    recordId: finalId,
-    conversationId: primary,
-    turnIndex: latest.turn_index,
-  });
-  expect(readingLocation(migrated, real.conversation_id!, 2)).toBeNull();
-  expect(readingLocation(migrated, primary, nextTurn.turn_index)).toMatchObject({
-    recordId: nextTurn.id,
-    conversationId: primary,
-  });
-  const attribution = lookup(
-    migrated,
-    new URLSearchParams({ q: String(finalBody.report.requestId) }),
-  ).candidates[0];
-  expect(attribution).toMatchObject({
-    recordId: finalId,
-    conversationId: primary,
-    turnIndex: latest.turn_index,
-    interactionId: root.id,
-  });
-  const anchored = interactions(
-    migrated,
-    primary,
-    new URLSearchParams({ anchor: String(latest.turn_index), limit: '1' }),
-  );
-  expect(anchored.anchor).toEqual({ interactionId: root.id, turnIndex: latest.turn_index! });
-  expect(anchored.interactions[0]).toMatchObject({
-    id: root.id,
-    stepCount: 3,
-    messages: expect.arrayContaining([
-      expect.objectContaining({ text: 'migration final', kind: 'assistant' }),
-    ]),
-  });
-  const now = Date.now();
-  const activity = conversationActivity(
-    migrated,
-    primary,
-    new URLSearchParams({ from: String(now - 60 * 60 * 1000), to: String(now), zone: 'UTC' }),
-  );
-  expect(
-    'days' in activity &&
-      activity.days.flatMap(({ hours }) => hours).reduce((sum, n) => sum + n, 0),
-  ).toBe(4);
-  migrated.db.transaction(() => remove(migrated, finalId)).immediate();
-  expect(readingLocation(migrated, legacyBranch, 1)).toBeNull();
-  expect(conv(migrated, primary)).toMatchObject({ own_turns: 3, charge_quota: 6 });
-});
-
 test('Codex reading uses fully evidenced gateway starts without changing exact request anchors', async () => {
   const s = store();
   const scope = { thread: 'late-uploads', turn: 'logical-order' };
@@ -2043,44 +1381,7 @@ test('Codex reading uses fully evidenced gateway starts without changing exact r
   );
 });
 
-test('opening a schema9 ledger preserves unrelated prompt previews and source bytes', async () => {
-  const c = config();
-  const s = store(c);
-  const prompt = { ...user('original'), type: 'message', id: 'original-prompt' };
-  const first = await put(s, [prompt], 'first answer', {
-    thread: 'existing-ledger',
-    turn: 'first',
-  });
-  const second = await put(s, [prompt, user('new prompt')], 'second answer', {
-    thread: 'existing-ledger',
-    turn: 'second',
-    previous: 'unretained-response',
-  });
-  const previewRows = 'SELECT * FROM interaction_messages ORDER BY request_id,side,message_index';
-  const archived = s.db.query(previewRows).all();
-  const originalBytes = s.restore(second.id);
-  s.db.exec('DROP INDEX interaction_messages_input_key');
-  s.db.exec('PRAGMA user_version=9');
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-
-  const reopened = store(c);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(reopened.db.query(previewRows).all()).toEqual(archived);
-  expect(reopened.restore(second.id)).toEqual(originalBytes);
-  expect(readdirSync(dirname(c.database))).toContain('backups');
-  const { interactions: groups } = interactions(
-    reopened,
-    first.conversation_id!,
-    new URLSearchParams(),
-  );
-  expect(groups.map(({ messages }) => messages.map(({ text }) => text))).toEqual([
-    ['original', 'first answer'],
-    ['new prompt', 'second answer'],
-  ]);
-});
-
-test('Codex environment classification repairs legacy displays and handles newly ingested requests', async () => {
+test('Codex environment classification survives rebuilding and handles newly ingested requests', async () => {
   const c = config();
   const s = store(c);
   const text =
@@ -2095,20 +1396,9 @@ test('Codex environment classification repairs legacy displays and handles newly
     thread: 'environment-input',
     turn: 'one',
   });
-  const legacyTitle = text.slice(0, 120);
-  s.db
-    .query('UPDATE conversations SET title=? WHERE id=?')
-    .run(legacyTitle, archived.conversation_id);
-  s.db.query('UPDATE requests SET last_user_text=? WHERE id=?').run(legacyTitle, archived.id);
-  s.db
-    .query("INSERT INTO interaction_messages VALUES (?,'input',0,'prompt',?,0)")
-    .run(archived.id, JSON.stringify({ text }));
   const raw = s.restore(archived.id);
-  s.db.exec('PRAGMA user_version=9');
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-
-  const reopened = store(c);
+  s.rebuildConversations();
+  const reopened = s;
   const cid = archived.conversation_id!;
   const promptTexts = (groupId: number) =>
     interactions(reopened, cid, new URLSearchParams())
@@ -2150,105 +1440,24 @@ test('Codex environment classification repairs legacy displays and handles newly
   expect(outsideCodex.input[0]?.kind).toBe('user');
 });
 
-test('a failed schema8 reading migration publishes neither projections nor a new schema version', async () => {
-  const c = config();
-  const s = store(c);
-  const first = await put(s, [user('verified')], 'answer', {
-    thread: 'migration-rollback',
-    turn: 'a',
-  });
-  const bad = await put(s, [user('corrupt evidence')], 'answer', {
-    thread: 'migration-rollback',
-    turn: 'b',
-  });
-  s.db.query("UPDATE requests SET body_hash='mismatch' WHERE id=?").run(bad.id);
-  s.db.exec('DROP TABLE reading_locations; PRAGMA user_version=8');
-  const before = s.db.query('SELECT * FROM interaction_steps ORDER BY request_id').all();
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  expect(() => new Ledger(c)).toThrow();
-  const db = new Database(c.database, { readonly: true });
-  try {
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 8 });
-    expect(db.query('SELECT * FROM interaction_steps ORDER BY request_id').all()).toEqual(before);
-    expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='reading_locations'").get()).toBeNull();
-    expect(db.query('SELECT turn_index FROM requests WHERE id=?').get(first.id)).toEqual({
-      turn_index: 1,
+test('conversation bounds follow audit time on late insert, rebuild and deletion', async () => {
+  const s = store();
+  const base = Date.now() - 5000;
+  const emit = async (start: number, receipt: number) => {
+    const value = envelope([user('shared thread')], 'answer', {
+      thread: 'audit-bounds',
+      turn: 'shared-turn',
     });
-  } finally {
-    db.close();
-  }
-});
-
-test('schema8 refreshes contradictory Responses evidence before new prefix and response-ID continuations', async () => {
-  const configFile = config();
-  const s = store(configFile);
-  const anchor = await put(s, [user('known anchor')], 'ready', { responseId: 'known' });
-  const text = 'Captured differently in the terminal snapshot';
-  const conflicting = async (prompt: string, previous?: string) => {
-    const e = envelope([user(prompt)], '', { previous });
-    const item = (value: string) => ({
-      ...surfaced(value, 'final_answer'),
-      id: 'msg_stable',
-      status: 'completed',
-    });
-    e.report.response = {
-      status: 200,
-      stream: true,
-      truncated: false,
-      events: [
-        itemDone(0, item('Captured from item done')),
-        {
-          data: {
-            type: 'response.completed',
-            response: { status: 'completed', output: [item(text)] },
-          },
-        },
-      ],
-    };
-    const bytes = Buffer.from(JSON.stringify(e));
-    const { id } = await s.ingest(bytes);
-    const n = normalizeEnvelope(e);
-    return { id, bytes, legacyChain: chainHashes([...n.input, ...n.output]).at(-1)! };
+    value.report.startedAt = start;
+    return s.ingest(Buffer.from(JSON.stringify(value)), { receivedAt: receipt });
   };
-  const prefix = await conflicting('prefix prompt');
-  const incremental = await conflicting('conflicting child', 'known');
-  expect(row(s, prefix.id)).toMatchObject({
-    completeness: 'partial',
-    evidence_chain: null,
-    continuation_eligible: 0,
-  });
-  expect(row(s, incremental.id)).toMatchObject({ parent_id: anchor.id, continuation_eligible: 0 });
-  const stale = s.db.query(`UPDATE requests SET completeness='complete',evidence_count=2,
-    evidence_chain=?,continuation_eligible=1 WHERE id=?`);
-  stale.run(prefix.legacyChain, prefix.id);
-  stale.run(null, incremental.id);
-  s.db.exec('PRAGMA user_version=8');
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  const migrated = store(configFile);
-  expect(migrated.restore(prefix.id)).toEqual(prefix.bytes);
-  expect(migrated.restore(incremental.id)).toEqual(incremental.bytes);
-  expect(row(migrated, prefix.id)).toMatchObject({
-    completeness: 'partial',
-    evidence_chain: null,
-    continuation_eligible: 0,
-  });
-  expect(row(migrated, incremental.id)).toMatchObject({
-    parent_id: anchor.id,
-    continuation_eligible: 0,
-  });
-  const freshPrefix = await put(migrated, [
-    user('prefix prompt'),
-    assistant(text),
-    user('next prompt'),
-  ]);
-  expect(freshPrefix.parent_id).toBeNull();
-  const freshContinuation = await put(migrated, [user('new incremental input')], 'done', {
-    previous: 'known',
-  });
-  expect(freshContinuation).toMatchObject({
-    parent_id: anchor.id,
-    conversation_id: anchor.conversation_id,
-  });
+  const late = await emit(base + 20, base + 1000);
+  const early = await emit(base + 10, base + 2000);
+  const cid = row(s, late.id).conversation_id;
+  expect(row(s, early.id).conversation_id).toBe(cid);
+  expect(conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
+  s.rebuildConversations();
+  expect(conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
+  s.db.transaction(() => remove(s, early.id)).immediate();
+  expect(conv(s, cid)).toMatchObject({ first_at: base + 20, last_at: base + 20 });
 });

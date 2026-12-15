@@ -29,7 +29,7 @@ function env(
 ): Envelope {
   sequence++;
   return {
-    version: 1,
+    version: 2,
     source: 'synthetic-demo',
     upload_id: crypto.randomUUID(),
     context: { format: 'openai_responses', model: sequence % 2 ? 'demo-model-a' : 'demo-model-b' },
@@ -161,7 +161,6 @@ await add(failed);
 function search(output: string) {
   const entry = env([], []);
   entry.context.format = 'openai_alpha_search';
-  entry.context.path = '/v1/alpha/search';
   entry.report.request = {
     body: {
       id: 'demo-session',

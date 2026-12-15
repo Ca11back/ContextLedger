@@ -18,6 +18,7 @@ const endpointNames = [
   'requests',
   'request',
   'lookup',
+  'body_search',
   'record_view',
   'metrics',
   'uploads',

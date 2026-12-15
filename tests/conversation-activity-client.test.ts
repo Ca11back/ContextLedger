@@ -29,10 +29,41 @@ test('calendar preserves zero dates and shares data between daily and weekday vi
       ],
     },
   );
-  expect(activity.days.map((day) => day.total)).toEqual([17, 0, 0, 0, 0, 0, 0, 2, 0]);
-  expect(activity.days[0].hours).toEqual(sample);
+  expect(activity.days.map((day) => day.total.requests)).toEqual([17, 0, 0, 0, 0, 0, 0, 2, 0]);
+  expect(activity.days[0].hours.map((b) => b.requests)).toEqual(sample);
   expect(activity.maxHourly).toBe(8);
-  expect(activity.weekdays[0].filter(Boolean)).toEqual([7, 8, 4]);
-  expect(activity.weekdays.flat().reduce((sum, count) => sum + count, 0)).toBe(activity.total);
+  expect(activity.weekdays[0].map((b) => b.value).filter(Boolean)).toEqual([7, 8, 4]);
+  expect(activity.weekdays.flat().reduce((sum, count) => sum + count.requests, 0)).toBe(
+    activity.total.requests,
+  );
   expect(activity.latestActive?.date).toBe('2026-10-19');
+});
+
+test('metric buckets preserve missing, fallback, zero, and drilldown counts independently', () => {
+  const series = <T>(value: T) => Array.from({ length: 24 }, (_, i) => (i === 8 ? value : 0));
+  const calendar = activityCalendar(
+    new Date(2026, 9, 1).getTime(),
+    new Date(2026, 9, 15).getTime(),
+    {
+      days: [
+        {
+          date: '2026-10-01',
+          hours: series(2),
+          metricHours: series(0),
+          missingHours: series(1),
+          fallbackHours: series(1),
+        },
+        {
+          date: '2026-10-08',
+          hours: series(1),
+          metricHours: series(null),
+          missingHours: series(1),
+        },
+      ],
+    },
+    'usd',
+  );
+  expect(calendar.weekdays[3][8]).toEqual({ requests: 3, value: 0, missing: 2, fallback: 1 });
+  expect(calendar.latestActive?.date).toBe('2026-10-08');
+  expect(calendar.latestActive?.total.value).toBeNull();
 });

@@ -57,17 +57,23 @@ export function TurnMetadata({ turn }: { turn: TurnSummary }) {
             <dd>{turn.model}</dd>
           </>
         )}
+        <dt>请求开始</dt>
+        <dd>
+          {turn.timeSource === 'started' && turn.auditAt !== undefined
+            ? dateTime(turn.auditAt)
+            : '未知'}
+        </dd>
         <dt>收录时间</dt>
         <dd>{dateTime(turn.receivedAt)}</dd>
         <dt>输入 / 输出</dt>
         <dd
-          title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} tokens`}
+          title={`${exactTokens(turn.inputTokens) ?? '未知'} → ${exactTokens(turn.outputTokens) ?? '未知'} Token`}
         >
           {tokens(turn.inputTokens, turn.outputTokens)}
         </dd>
         <dt>耗时</dt>
         <dd>{duration(turn.durationMs)}</dd>
-        <dt>网关计费</dt>
+        <dt>费用</dt>
         <dd className="cost">{requestCostLabel(turn.charge, turn.chargeUsd)}</dd>
         {turnCache && (
           <>
@@ -77,13 +83,13 @@ export function TurnMetadata({ turn }: { turn: TurnSummary }) {
               {turn.cacheWriteTokens != null && (
                 <span title={exactTokens(turn.cacheWriteTokens)}>
                   {' · 写入 '}
-                  {formatTokens(turn.cacheWriteTokens)} tokens
+                  {formatTokens(turn.cacheWriteTokens)} Token
                 </span>
               )}
               {turn.inputTotalTokens != null && (
                 <span title={exactTokens(turn.inputTotalTokens)}>
                   {' · 总输入 '}
-                  {formatTokens(turn.inputTotalTokens)} tokens
+                  {formatTokens(turn.inputTotalTokens)} Token
                 </span>
               )}
             </dd>
@@ -173,7 +179,7 @@ export function TurnBlock({
           <div className="turn-head">
             <strong className="turn-label">请求步骤 {turn.turnIndex}</strong>
             {anchored && <span className="found">已定位</span>}
-            <span>{clock(turn.receivedAt)}</span>
+            <span>{clock(turn.auditAt ?? turn.receivedAt)}</span>
             <span className="cost" title="归档中的网关计费">
               {requestCostLabel(turn.charge, turn.chargeUsd)}
             </span>

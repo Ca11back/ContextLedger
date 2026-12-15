@@ -227,7 +227,7 @@ test('complete Responses retains effective response-only tools and all text/cust
   expect(result.report.request.body.tools).toBeUndefined();
   expect(result.capture.response.omitted_events).toBe(input.response.events.length);
   expect(result.capture.response.retained_events).toBe(0);
-  expect(result.capture.original_report_bytes).toBe(Buffer.byteLength(original));
+  expect(result.capture.input_capture_bytes).toBe(Buffer.byteLength(original));
 });
 test('structured encryption stripping is recursive, counts encoded value bytes, leaves ordinary strings unchanged', () => {
   const ordinary = '{"encrypted_content":"ordinary tool argument"}';
@@ -256,7 +256,7 @@ test('structured encryption stripping is recursive, counts encoded value bytes, 
       'answer',
     ].reduce((sum, value) => sum + Buffer.byteLength(JSON.stringify(value)), 0),
   );
-  expect(result.capture.original_report_bytes).toBe(Buffer.byteLength(input));
+  expect(result.capture.input_capture_bytes).toBe(Buffer.byteLength(input));
   expect(result.report.request.body.nested[0].text).toBe(ordinary);
   expect(result.report.response.body.summary).toBe('readable');
   expect(JSON.stringify(record)).toBe(input);
@@ -273,7 +273,7 @@ function envelopeFor(
   });
 }
 
-test('wire 2 report keeps offline metadata and replaces raw plugin diagnostics with a summary', () => {
+test('wire 3 selects only archive wrappers while keeping protocol data and plugin evidence', () => {
   const record = {
     ...fixture(),
     requestPlugins: [
@@ -303,18 +303,16 @@ test('wire 2 report keeps offline metadata and replaces raw plugin diagnostics w
   const channel = { id: 7, type: 1 };
   const instance = { id: 'fixture-instance', name: 'Fixture' };
   const envelope = envelopeFor(record, { path: '/v1/responses', attempt: 3, channel, instance });
-  expect(envelope.version).toBe(1);
+  expect(envelope.version).toBe(2);
   expect(envelope.context).toEqual({
     format: 'openai_responses',
-    path: '/v1/responses',
-    channel,
-    attempt: 3,
-    instance,
+    channelId: 7,
+    instanceId: 'fixture-instance',
   });
   expect(envelope.report.requestPlugins).toBeUndefined();
   expect(envelope.report.futureHostField).toBeUndefined();
-  expect(envelope.report.response.contentType).toBe('text/event-stream');
-  expect(envelope.report.response.bytes).toBe(123);
+  expect(envelope.report.response.contentType).toBeUndefined();
+  expect(envelope.report.response.bytes).toBeUndefined();
   expect(envelope.report.response.body.future_final).toBe('preserved');
   expect(envelope.report.usage).toEqual(record.usage);
   expect(envelope.report.cost).toEqual(record.cost);
@@ -328,7 +326,7 @@ test('wire 2 report keeps offline metadata and replaces raw plugin diagnostics w
     truncated: false,
   });
   expect(JSON.stringify(envelope)).not.toContain('PRIVATE_');
-  expect(envelope.capture.original_report_bytes).toBe(Buffer.byteLength(before));
+  expect(envelope.capture.input_capture_bytes).toBe(Buffer.byteLength(JSON.stringify(fixture())));
   expect(JSON.stringify(record)).toBe(before);
 });
 

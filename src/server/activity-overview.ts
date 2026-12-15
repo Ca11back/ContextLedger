@@ -7,7 +7,15 @@ import type {
   ActivityOverviewSort,
   ActivityOverviewUsers,
 } from '../activity-overview-contracts';
-import { activityDays, activityRange } from './activity-time';
+import type { ActivityMetric } from '../conversation-contracts';
+import {
+  type ActivityDb,
+  activityDays,
+  activityMetric,
+  activityMetricColumns,
+  activityRange,
+  auditTimeSource,
+} from './activity-time';
 import {
   archivedCostSql,
   archivedCostView,
@@ -23,9 +31,8 @@ import type { Ledger } from './storage';
 
 const PAGE_SIZE = 50;
 const CONVERSATION_LIMIT = 5;
-const DATE_RANGE = 'received_at BETWEEN ? AND ?';
+const DATE_RANGE = 'audit_at BETWEEN ? AND ?';
 const USER_MATCH = 'source=? AND user_id IS ?';
-const REQUESTS_IN_RANGE = 'requests INDEXED BY requests_time';
 type Args = (number | string | null)[];
 
 function overviewView(params: URLSearchParams) {
@@ -36,6 +43,7 @@ function overviewView(params: URLSearchParams) {
   if (view === 'keys') allowed.push('costFrom', 'costTo', 'selectedTokenId');
   if (view !== 'users') allowed.push('source', 'userId');
   if (view === 'heatmap' || view === 'conversations') allowed.push('tokenId');
+  if (view === 'heatmap') allowed.push('metric');
   if (view === 'conversations') allowed.push('sort');
   for (const key of params.keys()) {
     if (!allowed.includes(key) || params.getAll(key).length !== 1) bad();
@@ -77,7 +85,7 @@ function overviewUsers(
     .query<UserDb, Args>(
       `SELECT id, source, user_id, user_label FROM requests
       JOIN (
-        SELECT MAX(id) AS latest_id FROM ${REQUESTS_IN_RANGE}
+        SELECT MAX(id) AS latest_id FROM requests
         WHERE ${DATE_RANGE} GROUP BY source,user_id
         ${after === null ? '' : 'HAVING latest_id<?'} ORDER BY latest_id DESC LIMIT ?
       ) ON id=latest_id ORDER BY id DESC`,
@@ -124,13 +132,13 @@ function overviewKeys(
   const costs = archivedCostSql(
     safeAmountSql('charge_quota'),
     safeAmountSql('charge_usd'),
-    costBounds ? 'received_at BETWEEN ?1 AND ?2' : '1',
+    costBounds ? 'audit_at BETWEEN ?1 AND ?2' : '1',
   );
   const costArgs = costBounds ?? [];
   const keys = (where: string, having: string) => `SELECT id, token_id, token_label,
     costCount, quotaTotal, quotaCount, usdTotal, usdCount FROM requests
     JOIN (
-      SELECT MAX(id) AS latest_id, ${costs} FROM ${REQUESTS_IN_RANGE}
+      SELECT MAX(id) AS latest_id, ${costs} FROM requests
       WHERE ${DATE_RANGE} AND ${USER_MATCH}${where} GROUP BY token_id
       ${having} ORDER BY latest_id DESC LIMIT ?
     ) ON id=latest_id ORDER BY id DESC`;
@@ -158,11 +166,13 @@ function overviewHeatmap(
   where: string,
   args: Args,
   clock: Intl.DateTimeFormat,
+  metric: ActivityMetric,
 ): ActivityOverviewHeatmap {
-  const rows = store.db.query<{ received_at: number }, Args>(
-    `SELECT received_at FROM ${REQUESTS_IN_RANGE} WHERE ${where}`,
+  const rows = store.db.query<ActivityDb, Args>(
+    `SELECT r.audit_at, r.report_started_at, ${activityMetricColumns(metric)}
+      FROM requests r WHERE ${where} ORDER BY r.audit_at,r.id`,
   );
-  return activityDays(clock, rows.iterate(...args));
+  return activityDays(clock, rows.iterate(...args), metric);
 }
 
 function overviewConversations(
@@ -181,24 +191,24 @@ function overviewConversations(
   const cost = store.db
     .query<CostTotalsRow, Args>(
       `SELECT ${archivedCostSql(safeAmountSql('charge_quota'), safeAmountSql('charge_usd'))}
-       FROM ${REQUESTS_IN_RANGE} WHERE ${where}`,
+       FROM requests WHERE ${where}`,
     )
     .get(...args)!;
   // Summing as REAL avoids SQLite integer overflow. Safe integer totals remain exact.
   const items = store.db
     .query<
-      Omit<ActivityOverviewConversation, 'cost' | 'searchRecordId'> &
-        CostTotalsRow & { searchRecordId: number | null },
+      Omit<ActivityOverviewConversation, 'cost' | 'searchRecordId' | 'timeSource'> &
+        CostTotalsRow & { searchRecordId: number | null; report_started_at: number | null },
       Args
     >(
       `WITH scoped AS (
-        SELECT id, conversation_id, turn_index, received_at, input_total_tokens, output_tokens,
+        SELECT id, conversation_id, turn_index, audit_at, report_started_at, input_total_tokens, output_tokens,
           ${safeAmountSql('charge_quota')} AS quota, ${safeAmountSql('charge_usd')} AS usd
-        FROM ${REQUESTS_IN_RANGE}
+        FROM requests
         WHERE ${where}
       ), matching AS (
         SELECT COALESCE(r.conversation_id, consumer.conversation_id) AS conversationId,
-          r.id AS requestId, r.received_at AS lastAt,
+          r.id AS requestId, r.audit_at AS lastAt, r.report_started_at,
           COALESCE(r.turn_index, consumer.turn_index) AS turnIndex,
           CASE WHEN r.turn_index IS NULL THEN r.id END AS searchRecordId,
           CASE WHEN r.turn_index IS NOT NULL THEN r.input_total_tokens END AS inputTokens,
@@ -210,7 +220,7 @@ function overviewConversations(
         LEFT JOIN requests consumer ON consumer.id=l.consumer_record_id
         WHERE conversationId IS NOT NULL AND turnIndex IS NOT NULL
       ), ranked AS (
-        SELECT conversationId, requestId, lastAt, turnIndex, searchRecordId,
+        SELECT conversationId, requestId, lastAt, report_started_at, turnIndex, searchRecordId,
           COUNT(*) FILTER (WHERE searchRecordId IS NULL) OVER own AS requestCount,
           COUNT(*) FILTER (WHERE searchRecordId IS NULL) OVER own
             - COUNT(inputTokens + outputTokens) OVER own AS missingUsageRequests,
@@ -224,14 +234,14 @@ function overviewConversations(
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         )
       ), leaders AS (
-        SELECT conversationId, requestId, lastAt, turnIndex, searchRecordId, requestCount,
+        SELECT conversationId, requestId, lastAt, report_started_at, turnIndex, searchRecordId, requestCount,
           missingUsageRequests, costCount, quotaCount, usdCount, usdTotal,
           ${safeAmountSql('quotaTotal')} AS quotaTotal,
           CASE WHEN knownTokens<=${Number.MAX_SAFE_INTEGER} THEN knownTokens END AS totalTokens
         FROM ranked WHERE position=1${sort === 'cost' ? '' : ' AND requestCount>0'}
         ORDER BY ${order} LIMIT ?
       )
-      SELECT conversationId, title, lastAt, turnIndex, searchRecordId, requestCount,
+      SELECT conversationId, title, lastAt, report_started_at, turnIndex, searchRecordId, requestCount,
         missingUsageRequests, totalTokens, costCount, quotaTotal, quotaCount, usdTotal, usdCount
       FROM leaders JOIN conversations ON conversations.id=conversationId ORDER BY ${order}`,
     )
@@ -240,6 +250,7 @@ function overviewConversations(
     items: items.map((item) => ({
       conversationId: item.conversationId,
       lastAt: item.lastAt,
+      timeSource: auditTimeSource(item.report_started_at),
       turnIndex: item.turnIndex,
       ...(item.searchRecordId !== null && { searchRecordId: item.searchRecordId }),
       requestCount: item.requestCount,
@@ -295,7 +306,7 @@ function activityOverview(store: Ledger, params: URLSearchParams) {
     if (sort !== 'recent' && sort !== 'tokens' && sort !== 'cost') bad();
     return overviewConversations(store, where, args, sort);
   }
-  return overviewHeatmap(store, where, args, clock);
+  return overviewHeatmap(store, where, args, clock, activityMetric(params));
 }
 
 export function activityOverviewHttp(request: Request, store: Ledger) {

@@ -29,6 +29,7 @@ import {
 } from '../src/client/queries';
 import { type AppSearch, appSearchSchema } from '../src/client/search';
 import type { MessageView } from '../src/client/transcript';
+import { SearchSelection } from '../src/components/BodySearch';
 import { CaughtError } from '../src/components/Feedback';
 import { InteractionCard } from '../src/components/InteractionReader';
 import { InteractionRequests } from '../src/components/InteractionRequests';
@@ -639,10 +640,10 @@ test('step headings expose both cost units or their missing state while the deta
   expect(quotaOnly).not.toContain('$');
   const usdOnly = renderTurnView(summaryOf({ charge: null, chargeUsd: 0.5 }), [reply]);
   expect(usdOnly).toContain('>$0.50 · quota 未知</span>');
-  expect(known).toContain('<dd title="1235999 → 1000 tokens">1.23M → 1000 tokens</dd>');
+  expect(known).toContain('<dd title="1235999 → 1000 Token">1.23M → 1000 Token</dd>');
   expect(known).toContain('<span title="142000">缓存命中 142K（95%）</span>');
-  expect(known).toContain('<span title="1234"> · 写入 1.23K tokens</span>');
-  expect(known).toContain('<span title="149000"> · 总输入 149K tokens</span>');
+  expect(known).toContain('<span title="1234"> · 写入 1.23K Token</span>');
+  expect(known).toContain('<span title="149000"> · 总输入 149K Token</span>');
   const unknown = renderTurnView(
     summaryOf({ charge: null, chargeUsd: null, cacheReadTokens: null, inputTotalTokens: null }),
     [reply],
@@ -789,7 +790,7 @@ test('conversation header totals cost, quota and cache with the gateway note', (
     '<b>已知合计 $0.060 · 30,000 quota，USD 有 1 条费用未知</b>',
   );
   expect(html).toContain(
-    '输入 <b title="1999999">1.99M</b> · 输出 <b title="1011">1.01K</b> tokens',
+    '输入 <b title="1999999">1.99M</b> · 输出 <b title="1011">1.01K</b> Token',
   );
   expect(html).toContain(
     '缓存读取 <b title="9000">9K</b> · 写入 <b title="1234">1.23K</b> · 命中率 90%',
@@ -989,8 +990,8 @@ function viewOf(path: string[], extra: Partial<RecordView>): RecordView {
       truncated: 0,
       media: 0,
       duration_ms: null,
-      usage_json: '{}',
-      cost_json: '{}',
+      audit_at: 1,
+      report_started_at: null,
       body_hash: '',
       body_length: 0,
       storage_mode: 'item_cas',
@@ -1397,6 +1398,90 @@ test('management navigation marks one current page, including links with obsolet
       const marked = [...nav.matchAll(/<a\b[^>]*aria-current="page"[^>]*>/g)];
       expect(marked.map(([link]) => link.match(/aria-label="([^"]+)"/)?.[1])).toEqual([current]);
     }
+  } finally {
+    client.clear();
+  }
+});
+
+test('filtered conversation rows show the latest prompt, matched cost and exact interaction', () => {
+  const row = rowOf({
+    id: 17,
+    title: '最初的问题',
+    charge: 1000,
+    chargeUsd: 1,
+    match: {
+      at: Date.UTC(2026, 11, 11),
+      timeSource: 'received',
+      turnIndex: 2,
+      preview: '最新的问题',
+      cost: costFixture(900, 0.9),
+    },
+  });
+  const html = renderConversationList({ model: 'B' }, [row]);
+  expect(html).toContain('范围费用 $0.90 · 900 quota');
+  expect(html).toContain('title="整段费用：$1.00 · 1,000 quota"');
+  expect(html).toContain('最新的问题');
+  expect(html).toContain('title="收录时间 ');
+  expect(html).toContain('focus=interaction');
+  expect(html).toContain('t=2');
+  const plain = renderConversationList({}, [row]);
+  expect(plain).not.toContain('范围费用');
+  expect(plain).toContain('最新的问题');
+});
+
+test('a selected search hit highlights literal source only in the matched message and shows round fees', () => {
+  const client = createDashboardQueryClient();
+  const text = '<i>中文</i>';
+  const hit = {
+    conversationId: 3,
+    interactionId: 4,
+    turnIndex: 2,
+    recordId: 92,
+    messageId: '92:output:0',
+    messageIndex: 0,
+    role: 'assistant' as const,
+    at: 1,
+    timeSource: 'started' as const,
+    excerpt: { text, start: 0, matchStart: 3, matchEnd: 5 },
+    textContinuation: 'signed-token',
+    messageCursor: null,
+  };
+  const summary: InteractionSummary = {
+    id: 4,
+    firstTurn: 1,
+    firstAt: 0,
+    lastAt: 1,
+    stepCount: 2,
+    hasProcess: false,
+    failed: false,
+    messages: [
+      { ...readingMessage, id: '91:input:0', kind: 'user', turnIndex: 1, text },
+      { ...readingMessage, id: hit.messageId, kind: 'assistant', turnIndex: 2, text },
+    ],
+    messageCursor: null,
+    archivedCost: costFixture(900, 0.9),
+  };
+  try {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <WithRouter>
+          <SearchSelection value={{ hit, select: () => {} }}>
+            <InteractionCard
+              id={3}
+              summary={summary}
+              focused
+              search={{ c: 3, t: 2, focus: 'interaction' }}
+              branches={new Map()}
+              openRaw={() => {}}
+            />
+          </SearchSelection>
+        </WithRouter>
+      </QueryClientProvider>,
+    );
+    expect(html).toContain('本轮 $0.90 · 900 quota');
+    expect(html).toContain('&lt;i&gt;<mark>中文</mark>&lt;/i&gt;');
+    expect(html.match(/<mark>/g)).toHaveLength(1);
+    expect(html).not.toContain('signed-token');
   } finally {
     client.clear();
   }

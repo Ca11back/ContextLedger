@@ -29,58 +29,8 @@ export function interactionPreview(message: NormalizedMessage): InteractionPrevi
   };
 }
 
-const deferredReasons = new Set([
-  'tool_use',
-  'tool_calls',
-  'function_call',
-  'pause_turn',
-  'CONTINUATION',
-]);
-
-const incompleteReasons: Record<string, Set<string>> = {
-  openai: new Set(['length', 'content_filter']),
-  claude: new Set(['max_tokens', 'model_context_window_exceeded']),
-  gemini: new Set([
-    'MAX_TOKENS',
-    'SAFETY',
-    'RECITATION',
-    'LANGUAGE',
-    'OTHER',
-    'BLOCKLIST',
-    'PROHIBITED_CONTENT',
-    'SPII',
-    'MALFORMED_FUNCTION_CALL',
-    'UNEXPECTED_TOOL_CALL',
-    'IMAGE_SAFETY',
-    'IMAGE_PROHIBITED_CONTENT',
-    'IMAGE_OTHER',
-    'NO_IMAGE',
-    'IMAGE_RECITATION',
-  ]),
-  openai_responses: new Set(['max_output_tokens', 'content_filter']),
-};
-
 export function protocolAnswerStart(normalized: NormalizedRequest): number {
-  const { output, protocol, stopReason, completeness } = normalized;
-  if (deferredReasons.has(stopReason ?? '')) return output.length;
-  if (!output.some((message) => message.kind === 'tool_call')) return 0;
-  if (protocol !== 'claude' || stopReason !== 'end_turn' || completeness !== 'complete')
-    return output.length;
-
-  // Claude can finish server-side calls within the same assistant response.
-  const pending = new Set<string>();
-  let start = 0;
-  for (const message of output) {
-    const { kind, serverToolId } = message;
-    if (kind === 'tool_call') {
-      if (!serverToolId || pending.has(serverToolId)) return output.length;
-      pending.add(serverToolId);
-    } else if (kind === 'tool_result') {
-      if (!serverToolId || !pending.delete(serverToolId)) return output.length;
-      start = message.index + 1;
-    }
-  }
-  return pending.size === 0 ? start : output.length;
+  return normalized.answer.start;
 }
 
 export function replyReading(
@@ -97,14 +47,12 @@ export function replyReading(
     return null;
   const refusal =
     message.kind === 'refusal' ||
-    (message.kind === 'assistant' &&
-      (message.refusal ||
-        (normalized.protocol === 'claude' && normalized.stopReason === 'refusal')));
+    (message.kind === 'assistant' && (message.refusal || normalized.answer.refusal));
   const stage = phase === 'partial_answer';
   const explicit = phase === 'final_answer' || stage || refusal;
   if (!refusal && (message.kind !== 'assistant' || (!explicit && !ordinaryAnswer))) return null;
   const knownCompletedItem =
-    normalized.protocol === 'openai_responses' &&
+    normalized.answer.itemCompletion &&
     message.completed &&
     (phase === 'final_answer' || stage || refusal);
   return {
@@ -113,7 +61,7 @@ export function replyReading(
     partial:
       !message.completed ||
       (!knownCompletedItem && normalized.completeness !== 'complete') ||
-      incompleteReasons[normalized.protocol]?.has(normalized.stopReason ?? '') === true,
+      normalized.answer.incomplete,
     stage,
   };
 }

@@ -80,7 +80,7 @@ export function formatTokens(n: number | null): string {
 }
 
 export function tokens(input: number | null, output: number | null) {
-  return `${formatTokens(input)} → ${formatTokens(output)} tokens`;
+  return `${formatTokens(input)} → ${formatTokens(output)} Token`;
 }
 
 export function duration(ms: number | null) {

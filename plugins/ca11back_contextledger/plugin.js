@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.5',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.6',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -54,7 +54,10 @@ function utf8Length(value) { return new TextEncoder().encode(value).length; }
 // Per-call budgets only; parsed host JSON and ordinary strings are never mutated.
 function stripEncrypted(record) {
   const original = JSON.stringify(record);
-  if (original.length > 32 * 1024 * 1024 || utf8Length(original) > 32 * 1024 * 1024) throw new Error('contextledger_profile_budget');
+  const byteLimit = 32 * 1024 * 1024;
+  if (original.length > byteLimit) throw new Error('contextledger_profile_budget');
+  const originalBytes = utf8Length(original);
+  if (originalBytes > byteLimit) throw new Error('contextledger_profile_budget');
   const budget = { nodes: 0, fields: 0, removed: 0 };
   function visit(value, depth) {
     if (++budget.nodes > 250000 || depth > 96) throw new Error('contextledger_profile_budget');
@@ -67,7 +70,7 @@ function stripEncrypted(record) {
     }
     return clone;
   }
-  return { report: visit(record, 0), originalBytes: utf8Length(original), fields: budget.fields, removedBytes: budget.removed };
+  return { report: visit(record, 0), originalBytes, fields: budget.fields, removedBytes: budget.removed };
 }
 function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function keysWithin(value, keys) { return object(value) && Object.keys(value).every(key => keys.indexOf(key) !== -1); }
@@ -224,7 +227,7 @@ export function normalizeReport(ctx, record) {
   const response = finalEvents(ctx, stripped.report, residue, omissions);
   if (response.mode !== 'final_snapshot') { residue.length = 0; omissions.lifecycle = 0; }
   return { report: stripped.report, capture: {
-    profile: 'readable-v1', original_report_bytes: stripped.originalBytes,
+    profile: 'readable-v1', input_capture_bytes: stripped.originalBytes,
     encrypted_content: { removed_fields: stripped.fields, removed_value_json_bytes: stripped.removedBytes }, response, lifecycle_residue: residue, lifecycle_omissions: omissions,
   } };
 }
@@ -254,18 +257,64 @@ function summarizeRequestPlugins(entries) {
   }
   return steps.length || truncated ? { steps, truncated } : undefined;
 }
+function selectWrapper(value, fields) {
+  if (!object(value)) return value;
+  const selected = {};
+  for (const key of fields) {
+    if (Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined)
+      selected[key] = value[key];
+  }
+  return selected;
+}
+const usageFields = [
+  'promptTokens', 'completionTokens', 'cacheTokens', 'cacheWriteTokens', 'cacheCreationTokens',
+  'cacheCreationTokens5m', 'cacheCreationTokens1h', 'cacheCreationTokens12h', 'inputTokensTotal',
+  'totalTokens', 'textInput', 'textOutput', 'audioInput', 'audioOutput', 'audioInputTokenCount',
+  'imageOutput', 'imageCacheTokens', 'imageCount',
+];
+function selectReport(record) {
+  const selected = selectWrapper(record, [
+    'requestId', 'user', 'token', 'startedAt', 'durationMs', 'firstResponseMs',
+    'request', 'response', 'usage', 'cost', 'error', 'task',
+  ]);
+  const wrappers = {
+    user: ['id', 'username'],
+    token: ['id', 'name'],
+    request: ['body', 'media'],
+    response: ['status', 'stream', 'body', 'events', 'truncated'],
+    usage: usageFields,
+    cost: ['quota', 'usd'],
+    error: ['status', 'code', 'type', 'message'],
+    task: ['id', 'status', 'reason', 'finishedAt', 'result'],
+  };
+  for (const key of Object.keys(wrappers)) {
+    if (Object.prototype.hasOwnProperty.call(selected, key))
+      selected[key] = selectWrapper(selected[key], wrappers[key]);
+  }
+  if (object(selected.task) && object(selected.task.result)) {
+    const result = selectWrapper(selected.task.result, ['urls', 'texts', 'truncated']);
+    if (Array.isArray(result.texts))
+      result.texts = result.texts.map(text => selectWrapper(text, ['path', 'text']));
+    selected.task.result = result;
+  }
+  for (const [wrapper, key] of [['user', 'username'], ['token', 'name']]) {
+    if (object(selected[wrapper]) && typeof selected[wrapper][key] === 'string')
+      selected[wrapper][key] = selected[wrapper][key].slice(0, 256);
+  }
+  return selected;
+}
 export function createEnvelope(ctx, record, uploadId) {
   const context = {};
-  for (const key of ['format', 'path', 'model', 'upstreamModel', 'group', 'channel', 'attempt', 'instance']) if (ctx[key] !== undefined) context[key] = ctx[key];
-  const normalized = normalizeReport(ctx, record);
+  for (const key of ['format', 'model', 'upstreamModel', 'group'])
+    if (typeof ctx[key] === 'string') context[key] = ctx[key].slice(0, 256);
+  if (object(ctx.channel) && Number.isSafeInteger(ctx.channel.id) && ctx.channel.id > 0)
+    context.channelId = ctx.channel.id;
+  if (object(ctx.instance) && typeof ctx.instance.id === 'string' && ctx.instance.id)
+    context.instanceId = ctx.instance.id.slice(0, 256);
+  const normalized = normalizeReport(ctx, selectReport(record));
   const requestPlugins = summarizeRequestPlugins(record.requestPlugins);
   if (requestPlugins) normalized.capture.request_plugins = requestPlugins;
-  const fields = ['requestId', 'user', 'token', 'startedAt', 'durationMs', 'firstResponseMs',
-    'request', 'response', 'usage', 'cost', 'error', 'task'];
-  for (const key of Object.keys(normalized.report)) {
-    if (!fields.includes(key)) delete normalized.report[key];
-  }
-  return { version: 1, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
+  return { version: 2, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
 }
 // flat-json-v1: post-order, nonoverlapping selected spans, independent of paths/UUID offsets.
 export function partitionEnvelope(envelope) {
@@ -318,14 +367,14 @@ export function partitionEnvelope(envelope) {
   split(serialized.slice(end),false,false,end);
   if (recipe.length > 16384) throw new Error('contextledger_manifest_budget');
   const label = value => typeof value === 'string' ? value.slice(0,256) : '';
-  const manifest = { wire_version:2,op:'manifest',source:envelope.source,upload_id:envelope.upload_id,envelope_hash:utils.sha256(serialized),envelope_bytes:envelopeBytes,recipe,priority:Array.from(priorities),hint:{request_id:label(envelope.report.requestId),context:{format:label(envelope.context.format),model:label(envelope.context.model)}} };
+  const manifest = { wire_version:3,op:'manifest',source:envelope.source,upload_id:envelope.upload_id,envelope_hash:utils.sha256(serialized),envelope_bytes:envelopeBytes,recipe,priority:Array.from(priorities),hint:{request_id:label(envelope.report.requestId),context:{format:label(envelope.context.format),model:label(envelope.context.model)}} };
   const manifestBody = JSON.stringify(manifest);
   if (utf8Length(manifestBody) > 1048576) throw new Error('contextledger_manifest_budget');
   return { envelope, serialized, manifest, manifestBody, objects, refs };
 }
 export function createTransfer(ctx, record, uploadId) { return partitionEnvelope(createEnvelope(ctx,record,uploadId)); }
 function objectBatch(transfer, missing) {
-  const prefix = JSON.stringify({wire_version:2,op:'objects',source:transfer.manifest.source,upload_id:transfer.manifest.upload_id}).slice(0,-1) + ',"objects":[';
+  const prefix = JSON.stringify({wire_version:3,op:'objects',source:transfer.manifest.source,upload_id:transfer.manifest.upload_id}).slice(0,-1) + ',"objects":[';
   const elements = [], seen = new Set();
   let size = utf8Length(prefix) + 2;
   for (const index of missing) {
@@ -386,7 +435,7 @@ function shouldReport(config, record) {
   return mode === 'allowlist' ? userMatch || tokenMatch : !userMatch && !tokenMatch;
 }
 
-// Shared with the historical reader. A warm acknowledgement can contain input
+// Keep this proof in sync with the receiver. A warm acknowledgement can contain input
 // history and gateway input charges. Neither establishes that output was generated.
 export function isCodexPrewarmReport(ctx, record) {
   if (ctx.format !== 'openai_responses' || record.error || record.task) return false;
@@ -459,7 +508,7 @@ export function report(ctx, record) {
       }
       phase = 'ack';
       const state = typeof result.body === 'string' ? JSON.parse(result.body) : result.body;
-      if (!object(state) || state.wire_version !== 2 || state.upload_id !== transfer.manifest.upload_id) throw new Error('contextledger_invalid_ack');
+      if (!object(state) || state.wire_version !== 3 || state.upload_id !== transfer.manifest.upload_id) throw new Error('contextledger_invalid_ack');
       if (state.state === 'complete') {
         if (result.status !== 200 || state.envelope_hash !== transfer.manifest.envelope_hash || state.missing_count !== 0) throw new Error('contextledger_invalid_ack');
         return;

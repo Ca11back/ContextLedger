@@ -1,7 +1,17 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { dateTime } from '../client/format';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { BodySearchHit } from '../body-search-contracts';
+import { archivedCostLabel, dateTime } from '../client/format';
 import {
   fragmentsQuery,
   interactionMessagesQuery,
@@ -21,6 +31,7 @@ import {
   type InteractionSummary,
   sortInteractionMessages,
 } from '../conversation-contracts';
+import { Highlight, SearchSelection } from './BodySearch';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { InteractionRequests } from './InteractionRequests';
@@ -196,7 +207,66 @@ function InputContext({
   );
 }
 
-function InteractionText({ message, openRaw }: { message: InteractionMessage; openRaw: OpenRaw }) {
+function MatchedMessage({ hit, message }: { hit: BodySearchHit; message: InteractionMessage }) {
+  const target = useRef<HTMLDivElement>(null);
+  const needsWindow = hit.excerpt.matchEnd > message.text.length;
+  const windowText = useQuery({
+    ...textQuery(hit.textContinuation),
+    enabled: needsWindow,
+  });
+  const start = needsWindow ? hit.excerpt.start : 0;
+  const matchedText = needsWindow ? windowText.data?.text : message.text;
+  const stale =
+    (needsWindow &&
+      windowText.data &&
+      (windowText.data.messageId !== message.id || windowText.data.offset !== start)) ||
+    (matchedText !== undefined &&
+      matchedText.slice(hit.excerpt.matchStart - start, hit.excerpt.matchEnd - start) !==
+        hit.excerpt.text.slice(
+          hit.excerpt.matchStart - hit.excerpt.start,
+          hit.excerpt.matchEnd - hit.excerpt.start,
+        ));
+  useLayoutEffect(() => {
+    if (!target.current || matchedText === undefined) return;
+    const box = target.current.closest<HTMLElement>('.transcript-scroll');
+    const mark = target.current.querySelector('mark');
+    if (box) scrollToReaderItem(box, mark ?? target.current);
+  }, [matchedText]);
+
+  return (
+    <div ref={target} className="matched-message">
+      {stale || windowText.isError ? (
+        <p className="note">匹配位置已变化，请重新搜索。</p>
+      ) : matchedText === undefined ? (
+        <Loading label="正在定位正文…" />
+      ) : (
+        <p>
+          {start > 0 ? '…' : ''}
+          <Highlight excerpt={{ ...hit.excerpt, text: matchedText, start }} />
+          {(needsWindow ? windowText.data?.continuation : message.continuation) ? '…' : ''}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function InteractionText({
+  message,
+  openRaw,
+  hit,
+}: {
+  message: InteractionMessage;
+  openRaw: OpenRaw;
+  hit?: BodySearchHit;
+}) {
+  const [readingFromStart, setReadingFromStart] = useState<BodySearchHit>();
+  const highlight = hit && hit !== readingFromStart;
+  const target = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = target.current;
+    const box = node?.closest<HTMLElement>('.transcript-scroll');
+    if (node && box && readingFromStart && readingFromStart === hit) scrollToReaderItem(box, node);
+  }, [readingFromStart, hit]);
   const [showSource, setShowSource] = useState(false);
   const reader = useContinuedText(message.text, message.continuation);
   const { text } = reader;
@@ -212,13 +282,22 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
       {contexts && (
         <InputContext context={contexts} more={message.inputContextMore} openRaw={openRaw} />
       )}
-      <div className={`interaction-message interaction-message-${message.kind}`}>
+      <div ref={target} className={`interaction-message interaction-message-${message.kind}`}>
         <div className="message-heading">
           <h3 className="who">
             <Icon name={message.kind === 'user' ? 'human' : 'agent'} size={14} />
             {label}
           </h3>
-          {text && (
+          {hit && (
+            <button
+              className="link small"
+              type="button"
+              onClick={() => setReadingFromStart(highlight ? hit : undefined)}
+            >
+              {highlight ? '从头阅读' : '回到匹配处'}
+            </button>
+          )}
+          {!highlight && text && (
             <SourceToggle
               pressed={showSource}
               onToggle={() => setShowSource((previous) => !previous)}
@@ -226,8 +305,14 @@ function InteractionText({ message, openRaw }: { message: InteractionMessage; op
           )}
         </div>
         {message.media && <MaskedMedia label={message.media.label} />}
-        {text && <MessageMarkdown text={text} source={showSource} />}
-        <TextContinuation {...reader} />
+        {hit && highlight ? (
+          <MatchedMessage key={hit.excerpt.matchStart} hit={hit} message={message} />
+        ) : (
+          <>
+            {text && <MessageMarkdown text={text} source={showSource} />}
+            <TextContinuation {...reader} />
+          </>
+        )}
         {verifiedBy ? (
           <p className="note">正文已由后续请求中的同一条消息核验。</p>
         ) : message.truncated ? (
@@ -370,6 +455,23 @@ export function InteractionCard({
   branches: Branches;
   openRaw: OpenRaw;
 }) {
+  const selection = useContext(SearchSelection);
+  const hit =
+    focused &&
+    selection.hit?.conversationId === id &&
+    selection.hit.interactionId === summary.id &&
+    selection.hit.turnIndex === search.t
+      ? selection.hit
+      : undefined;
+  const needsMessage = hit && !summary.messages.some((m) => m.id === hit.messageId);
+  // Fetch the signed page containing the hit, without advancing the normal pagination cursor.
+  const pinned = useInfiniteQuery({
+    ...interactionMessagesQuery(id, summary.id, hit?.messageCursor ?? null),
+    enabled: !!(needsMessage && hit.messageCursor),
+  });
+  const pinnedMessage = needsMessage
+    ? pinned.data?.pages[0]?.messages.find((m) => m.id === hit.messageId)
+    : undefined;
   const [processOpen, setProcessOpen] = useState(anchor !== undefined);
   const [requestsOpen, setRequestsOpen] = useState(false);
   const [messagePagesOpen, setMessagePagesOpen] = useState(false);
@@ -381,9 +483,9 @@ export function InteractionCard({
     if ((latest || focused) && target && box) {
       if (focused && !document.activeElement?.closest('[data-editing-conversation-filters]'))
         target.querySelector('h2')?.focus({ preventScroll: true });
-      scrollToReaderItem(box, target);
+      if (!hit) scrollToReaderItem(box, target);
     }
-  }, [focused, latest]);
+  }, [focused, latest, hit]);
   const pages = useInfiniteQuery({
     ...interactionMessagesQuery(id, summary.id, summary.messageCursor),
     enabled: messagePagesOpen && summary.messageCursor !== null,
@@ -393,8 +495,9 @@ export function InteractionCard({
     for (const page of pages.data?.pages ?? [])
       for (const message of page.messages)
         if (!unique.has(message.id)) unique.set(message.id, message);
+    if (pinnedMessage) unique.set(pinnedMessage.id, pinnedMessage);
     return sortInteractionMessages([...unique.values()]);
-  }, [pages.data, summary.messages]);
+  }, [pages.data, summary.messages, pinnedMessage]);
   // A later user supplement must stay after an earlier recorded answer.
   const firstReply = messages.findIndex((message) => message.kind !== 'user');
   const split = firstReply < 0 ? messages.length : firstReply;
@@ -434,6 +537,11 @@ export function InteractionCard({
               {dateTime(summary.firstAt)}
             </time>
           </h2>
+          {summary.archivedCost && (
+            <span className="cost interaction-cost" title="本轮费用（包含已确认关联的搜索）">
+              本轮 {archivedCostLabel(summary.archivedCost)}
+            </span>
+          )}
           <button
             type="button"
             className="interaction-count"
@@ -456,10 +564,22 @@ export function InteractionCard({
           )}
         </div>
       </header>
+      {needsMessage &&
+        !pinnedMessage &&
+        (hit.messageCursor && pinned.isPending ? (
+          <Loading label="正在定位发言…" />
+        ) : (
+          <p className="note">未能定位匹配发言，请重新搜索。</p>
+        ))}
       {(split > 0 || moreMessages) && (
         <div className="interaction-reading">
           {messages.slice(0, split).map((message) => (
-            <InteractionText key={message.id} message={message} openRaw={openRaw} />
+            <InteractionText
+              hit={hit?.messageId === message.id ? hit : undefined}
+              key={message.id}
+              message={message}
+              openRaw={openRaw}
+            />
           ))}
           {moreMessages && (
             <button
@@ -494,7 +614,12 @@ export function InteractionCard({
       ) : null}
       <div className="interaction-reading">
         {messages.slice(split).map((message) => (
-          <InteractionText key={message.id} message={message} openRaw={openRaw} />
+          <InteractionText
+            hit={hit?.messageId === message.id ? hit : undefined}
+            key={message.id}
+            message={message}
+            openRaw={openRaw}
+          />
         ))}
         {firstReply < 0 && (
           <p className="interaction-no-reply">

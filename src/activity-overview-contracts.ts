@@ -1,5 +1,5 @@
 import type { ArchivedCost } from './archived-cost-contracts';
-import type { ConversationActivity } from './conversation-contracts';
+import type { AuditTimeSource, ConversationActivity } from './conversation-contracts';
 
 export interface ActivityOverviewUser {
   source: string;
@@ -33,6 +33,7 @@ export interface ActivityOverviewConversation {
   conversationId: number;
   title: string;
   lastAt: number;
+  timeSource?: AuditTimeSource;
   turnIndex: number;
   /** An attached search supplies the anchor when the cost window contains no own requests. */
   searchRecordId?: number;

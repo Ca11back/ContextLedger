@@ -12,11 +12,11 @@ const roots: string[] = [],
   stores: Ledger[] = [];
 function env(messages: unknown = [], text = 'unique response ' + crypto.randomUUID()) {
   return {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
     context: { format: 'openai_responses', model: 'synthetic' },
-    capture: { profile: 'readable-v1', unique: crypto.randomUUID() },
+    capture: { profile: 'readable-v1' },
     report: {
       requestId: 'synthetic-' + crypto.randomUUID(),
       request: { body: { input: messages } },
@@ -72,7 +72,7 @@ afterEach(() => {
   for (const s of stores.splice(0)) s.close();
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-test('single wire2 path rejects direct envelopes, extra fields and wrong internalidentity', async () => {
+test('single wire 3 path rejects direct envelopes, extra fields and wrong internalidentity', async () => {
   const { wire, store } = setup();
   const e = env();
   await expect(wire.receive(encode(e))).rejects.toThrow('invalid_wire');
@@ -83,6 +83,24 @@ test('single wire2 path rejects direct envelopes, extra fields and wrong interna
   expect(store.metrics().records).toBe(0);
   expect(wire.list().uploads.some((u: any) => u.state === 'failed')).toBe(true);
 });
+test('wire 3 rejects a legacy envelope and removed wrapper fields', async () => {
+  const { wire, store } = setup();
+  const value = env();
+  for (const invalid of [
+    { ...value, version: 1 },
+    { ...value, context: { ...value.context, path: '/v1/responses' } },
+    { ...value, report: { ...value.report, response: { ...value.report.response, bytes: 0 } } },
+  ]) {
+    const manifest = literalManifest(
+      JSON.stringify({ ...invalid, upload_id: crypto.randomUUID() }),
+    );
+    await expect(wire.receive(encode(JSON.stringify(manifest)))).rejects.toThrow(
+      'invalid_envelope',
+    );
+  }
+  expect(store.storageSummary().records).toBe(0);
+});
+
 test('ingest reports supported versions only after authenticating an unsupported version request', async () => {
   const { store, wire } = setup();
   const secret = 'synthetic-unsupported-wire-private-content';
@@ -95,14 +113,14 @@ test('ingest reports supported versions only after authenticating an unsupported
   const log = spyOn(console, 'info').mockImplementation(() => {});
   try {
     for (const authorization of ['', 'Bearer wrong']) {
-      const response = await ingestHttp(request(3, authorization), store, wire);
+      const response = await ingestHttp(request(2, authorization), store, wire);
       expect(response.status).toBe(401);
       expect(await response.json()).toEqual({ error: 'ingest_auth_required' });
     }
-    const unsupported = await ingestHttp(request(3), store, wire);
+    const unsupported = await ingestHttp(request(2), store, wire);
     expect(unsupported.status).toBe(400);
     expect(unsupported.headers.get('Cache-Control')).toBe('no-store');
-    expect(await unsupported.json()).toEqual({ error: 'unsupported_wire_version', supported: [2] });
+    expect(await unsupported.json()).toEqual({ error: 'unsupported_wire_version', supported: [3] });
     expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
       event: 'ingest_outcome',
       status: 400,
@@ -122,7 +140,7 @@ test('all-literal manifest proves exact whitespace/duplicate keys and exact mani
   const { wire, store } = setup();
   const e = env();
   const raw =
-    JSON.stringify(e).replace('"report":', '"unknown":1e+03,"unknown":-0,\n"report":') + ' \n';
+    JSON.stringify(e).replace('"input":', '"unknown":1e+03,"unknown":-0,\n"input":') + ' \n';
   const m = JSON.stringify(literalManifest(raw));
   const done: any = await wire.receive(encode(m));
   expect(done.state).toBe('complete');
@@ -176,7 +194,7 @@ test('missing-only upload is idempotent, immutable, refs count once and warmhist
   expect(store.metrics().records).toBe(2);
   expect(store.integrity().mismatches).toBe(0);
   const bad = {
-    wire_version: 2,
+    wire_version: 3,
     op: 'objects',
     source: 'synthetic',
     upload_id: warm.manifest.upload_id,
@@ -282,8 +300,8 @@ test('6-8MiB shared cold history converges across new IDs and own-response prior
       [...history, { role: 'user', content: 'tail-' + rounds }],
       'unique answer round ' + rounds,
     );
-    e.report.future_a = 'x'.repeat(600);
-    e.report.future_b = 'y'.repeat(600);
+    e.report.response.body.future_a = 'x'.repeat(600);
+    e.report.response.body.future_b = 'y'.repeat(600);
     const t = transfer(e);
     const answerIndex = t.objects.findIndex((piece) =>
       piece.data.includes('unique answer round ' + rounds),
@@ -536,7 +554,7 @@ test('fresh Ledger handle restores pendingpins after process-style close/reopen'
 });
 test('invalid assembled JSON becomes terminalfailed and releases pins without a ready retryloop', async () => {
   const s = setup();
-  const raw = '{"version":1';
+  const raw = '{"version":2';
   const m = literalManifest(raw, 'synthetic', crypto.randomUUID());
   await expect(s.wire.receive(encode(m))).rejects.toThrow('invalid_envelope');
   expect(s.wire.list().uploads[0]!.state).toBe('failed');
@@ -637,8 +655,8 @@ test('small unique response inside a large literalrun still gets uploadpriority'
     })),
     'UNIQUE_ANSWER_ONLY',
   );
-  e.report.future_a = 'x'.repeat(600);
-  e.report.future_b = 'y'.repeat(600);
+  e.report.response.body.future_a = 'x'.repeat(600);
+  e.report.response.body.future_b = 'y'.repeat(600);
   const t = transfer(e);
   const answer = t.objects.findIndex((o) => o.data.includes('UNIQUE_ANSWER_ONLY'));
   expect(

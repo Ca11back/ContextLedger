@@ -1,5 +1,14 @@
-import { type ConversationActivity, MAX_ACTIVITY_TIMESTAMP } from '../conversation-contracts';
-import { bad, integer } from './read-api';
+import { safeArchivedAmount } from '../archived-cost-contracts';
+import {
+  type ActivityMetric,
+  API_RESPONSE_MAX_BYTES,
+  type AuditTimeSource,
+  type ConversationActivity,
+  type ConversationActivityDay,
+  MAX_ACTIVITY_TIMESTAMP,
+} from '../conversation-contracts';
+import { safeAmountSql } from './archived-cost';
+import { bad, bytes, integer } from './read-api';
 
 export const DAY_MS = 86_400_000;
 const MAX_ACTIVITY_WINDOW = 94 * DAY_MS;
@@ -23,26 +32,97 @@ function activityClock(zone: string | null) {
   }
 }
 
-export function activityBucket(clock: Intl.DateTimeFormat, receivedAt: number) {
-  const parts = Object.fromEntries(clock.formatToParts(receivedAt).map((p) => [p.type, p.value]));
+export function activityBucket(clock: Intl.DateTimeFormat, auditAt: number) {
+  const parts = Object.fromEntries(clock.formatToParts(auditAt).map((p) => [p.type, p.value]));
   return { date: `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, hour: +parts.hour };
+}
+
+export function auditTimeSource(startedAt: number | null): AuditTimeSource {
+  return startedAt === null ? 'received' : 'started';
+}
+
+export interface ActivityDb {
+  audit_at: number;
+  report_started_at: number | null;
+  amount: number | null;
+  missing: number;
+}
+
+export function activityMetric(params: URLSearchParams): ActivityMetric {
+  const metric = params.get('metric') ?? 'requests';
+  if (metric !== 'requests' && metric !== 'tokens' && metric !== 'usd' && metric !== 'quota') bad();
+  return metric;
+}
+
+function safeTokenSql(column: string) {
+  return `CASE WHEN ${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+    AND ${column}=CAST(${column} AS INTEGER) THEN ${column} END`;
+}
+
+export function activityMetricColumns(metric: ActivityMetric, tokenEligible = '1') {
+  switch (metric) {
+    case 'requests':
+      return 'NULL AS amount,0 AS missing';
+    case 'tokens': {
+      const input = safeTokenSql('r.input_total_tokens');
+      const output = safeTokenSql('r.output_tokens');
+      return `CASE WHEN ${tokenEligible} THEN coalesce((${input})+(${output}),${input},${output}) END AS amount,
+        (${tokenEligible}) AND ((${input}) IS NULL OR (${output}) IS NULL) AS missing`;
+    }
+    case 'usd':
+    case 'quota': {
+      const amount = safeAmountSql(metric === 'usd' ? 'r.charge_usd' : 'r.charge_quota');
+      return `${amount} AS amount,(${amount}) IS NULL AS missing`;
+    }
+  }
 }
 
 export function activityDays(
   clock: Intl.DateTimeFormat,
-  rows: Iterable<{ received_at: number }>,
+  rows: Iterable<ActivityDb>,
+  metric: ActivityMetric,
 ): ConversationActivity {
-  const counts = new Map<string, number[]>();
+  const counts = new Map<string, ConversationActivityDay>();
   for (const row of rows) {
-    const { date, hour } = activityBucket(clock, row.received_at);
-    let hours = counts.get(date);
-    if (!hours) {
-      hours = Array<number>(24).fill(0);
-      counts.set(date, hours);
+    const { date, hour } = activityBucket(clock, row.audit_at);
+    let day = counts.get(date);
+    if (!day) {
+      day = {
+        date,
+        hours: Array<number>(24).fill(0),
+        ...(metric !== 'requests' && { metricHours: Array<number | null>(24).fill(null) }),
+      };
+      counts.set(date, day);
     }
-    hours[hour]++;
+    day.hours[hour]++;
+    if (row.report_started_at === null) {
+      day.fallbackHours ??= Array<number>(24).fill(0);
+      day.fallbackHours[hour]++;
+    }
+    if (row.missing) {
+      day.missingHours ??= Array<number>(24).fill(0);
+      day.missingHours[hour]++;
+    }
+    if (row.amount !== null && day.metricHours) {
+      day.metricHours[hour] = (day.metricHours[hour] ?? 0) + row.amount;
+    }
   }
-  return { days: [...counts.keys()].sort().map((date) => ({ date, hours: counts.get(date)! })) };
+  const result = {
+    days: [...counts.keys()].sort().map((date) => {
+      const day = counts.get(date)!;
+      if (day.metricHours) day.metricHours = day.metricHours.map(safeArchivedAmount);
+      return day;
+    }),
+  };
+  // Keep a dense calendar within the JSON budget even when fees use long fractional encodings.
+  if ((metric === 'usd' || metric === 'quota') && bytes(result) > API_RESPONSE_MAX_BYTES) {
+    for (const day of result.days) {
+      day.metricHours = day.metricHours?.map((value) =>
+        value === null ? null : (safeArchivedAmount(Number(value.toPrecision(9))) ?? value),
+      );
+    }
+  }
+  return result;
 }
 
 export function activityRange(params: URLSearchParams) {

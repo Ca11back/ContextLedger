@@ -1,19 +1,21 @@
 import { type Envelope, object } from '../../contracts';
 import { hash } from '../codec';
-import { identityId, isolationDomain, parseCodexIdentity, reportStartTime } from '../identity';
+import { identityId, isolationDomain, reportStartTime } from '../identity';
 import { alphaSearch } from './alpha-search';
 import { chat } from './chat';
 import { claude } from './claude';
+import { codexProfile } from './codex';
 import { type AdapterResult, capturedEvents, chainHashes, string } from './common';
 import { gemini } from './gemini';
+import { answerEvidence } from './outcome';
 import { responses } from './responses';
 import type { NormalizedMessage, NormalizedRequest } from './types';
 
 export { canonicalJson, chainHashes } from './common';
 export type {
   AnnouncedOutputItem,
-  CodexContextPart,
   Completeness,
+  InputContextPart,
   MessageKind,
   NormalizedMessage,
   NormalizedPart,
@@ -59,16 +61,10 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   const format = string(envelope.context.format);
   const report = envelope.report;
   const body = object(object(report.request).body);
-  // The gateway exposes /responses/compact as a separate format. Only an
-  // explicitly identified Codex compact shares the Responses identity domain.
-  const responsesFormat = format === 'openai_responses' || format === 'openai_responses_compaction';
-  const responsesDomain = responsesFormat ? isolationDomain(envelope, 'openai_responses') : null;
-  const declared = parseCodexIdentity(body, responsesDomain);
-  const identity = format === 'openai_responses_compaction' && !declared?.turnKey ? null : declared;
-  const codexCompaction = Boolean(
-    identity && (format === 'openai_responses_compaction' || identity.requestKind === 'compaction'),
-  );
-  const protocol = codexCompaction ? 'openai_responses' : format;
+  const client = codexProfile(envelope, format, body);
+  const protocol = client?.protocol ?? format;
+  const identity = client?.identity ?? null;
+  const requestKind = client?.requestKind ?? 'turn';
   const response = object(report.response);
   const final = object(response.body);
   const events = capturedEvents(response.events);
@@ -78,7 +74,7 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
       adapted = chat(body, final, events);
       break;
     case 'openai_responses':
-      adapted = responses(body, final, events, codexCompaction, identity?.clientKind === 'codex');
+      adapted = responses(body, final, events, requestKind === 'compaction', client?.enrich);
       break;
     case 'claude':
       adapted = claude(body, final, events);
@@ -116,10 +112,7 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   }));
   const evidence =
     completeness === 'error' ? [] : completeness === 'complete' ? output : completedPrefix(output);
-  const domain =
-    responsesFormat && protocol === 'openai_responses'
-      ? responsesDomain
-      : isolationDomain(envelope, protocol);
+  const domain = isolationDomain(envelope, protocol);
   const previousResponseId =
     protocol === 'openai_responses' &&
     typeof body.previous_response_id === 'string' &&
@@ -130,12 +123,12 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   const inputEligible = input.some(
     (m) =>
       !['system', 'context', 'reasoning', 'other'].includes(m.kind) ||
-      (m.kind === 'context' && m.role === 'user' && m.codexContext !== undefined),
+      (m.kind === 'context' && m.role === 'user' && m.inputContext !== undefined),
   );
   const inputChain = previousResponseId ? null : (inputPrefixes.at(-1) ?? null);
   const retryInputChain = inputPrefixes.at(-1) ?? hash('cl-chain-v1');
   const evidenceChain =
-    !codexCompaction &&
+    requestKind !== 'compaction' &&
     !previousResponseId &&
     completeness !== 'error' &&
     inputEligible &&
@@ -154,11 +147,17 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
   return {
     protocol,
     chat: chatProtocols.has(protocol),
+    answer: answerEvidence({
+      protocol,
+      output,
+      completeness,
+      stopReason: adapted.stopReason || null,
+    }),
     domain,
     userId: identityId(object(report.user).id),
     tokenId: identityId(object(report.token).id),
     identity,
-    ...(codexCompaction && { codexCompaction }),
+    requestKind,
     startedAt: reportStartTime(report.startedAt),
     completeness,
     announcedOutput: announcementsValid ? (adapted.announcedOutput ?? []) : [],

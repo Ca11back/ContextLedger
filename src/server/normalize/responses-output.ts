@@ -1,6 +1,6 @@
 import { object } from '../../contracts';
 import { array, type CapturedEvent, canonicalJson, string } from './common';
-import type { ResponsesTextPart } from './types';
+import type { ReplayTextPart } from './types';
 
 interface ItemSnapshot {
   item: Record<string, unknown>;
@@ -19,7 +19,7 @@ interface StreamOrder {
   sequence?: number;
 }
 interface TextDelta extends StreamOrder {
-  kind: ResponsesTextPart['kind'];
+  kind: ReplayTextPart['kind'];
   text: string;
 }
 interface OutputSlot {
@@ -35,7 +35,7 @@ interface ObservedItem {
   complete: boolean;
   ambiguous?: boolean;
   conflicted?: boolean;
-  textParts?: ResponsesTextPart[];
+  textParts?: ReplayTextPart[];
 }
 export interface ResponseOutputSnapshot {
   output: unknown[];
@@ -47,7 +47,7 @@ function position(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-export function responsesTextPart(value: unknown, complete: boolean): ResponsesTextPart | null {
+export function responsesTextPart(value: unknown, complete: boolean): ReplayTextPart | null {
   const part = object(value);
   if (part.type === 'refusal' && typeof part.refusal === 'string')
     return { kind: 'refusal', text: part.refusal, complete };
@@ -59,7 +59,7 @@ export function responsesTextPart(value: unknown, complete: boolean): ResponsesT
   return null;
 }
 
-function wirePart(kind: ResponsesTextPart['kind'], text: string) {
+function wirePart(kind: ReplayTextPart['kind'], text: string) {
   return kind === 'text' ? { type: 'output_text', text } : { type: 'refusal', refusal: text };
 }
 

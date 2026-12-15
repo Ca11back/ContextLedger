@@ -40,7 +40,7 @@ export function partialLoopFixtures(): Envelope[] {
   ];
   const inputs = [initial, input42, input43, input44];
   return inputs.map((input, index) => ({
-    version: 1,
+    version: 2,
     source: 'synthetic',
     upload_id: crypto.randomUUID(),
     context: { format: 'openai_responses', model: 'synthetic-model' },

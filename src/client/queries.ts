@@ -9,6 +9,7 @@ import type {
 } from '../activity-overview-contracts';
 import type { StorageSummary, UploadList } from '../client-contracts';
 import type {
+  ActivityMetric,
   ConversationActivity,
   ConversationActivityTurns,
   ConversationDetail,
@@ -17,7 +18,6 @@ import type {
   InteractionList,
   InteractionMessagePage,
   LookupResult,
-  ReadingLocation,
   RequestList,
   RequestRow,
   TextChunk,
@@ -100,24 +100,19 @@ export function conversationQuery(id: number) {
   });
 }
 
-export function readingLocationQuery(id: number, turn?: number) {
-  const params = new URLSearchParams({ view: 'location' });
-  if (turn !== undefined) params.set('turn', String(turn));
-  return queryOptions({
-    queryKey: ['reading-location', id, turn ?? null],
-    queryFn: ({ signal }) =>
-      readJson<ReadingLocation | null>(`/api/conversations/${id}?${params}`, signal),
-  });
-}
-
 export type ActivityRange = { from: number; to: number; zone: string };
 
 function activityParams({ from, to, zone }: ActivityRange) {
   return new URLSearchParams({ from: String(from), to: String(to), zone });
 }
 
-export function conversationActivityQuery(id: number, range: ActivityRange) {
+export function conversationActivityQuery(
+  id: number,
+  range: ActivityRange,
+  metric: ActivityMetric = 'requests',
+) {
   const params = activityParams(range);
+  if (metric !== 'requests') params.set('metric', metric);
   return queryOptions({
     queryKey: ['conversation-activity', id, params.toString()],
     queryFn: ({ signal }) =>
@@ -204,8 +199,13 @@ export function activityOverviewKeysQuery(
   };
 }
 
-export function activityOverviewHeatmapQuery(range: ActivityRange, scope: ActivityScope) {
+export function activityOverviewHeatmapQuery(
+  range: ActivityRange,
+  scope: ActivityScope,
+  metric: ActivityMetric = 'requests',
+) {
   const params = overviewParams(range, 'heatmap', scope);
+  if (metric !== 'requests') params.set('metric', metric);
   return queryOptions({
     queryKey: [...activityOverviewQueryKey, params.toString()],
     queryFn: ({ signal }) => readJson<ActivityOverviewHeatmap>(`/api/activity?${params}`, signal),

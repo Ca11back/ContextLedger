@@ -32,6 +32,13 @@ export interface ConversationRef {
   title: string;
 }
 
+export type AuditTimeSource = 'started' | 'received';
+
+export interface AuditTime {
+  auditAt?: number;
+  timeSource?: AuditTimeSource;
+}
+
 export interface ConversationRow {
   id: number;
   title: string;
@@ -49,6 +56,15 @@ export interface ConversationRow {
   chargePartial: boolean;
   /** Known archived amounts and missing counts across own requests and proven attached searches. */
   archivedCost: ArchivedCost;
+  /** The last matching own turn or, if only a linked search matched, its request. */
+  match?: {
+    at: number;
+    timeSource: AuditTimeSource;
+    turnIndex: number;
+    searchRecordId?: number;
+    preview: string | null;
+    cost: ArchivedCost;
+  };
   /** Cache-read tokens, cache-write tokens, normalized total input, gateway charge in USD; null = unknown. */
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
@@ -86,13 +102,7 @@ export interface ConversationDetail {
   lastTurnIndex: number | null;
 }
 
-export interface ReadingLocation {
-  recordId: number;
-  conversationId: number | null;
-  turnIndex: number | null;
-}
-
-export interface TurnSummary {
+export interface TurnSummary extends AuditTime {
   turnIndex: number;
   recordId: number;
   requestId: string;
@@ -175,6 +185,8 @@ export interface InteractionSummary {
   firstAt: number;
   lastAt: number;
   stepCount: number;
+  /** The retained steps and searches proven to belong to those steps. */
+  archivedCost?: ArchivedCost;
   hasProcess: boolean;
   /** The most recent request in this interaction recorded a failure. */
   failed: boolean;
@@ -195,16 +207,30 @@ export interface InteractionMessagePage {
   cursor: string | null;
 }
 
+export type ActivityMetric = 'requests' | 'tokens' | 'usd' | 'quota';
+
+export interface ConversationActivityDay {
+  date: string;
+  /** Request counts in wall-clock hour order. */
+  hours: number[];
+  /** Hourly counts dated by receipt because the start time was unavailable. */
+  fallbackHours?: number[];
+  /** Known subtotals for the selected metric. Null denotes missing or unsafe amounts. */
+  metricHours?: (number | null)[];
+  /** Hourly counts of eligible requests whose metric evidence is incomplete. */
+  missingHours?: number[];
+}
+
 export interface ConversationActivity {
-  /** Nonempty local dates with 24 counts in wall-clock hour order. */
-  days: { date: string; hours: number[] }[];
+  days: ConversationActivityDay[];
 }
 
 /** Keep activity dates in the four-digit year range in every supported time zone. */
 export const MAX_ACTIVITY_TIMESTAMP = Date.UTC(9999, 11, 31) - 1;
 
 export interface ConversationActivityTurns {
-  turns: Pick<TurnSummary, 'turnIndex' | 'receivedAt'>[];
+  turns: (Pick<TurnSummary, 'turnIndex' | 'receivedAt'> &
+    AuditTime & { searchRecordId?: number })[];
   cursor: string | null;
 }
 
@@ -256,7 +282,7 @@ export interface TextChunk {
   continuation: string | null;
 }
 
-export interface RequestRow {
+export interface RequestRow extends AuditTime {
   recordId: number;
   requestId: string;
   receivedAt: number;
@@ -292,7 +318,7 @@ export interface RequestList {
   cursor: string | null;
 }
 
-export interface LookupCandidate {
+export interface LookupCandidate extends AuditTime {
   recordId: number;
   conversationId: number | null;
   turnIndex: number | null;

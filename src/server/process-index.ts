@@ -47,7 +47,7 @@ export function requestHistoryBoundary(
   const previous = normalized.input[boundary - 1];
   return previous?.kind === 'assistant' &&
     previous.responsePhase === 'final_answer' &&
-    previous.responsesCompletedStatus
+    previous.declaredComplete
     ? boundary
     : coverage;
 }
@@ -56,13 +56,12 @@ export function processInputs(db: Database, normalized: NormalizedRequest, row: 
   return normalized.input
     .slice(requestHistoryBoundary(db, normalized, row))
     .filter(
-      (message) =>
-        message.codexTurnAborted || (message.kind !== 'system' && message.kind !== 'context'),
+      (message) => message.interrupted || (message.kind !== 'system' && message.kind !== 'context'),
     );
 }
 
 export function replayKey(message: NormalizedMessage) {
-  return !message.codexTurnAborted &&
+  return !message.interrupted &&
     message.kind === 'user' &&
     message.itemIdHash &&
     message.wireItemType === 'message'

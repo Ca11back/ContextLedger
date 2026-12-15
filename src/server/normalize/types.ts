@@ -1,4 +1,4 @@
-import type { DeclaredIdentity, IsolationDomain } from '../identity';
+import type { DeclaredIdentity, IsolationDomain, RequestKind } from '../identity';
 
 export type MessageKind =
   | 'system'
@@ -22,13 +22,14 @@ export interface AnnouncedOutputItem {
   idHash: string;
   completedHash?: string;
 }
-export interface ResponsesTextPart {
+export interface ReplayTextPart {
   kind: 'text' | 'refusal';
   text: string;
   complete: boolean;
 }
-export interface CodexContextPart {
-  /** Zero-based position in the original Responses item content array. */
+export interface InputContextPart {
+  attachToPrompt: boolean;
+  /** Position in the original message, before removing client context. */
   partIndex: number;
   kind: string;
   label: string;
@@ -48,25 +49,25 @@ export interface NormalizedMessage {
   parts: NormalizedPart[];
   /** Original text leaves eligible for the reading projection. */
   readerText: string[];
-  /** Source-tagged Codex input context, in original content order. */
-  codexContext?: CodexContextPart[];
-  /** Source-tagged Codex interruption remains part of request process evidence. */
-  codexTurnAborted?: boolean;
+  /** Source-tagged client input context, in original content order. */
+  inputContext?: InputContextPart[];
+  /** Source-tagged client interruption remains part of request process evidence. */
+  interrupted?: boolean;
   responsePhase?: 'commentary' | 'partial_answer' | 'final_answer' | 'unknown';
   refusal?: boolean;
   /** Full source ID for pairing a Claude server-executed tool call and its result. */
   serverToolId?: string;
   /** Actual source user text only, bounded to 120 UTF-16 units; never display placeholders. */
   userText: string;
-  /** Responses-only source shell metadata; never extracted from user payloads. */
+  /** Source shell metadata; never extracted from user payloads. */
   wireItemType?: string;
   itemIdHash?: string;
-  /** Actual captured Responses output_index, retained to detect missing items. */
+  /** Captured output position, retained to detect missing items. */
   outputIndex?: number;
-  /** Contiguous, unambiguous Responses text/refusal parts from content position zero. */
-  responsesTextParts?: ResponsesTextPart[];
+  /** Contiguous, unambiguous text/refusal parts from content position zero. */
+  replayParts?: ReplayTextPart[];
   /** A replay input item explicitly declares completed status. */
-  responsesCompletedStatus?: boolean;
+  declaredComplete?: boolean;
   /** False when a known shell contains unknown content that cannot prove a prefix. */
   prefixKnown?: boolean;
   /** Full, uncapped per-format identity projection hash; never hashes display labels. */
@@ -77,13 +78,14 @@ export interface NormalizedMessage {
 }
 export interface NormalizedRequest {
   protocol: string;
+  answer: { start: number; refusal: boolean; incomplete: boolean; itemCompletion: boolean };
   chat: boolean;
   domain: IsolationDomain | null;
   userId: string | null;
   tokenId: string | null;
   identity: DeclaredIdentity | null;
   startedAt: number | null;
-  codexCompaction?: boolean;
+  requestKind: RequestKind;
   completeness: Completeness;
   announcedOutput: AnnouncedOutputItem[];
   announcementsValid: boolean;

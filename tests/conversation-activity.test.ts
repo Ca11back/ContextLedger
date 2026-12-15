@@ -43,15 +43,17 @@ async function insert(
   input: { role: string; content: string }[],
   thread = 'main',
   parent?: string,
+  evidence?: { startedAt?: number; usage?: Record<string, number>; cost?: Record<string, number> },
 ) {
   const receivedAt = Date.parse(received);
   const envelope: Envelope = {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
     context: { format: 'openai_responses', model: 'model' },
     report: {
       requestId: crypto.randomUUID(),
+      ...evidence,
       user: { id: 1, username: 'user' },
       token: { id: 2, name: 'token' },
       request: {
@@ -142,8 +144,8 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
   changeDay[1] = 3;
   changeDay[23] = 1;
   expect(summary.days).toEqual([
-    { date: '2026-10-31', hours: previousDay },
-    { date: '2026-11-01', hours: changeDay },
+    { date: '2026-10-31', hours: previousDay, fallbackHours: previousDay },
+    { date: '2026-11-01', hours: changeDay, fallbackHours: changeDay },
   ]);
 
   const params = { ...range, date: '2026-11-01', hour: '1', limit: '1' };
@@ -153,7 +155,9 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
     const page: ConversationActivityTurns = await boundedResponse<ConversationActivityTurns>(
       activity(store, conversationId, { ...params, ...(cursor ? { cursor } : {}) }),
     );
-    expect(page.turns).toEqual([{ turnIndex, receivedAt }]);
+    expect(page.turns).toEqual([
+      { turnIndex, receivedAt, auditAt: receivedAt, timeSource: 'received' },
+    ]);
     cursor = page.cursor;
     if (index === 0) {
       expect(cursor).toBeString();
@@ -220,4 +224,58 @@ test('activity authenticates and rejects malformed calendar, range and cursor in
     activity(store, conversationId, { ...timezone, date: '2026-11-01', hour: '13' }),
   );
   expect(empty).toEqual({ turns: [], cursor: null });
+});
+
+test('selected conversation metrics use request starts and retain incomplete hour evidence', async () => {
+  const store = fixture();
+  const startedAt = Date.parse('2026-11-01T05:15:00.000Z');
+  const root = await insert(store, '2026-11-03T03:00:00.000Z', [user('root')], 'main', undefined, {
+    startedAt,
+    usage: { promptTokens: 0, completionTokens: 0 },
+    cost: { quota: 0, usd: 0 },
+  });
+  const fallback = await insert(
+    store,
+    '2026-11-01T06:15:00.000Z',
+    [user('follow-up')],
+    'main',
+    undefined,
+    {
+      usage: { promptTokens: 8 },
+      cost: { usd: 0.25 },
+    },
+  );
+  expect(fallback.conversationId).toBe(root.conversationId);
+  const hour = (metric: string) =>
+    boundedResponse<ConversationActivity>(
+      activity(store, root.conversationId, { ...range, metric }),
+    );
+  const tokens = (await hour('tokens')).days[0]!;
+  expect(tokens.hours[1]).toBe(2);
+  expect(tokens.metricHours?.[1]).toBe(8);
+  expect(tokens.missingHours?.[1]).toBe(1);
+  expect(tokens.fallbackHours?.[1]).toBe(1);
+  const quota = (await hour('quota')).days[0]!;
+  expect(quota.metricHours?.[1]).toBe(0);
+  expect(quota.missingHours?.[1]).toBe(1);
+  const usd = (await hour('usd')).days[0]!;
+  expect(usd.metricHours?.[1]).toBe(0.25);
+  expect(usd.missingHours).toBeUndefined();
+  const located = await boundedResponse<ConversationActivityTurns>(
+    activity(store, root.conversationId, { ...range, date: '2026-11-01', hour: '1' }),
+  );
+  expect(located.turns).toMatchObject([
+    {
+      turnIndex: root.turnIndex,
+      receivedAt: root.receivedAt,
+      auditAt: startedAt,
+      timeSource: 'started',
+    },
+    {
+      turnIndex: fallback.turnIndex,
+      receivedAt: fallback.receivedAt,
+      auditAt: fallback.receivedAt,
+      timeSource: 'received',
+    },
+  ]);
 });

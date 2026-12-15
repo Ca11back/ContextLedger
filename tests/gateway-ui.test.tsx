@@ -92,21 +92,17 @@ test('archived gateway facts keep useful local diagnostics and omit sensitive pl
     report: { response },
   });
   const expected: GatewayArchivedDiagnostics = {
-    requestPath: '/v1/responses',
-    attempt: 0,
-    responseContentType: 'text/event-stream',
-    responseBytes: 0,
     requestPlugins: {
       steps: [{ plugin: 'fixture', stage: 'outbound', changes: 1 }],
       truncated: false,
     },
   };
-  expect(legacy).toEqual(expected);
+  expect(legacy).toBeUndefined();
   expect(current).toEqual(expected);
   if (!current) throw new Error('Missing archived gateway facts');
   const markup = renderToStaticMarkup(<ArchivedGatewayFacts archive={current} />);
   expect(markup).toContain('归档诊断');
-  expect(markup).toContain('<dt>尝试编号</dt><dd>0</dd>');
+  expect(markup).not.toContain('尝试编号');
   expect(markup).toContain('fixture · 发往上游 · 1 处修改');
   expect(markup).not.toContain('private');
 });

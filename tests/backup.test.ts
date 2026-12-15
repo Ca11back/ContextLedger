@@ -9,7 +9,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -103,12 +102,13 @@ test('new, zero-byte and current databases open without automatic snapshots', ()
   expect(existsSync(backups)).toBe(false);
 });
 
-test('preflight refuses unversioned, future, and wrong-mode databases before persistent writes', () => {
+test('preflight refuses old, unversioned, future, and wrong-mode databases before persistent writes', () => {
   const { config, backups, directory } = fixture();
   for (const [version, incremental, code] of [
+    [11, true, 'unsupported_database_format'],
     [0, true, 'unsupported_database_format'],
     [SCHEMA_VERSION + 1, true, 'unsupported_database_format'],
-    [5, false, 'initialization_failed'],
+    [SCHEMA_VERSION, false, 'initialization_failed'],
   ] as const) {
     const database = join(directory, `refused-v${version}.sqlite`);
     const original = new Database(database);
@@ -125,23 +125,25 @@ test('preflight refuses unversioned, future, and wrong-mode databases before per
   }
 });
 
-test('pre-migration backup errors leave the old database byte-identical and retryable', () => {
+test('schema version in a legacy WAL causes refusal and leaves the database and WAL intact', () => {
   const { config, backups } = fixture();
-  setVersion(config, 5);
-  const original = readFileSync(config.database);
-  mkdirSync(backups, { mode: 0o500 });
-  expect(openFailure(config)).toBe('backup_directory_unsafe');
-  expect(readFileSync(config.database)).toEqual(original);
-  expect(readdirSync(backups)).toEqual([]);
-
-  chmodSync(backups, 0o700);
-  new Ledger(config).close();
-  expect(versionAt(config.database)).toEqual({ user_version: SCHEMA_VERSION });
-  const names = readdirSync(backups);
-  expect(names).toHaveLength(1);
-  const snapshot = join(backups, names[0]!);
-  expect(statSync(snapshot).mode & 0o777).toBe(0o600);
-  expect(versionAt(snapshot)).toEqual({ user_version: 5 });
+  const original = new Database(config.database);
+  try {
+    original.exec(`PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+      CREATE TABLE old_archive (body TEXT); PRAGMA user_version=11;
+      INSERT INTO old_archive VALUES ('preserve legacy evidence')`);
+    const dbBytes = readFileSync(config.database);
+    const walBytes = readFileSync(config.database + '-wal');
+    expect(openFailure(config)).toBe('unsupported_database_format');
+    expect(readFileSync(config.database)).toEqual(dbBytes);
+    expect(readFileSync(config.database + '-wal')).toEqual(walBytes);
+    expect(original.query('SELECT body FROM old_archive').get()).toEqual({
+      body: 'preserve legacy evidence',
+    });
+    expect(existsSync(backups)).toBe(false);
+  } finally {
+    original.close();
+  }
 });
 
 for (const kind of ['wrong mode', 'regular file', 'symlink', 'dangling symlink'] as const) {
@@ -161,7 +163,7 @@ for (const kind of ['wrong mode', 'regular file', 'symlink', 'dangling symlink']
     }
 
     const before = readFileSync(config.database);
-    expect(openFailure(config)).toBe('backup_directory_unsafe');
+    expect(openFailure(config)).toBe('unsupported_database_format');
     for (const target of [join(backups, 'operator.sqlite'), `${backups}/./operator.sqlite`]) {
       const manual = runBackup(directory, config.database, target);
       expect(manual.status).toBe(1);
@@ -190,7 +192,7 @@ test('read-only source inspection distinguishes a non-database from corrupt SQLi
   });
 
   const corrupted = { ...config, database: join(directory, 'corrupt.sqlite') };
-  setVersion(corrupted, 5);
+  setVersion(corrupted, SCHEMA_VERSION);
   const bytes = readFileSync(corrupted.database);
   // Damage the first schema b-tree page while keeping SQLite's file header and version.
   bytes.fill(255, 100, 104);
@@ -210,7 +212,6 @@ test('an ordinary publisher failure removes only this snapshot staging file and 
   mkdirSync(backups, { mode: 0o700 });
   const other = '.contextledger-backup-another-job.tmp';
   writeFileSync(join(backups, other), 'preserve concurrent staging', { mode: 0o600 });
-  const module = new URL('../src/server/storage.ts', import.meta.url).href;
   const backupModule = new URL('../src/server/backup.ts', import.meta.url).href;
   const result = spawnSync(
     process.execPath,
@@ -227,20 +228,13 @@ test('an ordinary publisher failure removes only this snapshot staging file and 
            throw new Error('synthetic unsupported publication');
          },
        }));
-       const { Ledger } = await import(${JSON.stringify(module)});
-       const { startupFailureCode, runBackup } = await import(${JSON.stringify(backupModule)});
-       try {
-         new Ledger(${JSON.stringify(config)}).close();
-         throw new Error('Expected startup to fail');
-       } catch (error) {
-         console.log(startupFailureCode(error));
-       }
+       const { runBackup } = await import(${JSON.stringify(backupModule)});
        process.exit(runBackup(${JSON.stringify(config.database)}, [${JSON.stringify(join(backups, 'manual.sqlite'))}]));`,
     ],
     { cwd: directory, encoding: 'utf8', timeout: 5000 },
   );
   expect(result.status).toBe(1);
-  expect(result.stdout.trim()).toBe('migration_backup_failed');
+  expect(result.stdout.trim()).toBe('');
   expect(JSON.parse(result.stderr)).toEqual({ event: 'backup_failed', code: 'backup_failed' });
   expect(readdirSync(backups)).toEqual([other]);
   expect(readFileSync(config.database)).toEqual(before);
@@ -286,15 +280,12 @@ test('preflight and operator backups follow SQLite paths through symlink parents
     }
   }
   const database = `${join(directory, 'alias')}/../ledger.sqlite`;
-  new Ledger({ ...config, database }).close();
+  expect(openFailure({ ...config, database })).toBe('unsupported_database_format');
   expect(versionAt(config.database)).toEqual({ user_version: 5 });
-  expect(versionAt(actual)).toEqual({ user_version: SCHEMA_VERSION });
+  expect(versionAt(actual)).toEqual({ user_version: 5 });
   expect(existsSync(backups)).toBe(false);
   const actualBackups = join(other, 'backups');
-  const names = readdirSync(actualBackups);
-  expect(names).toHaveLength(1);
-  const snapshot = join(actualBackups, names[0]!);
-  expect(versionAt(snapshot)).toEqual({ user_version: 5 });
+  expect(existsSync(actualBackups)).toBe(false);
 
   stageRuntime(directory);
   const target = `${join(directory, 'alias')}/../backups/manual.sqlite`;
@@ -309,82 +300,15 @@ test('preflight and operator backups follow SQLite paths through symlink parents
   );
   expect(backup.status).toBe(0);
   const manual = join(actualBackups, 'manual.sqlite');
-  expect(versionAt(manual)).toEqual({ user_version: SCHEMA_VERSION });
-  for (const copy of [snapshot, manual]) {
-    const db = new Database(copy, { readonly: true });
+  expect(versionAt(manual)).toEqual({ user_version: 5 });
+  {
+    const db = new Database(manual, { readonly: true });
     try {
       expect(db.query('SELECT name FROM marker').get()).toEqual({ name: 'configured database' });
     } finally {
       db.close();
     }
   }
-});
-
-test('retention keeps the latest two automatic snapshots per source across schema versions', () => {
-  const { config, backups, directory } = fixture();
-  const other = { ...config, database: join(directory, 'other.sqlite') };
-  setVersion(other, 6);
-  new Ledger(other).close();
-  const otherSnapshot = readdirSync(backups)[0]!;
-  writeFileSync(join(backups, 'manual.sqlite'), 'manual', { mode: 0o600 });
-  const named = (version: number) =>
-    readdirSync(backups).find(
-      (name) => name !== otherSnapshot && name.startsWith(`ledger-schema${version}-`),
-    )!;
-
-  setVersion(config, 6);
-  new Ledger(config).close();
-  const older = named(6);
-  const olderPath = older.replace(/\d{4}-\d{2}-\d{2}T/, '2022-01-01T');
-  renameSync(join(backups, older), join(backups, olderPath));
-  setVersion(config, 5);
-  new Ledger(config).close();
-  const newer = named(5);
-  const newerPath = newer.replace(/\d{4}-\d{2}-\d{2}T/, '2023-01-01T');
-  renameSync(join(backups, newer), join(backups, newerPath));
-  setVersion(config, 4);
-  new Ledger(config).close();
-
-  expect(readdirSync(backups).sort()).toEqual(
-    [named(4), newerPath, otherSnapshot, 'manual.sqlite'].sort(),
-  );
-  expect(readFileSync(join(backups, 'manual.sqlite'), 'utf8')).toBe('manual');
-});
-
-test('an interrupted publisher leaves no completed snapshot and does not migrate', () => {
-  const { config, backups } = fixture();
-  setVersion(config, 5);
-  const original = readFileSync(config.database);
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--no-env-file',
-      '-e',
-      `import { mock } from 'bun:test';
-       import * as fs from 'node:fs';
-       const { ...actual } = fs;
-       mock.module('node:fs', () => ({
-         ...actual,
-         linkSync: () => process.kill(process.pid, 'SIGKILL'),
-       }));
-       const { Ledger } = await import(${JSON.stringify(new URL('../src/server/storage.ts', import.meta.url).href)});
-       new Ledger(${JSON.stringify(config)});`,
-    ],
-    { timeout: 5000 },
-  );
-  expect(result.signal).toBe('SIGKILL');
-  expect(readFileSync(config.database)).toEqual(original);
-  const interrupted = readdirSync(backups);
-  expect(interrupted).toHaveLength(1);
-  expect(interrupted[0]).toMatch(/^\.contextledger-migration-.*\.tmp$/);
-  const manualStage = join(backups, '.contextledger-backup-manual.tmp');
-  writeFileSync(manualStage, 'manual', { mode: 0o600 });
-
-  new Ledger(config).close();
-  expect(versionAt(config.database)).toEqual({ user_version: SCHEMA_VERSION });
-  expect(existsSync(join(backups, interrupted[0]!))).toBe(false);
-  expect(readdirSync(backups).filter((name) => name.endsWith('.sqlite'))).toHaveLength(1);
-  expect(readFileSync(manualStage, 'utf8')).toBe('manual');
 });
 
 test('the standalone backup command reads a consistent WAL snapshot during concurrent writes', async () => {

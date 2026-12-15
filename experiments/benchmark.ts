@@ -60,7 +60,7 @@ for (let run = 0; run < runs; run++)
         );
         const body = Buffer.from(
           JSON.stringify({
-            version: 1,
+            version: 2,
             upload_id: `00000000-0000-4000-8000-${String(turn).padStart(12, '0')}`,
             source: 'synthetic',
             context: { model: 'synthetic' },

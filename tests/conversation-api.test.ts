@@ -57,7 +57,7 @@ function envelope(
   format = 'openai_responses',
 ): Envelope {
   return {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
     context: { format, model: 'model' },
@@ -72,8 +72,8 @@ function envelope(
     },
   };
 }
-async function insert(store: Ledger, env = envelope()) {
-  const { id } = await store.ingest(Buffer.from(JSON.stringify(env)));
+async function insert(store: Ledger, env = envelope(), receivedAt?: number) {
+  const { id } = await store.ingest(Buffer.from(JSON.stringify(env)), { receivedAt });
   const row = store.db
     .query<{ conversation_id: number | null; turn_index: number | null }, [number]>(
       'SELECT conversation_id,turn_index FROM requests WHERE id=?',
@@ -713,15 +713,13 @@ test('cost pages order fractional quota ties, zero and unknown, and scope cursor
   );
 });
 
-test('lists preserve zero versus null, filters, activity overlap, opaque scope and deterministic order', async () => {
+test('lists preserve zero versus null, filters, opaque scope and deterministic order', async () => {
   const store = fixture();
-  const a = await insert(store);
+  const a = await insert(store, envelope(), 0);
   const other = envelope([{ role: 'user', content: 'different' }]);
   other.report.cost = null;
   other.report.user = { id: 3, username: 'other' };
-  const b = await insert(store, other);
-  store.db.query('UPDATE conversations SET first_at=0,last_at=100 WHERE id=?').run(a.conversation);
-  store.db.query('UPDATE conversations SET first_at=50,last_at=100 WHERE id=?').run(b.conversation);
+  const b = await insert(store, other, 1);
   const page = conversations(store, new URLSearchParams({ limit: '1' }));
   expect(page.rows[0]!.id).toBe(b.conversation);
   expect(page.rows[0]!.charge).toBeNull();
@@ -793,6 +791,74 @@ test('title search matches literal metadata and binds the query to a bounded pag
   for (const title of ['', '  ', 'x'.repeat(513)])
     error(() => conversations(store, new URLSearchParams({ title })), 400);
   error(() => requests(store, new URLSearchParams({ title: 'Alpha' })), 400);
+});
+
+test('conversation matches use one request audit day, model, identity and cost scope', async () => {
+  const store = fixture();
+  const ninth = Date.UTC(2026, 11, 9, 9);
+  const eleventh = Date.UTC(2026, 11, 11, 9);
+  const receipt = Date.UTC(2026, 11, 12, 9);
+  const declared = {
+    client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ thread_id: 'cross-day-audit' }) },
+  };
+  const first = withUsage(
+    envelope([{ role: 'user', content: 'First question' }], undefined, declared),
+    { promptTokens: 1, completionTokens: 2 },
+    { quota: 100, usd: 0.1 },
+  );
+  first.context.model = 'A';
+  first.report.startedAt = ninth;
+  const root = await insert(store, first, receipt);
+  const next = withUsage(
+    envelope([{ role: 'user', content: 'Latest genuine question' }], undefined, declared),
+    { promptTokens: 3, completionTokens: 4 },
+    { quota: 900, usd: 0.9 },
+  );
+  next.context.model = 'B';
+  next.report.startedAt = eleventh;
+  const recent = await insert(store, next, receipt + 1);
+  expect(recent.conversation).toBe(root.conversation);
+  const other = envelope([{ role: 'user', content: 'Same labels, different identity' }]);
+  other.context.model = 'B';
+  other.report.user = { id: 3, username: 'user' };
+  other.report.token = { id: 4, name: 'token' };
+  other.report.startedAt = eleventh;
+  await insert(store, other, receipt + 2);
+  const scoped = (from: number, model: string) =>
+    new URLSearchParams({
+      from: String(from),
+      to: String(from + 3600000),
+      source: 'synthetic',
+      userId: '1',
+      tokenId: '2',
+      model,
+      sort: 'cost',
+    });
+  expect(conversations(store, scoped(Date.UTC(2026, 11, 10), 'A')).rows).toEqual([]);
+  expect(conversations(store, scoped(eleventh, 'A')).rows).toEqual([]);
+  expect(conversations(store, scoped(receipt, 'B')).rows).toEqual([]);
+  const list = conversations(store, scoped(eleventh, 'B'));
+  expect(list.rows).toHaveLength(1);
+  expect(list.rows[0]).toMatchObject({
+    id: root.conversation,
+    firstAt: ninth,
+    lastAt: eleventh,
+    ownTurns: 2,
+    archivedCost: { requestCount: 2, usd: { total: 1 } },
+    match: {
+      at: eleventh,
+      timeSource: 'started',
+      turnIndex: recent.turn,
+      preview: 'Latest genuine question',
+      cost: { requestCount: 1, usd: { total: 0.9 } },
+    },
+  });
+  expect(requests(store, scoped(eleventh, 'B')).rows).toMatchObject([
+    { recordId: recent.id, auditAt: eleventh, receivedAt: receipt + 1, timeSource: 'started' },
+  ]);
+  expect(
+    turns(store, root.conversation, new URLSearchParams()).turns.map(({ recordId }) => recordId),
+  ).toEqual([root.id, recent.id]);
 });
 
 test('lookup is exact, returns multiple candidates newest first, including non-conversation requests', async () => {

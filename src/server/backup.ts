@@ -6,7 +6,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -26,7 +25,6 @@ class BackupError extends Error {
   constructor(
     readonly code:
       | 'unsupported_database_format'
-      | 'migration_backup_failed'
       | 'backup_directory_unsafe'
       | 'backup_destination_exists',
     message: string,
@@ -46,11 +44,7 @@ function destinationExists() {
 export function startupFailureCode(error: unknown) {
   // The Ledger runs inside the server bundle, with a separate copy of BackupError.
   if (error instanceof Error && 'code' in error) {
-    if (
-      error.code === 'unsupported_database_format' ||
-      error.code === 'migration_backup_failed' ||
-      error.code === 'backup_directory_unsafe'
-    )
+    if (error.code === 'unsupported_database_format' || error.code === 'backup_directory_unsafe')
       return error.code;
   }
   return 'initialization_failed';
@@ -183,48 +177,6 @@ export function backupOpenDatabase(
   publishSnapshot(source, path, version ?? readDatabaseVersion(source));
 }
 
-function isOwnedPrivateFile(path: string) {
-  const file = lstatSync(path, { throwIfNoEntry: false });
-  return file?.isFile() && (file.mode & 0o777) === 0o600 && file.uid === process.getuid?.();
-}
-
-function snapshotBeforeMigration(source: Database, database: string, version: number) {
-  try {
-    const directory = automaticDirectory(join(realpathSync.native(dirname(database)), 'backups'));
-    const sourceKey = new Bun.CryptoHasher('sha256')
-      .update(realpathSync.native(database))
-      .digest('hex');
-    // Upgrades run with a single writer. Reclaim private staging files left by an interrupted upgrade.
-    for (const entry of readdirSync(directory)) {
-      const path = join(directory, entry);
-      if (automaticStageName.exec(entry)?.[1] === sourceKey && isOwnedPrivateFile(path))
-        rmSync(path, { force: true });
-    }
-    const time = new Date().toISOString().replaceAll(':', '-');
-    const name = `ledger-schema${version}-${time}-${sourceKey}-${crypto.randomUUID()}.sqlite`;
-    publishSnapshot(
-      source,
-      join(directory, name),
-      version,
-      `.contextledger-migration-${sourceKey}-`,
-    );
-
-    // Always retain the snapshot just published, even if the system clock moved backwards.
-    const prior = readdirSync(directory)
-      .flatMap((entry) => {
-        const match = automaticName.exec(entry);
-        if (entry === name || match?.[2] !== sourceKey) return [];
-        return isOwnedPrivateFile(join(directory, entry)) ? [{ entry, time: match[1]! }] : [];
-      })
-      .sort((a, b) => b.time.localeCompare(a.time));
-    for (const { entry } of prior.slice(1)) rmSync(join(directory, entry), { force: true });
-    syncPath(directory);
-  } catch (error) {
-    if (error instanceof BackupError && error.code === 'backup_directory_unsafe') throw error;
-    throw new BackupError('migration_backup_failed', 'Pre-migration backup failed');
-  }
-}
-
 export function prepareDatabase(database: string, currentVersion: number) {
   if (database === ':memory:') return 0;
   // Keep the configured path intact so SQLite and the filesystem follow the same symlinks.
@@ -238,11 +190,10 @@ export function prepareDatabase(database: string, currentVersion: number) {
   }
 
   return withReadOnlySource(database, (source, version) => {
-    if (version < 2 || version > currentVersion) throw unsupportedFormat();
+    if (version !== currentVersion) throw unsupportedFormat();
     const vacuum = source.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get();
     if (vacuum?.auto_vacuum !== 2)
       throw new Error('Database requires auto_vacuum=INCREMENTAL; migrate offline');
-    if (version !== currentVersion) snapshotBeforeMigration(source, database, version);
     return version;
   });
 }

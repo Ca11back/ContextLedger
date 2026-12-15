@@ -4,14 +4,11 @@ import {
   appliedConversationFilters,
   conversationKinds,
   costSortLabel,
-  metadataFilterFields,
 } from '../client/conversation-filters';
 import { customDates } from '../client/dates';
 import { type AppSearch, hasFilters, validateAppSearch } from '../client/search';
 import { DateRangePicker } from './DateRangePicker';
 import { Icon } from './Icon';
-
-const pointerDismissDelay = 450;
 
 export function ConversationFilters({ search }: { search: AppSearch }) {
   const navigate = useNavigate({ from: '/' });
@@ -19,29 +16,20 @@ export function ConversationFilters({ search }: { search: AppSearch }) {
   const controls = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
   const id = useId();
   const filters = appliedConversationFilters(search);
-  const title = search.title;
+
   const change = (fields: Partial<AppSearch>) =>
     void navigate({ search: (current) => validateAppSearch({ ...current, ...fields }) });
   const clearDate = () => change({ from: undefined, to: undefined });
 
-  const cancelClose = useCallback(() => {
-    clearTimeout(closeTimer.current);
-    closeTimer.current = undefined;
+  const close = useCallback((restoreFocus = false) => {
+    if (restoreFocus && panel.current?.contains(document.activeElement)) {
+      trigger.current?.focus({ preventScroll: true });
+    }
+    setOpen(false);
   }, []);
-
-  const close = useCallback(
-    (restoreFocus = false) => {
-      cancelClose();
-      if (restoreFocus && panel.current?.contains(document.activeElement)) {
-        trigger.current?.focus({ preventScroll: true });
-      }
-      setOpen(false);
-    },
-    [cancelClose],
-  );
 
   useEffect(() => {
     if (!open) return;
@@ -71,34 +59,17 @@ export function ConversationFilters({ search }: { search: AppSearch }) {
     document.addEventListener('focusin', dismissOutside);
     document.addEventListener('keydown', dismissOnEscape);
     return () => {
-      cancelClose();
       document.removeEventListener('pointerdown', dismissOutside, true);
       document.removeEventListener('focusin', dismissOutside);
       document.removeEventListener('keydown', dismissOnEscape);
     };
-  }, [cancelClose, close, open]);
+  }, [close, open]);
 
   return (
     <div
       className="conversation-filter-controls"
       data-editing-conversation-filters={open || undefined}
       ref={controls}
-      onPointerEnter={cancelClose}
-      onPointerLeave={(event) => {
-        if (!open || event.pointerType !== 'mouse') return;
-        cancelClose();
-        closeTimer.current = setTimeout(() => {
-          closeTimer.current = undefined;
-          const active = document.activeElement;
-          if (
-            active &&
-            controls.current?.contains(active) &&
-            active.matches(':focus-visible, input[type="date"]')
-          )
-            return;
-          close(true);
-        }, pointerDismissDelay);
-      }}
     >
       <div className="conversation-index-toolbar">
         <h2>
@@ -163,32 +134,13 @@ export function ConversationFilters({ search }: { search: AppSearch }) {
           <button
             type="button"
             className="chip"
-            aria-description="按完整的网关计费 quota 排序，quota 有缺项的会话排在最后。"
+            aria-description="按已知费用额度排序，全部未知的会话排在最后。"
             aria-pressed={search.sort === 'cost'}
             onClick={() => change({ sort: 'cost' })}
           >
             {costSortLabel}
           </button>
         </fieldset>
-        {title && title.length <= 256 && (
-          <fieldset>
-            <legend>将标题词改为精确筛选</legend>
-            {metadataFilterFields.map(({ key, label }) => (
-              <button
-                type="button"
-                className="chip"
-                key={key}
-                onClick={(event) => {
-                  if (event.currentTarget === document.activeElement)
-                    trigger.current?.focus({ preventScroll: true });
-                  change({ title: undefined, [key]: title });
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </fieldset>
-        )}
         {filters.length > 0 && (
           <button
             type="button"

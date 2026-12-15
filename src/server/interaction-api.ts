@@ -6,6 +6,12 @@ import type {
   InteractionSummary,
 } from '../conversation-contracts';
 import { sortInteractionMessages } from '../conversation-contracts';
+import {
+  archivedCostSql,
+  archivedCostView,
+  type CostTotalsRow,
+  safeAmountSql,
+} from './archived-cost';
 import { LedgerError } from './errors';
 import type { ProcessInput } from './process-index';
 import {
@@ -49,6 +55,7 @@ type MessagePosition = [
   outcomeRecord: number,
   outcomeIndex: number,
   outcomeIsLatest: number,
+  inclusive?: 1,
 ];
 
 export interface InteractionPresentation {
@@ -82,6 +89,13 @@ function retainedPrompt(useStarts: boolean) {
     NOT EXISTS (
       ${earlierPrompt(useStarts, "json_extract(m.preview_json,'$.inputKey')", 'm.message_index')}
     ))`;
+}
+
+export function retainedListPrompt() {
+  return `(CASE WHEN EXISTS (
+    SELECT 1 FROM interaction_steps peer JOIN requests peer_request ON peer_request.id=peer.request_id
+    WHERE peer.group_id=g.id AND peer_request.report_started_at IS NULL
+  ) THEN ${retainedPrompt(false)} ELSE ${retainedPrompt(true)} END)`;
 }
 
 function earlierPrompt(useStarts: boolean, key: string, messageIndex: string) {
@@ -260,6 +274,41 @@ function messageScope(groupId: number, useStarts: boolean) {
   return `interaction-messages:${groupId}:${useStarts ? 'start' : 'receipt'}`;
 }
 
+/** Locate one visible source message without walking through every earlier message page. */
+export function locateInteractionMessage(
+  store: Ledger,
+  groupId: number,
+  recordId: number,
+  side: IndexedMessage['side'],
+  index: number,
+): { messageCursor: string | null } | null {
+  const { useStarts, outcome, outcomeIsLatest } = interactionPresentation(store, groupId);
+  if (side === 'output' && outcome?.request_id === recordId && outcome.message_index === index)
+    return { messageCursor: null };
+  const row = store.db
+    .query<
+      Pick<IndexedMessage, 'step_at' | 'turn_index'>,
+      [number, number, number, number, string, number]
+    >(
+      `SELECT ${useStarts ? 'r.report_started_at' : '0'} AS step_at,s.turn_index
+       ${groupMessages} AND ${visibleMessages(useStarts)}
+       AND m.request_id=? AND m.side=? AND m.message_index=?`,
+    )
+    .get(groupId, outcome?.request_id ?? 0, outcomeIsLatest, recordId, side, index);
+  if (!row) return null;
+  const position: MessagePosition = [
+    row.step_at,
+    row.turn_index,
+    side === 'output' ? 1 : 0,
+    index,
+    outcome?.request_id ?? 0,
+    outcome?.message_index ?? 0,
+    outcomeIsLatest,
+    1,
+  ];
+  return { messageCursor: encode(store, messageScope(groupId, useStarts), position) };
+}
+
 function messagePage(
   store: Ledger,
   groupId: number,
@@ -267,8 +316,16 @@ function messagePage(
   position: MessagePosition,
   limit: number,
 ): InteractionMessagePage {
-  const [stepAt, turnIndex, sideOrder, messageIndex, outcomeRecord, outcomeIndex, outcomeIsLatest] =
-    position;
+  const [
+    stepAt,
+    turnIndex,
+    sideOrder,
+    messageIndex,
+    outcomeRecord,
+    outcomeIndex,
+    outcomeIsLatest,
+    inclusive,
+  ] = position;
   const order = stepOrder(useStarts);
   const rows = store.db
     .query<
@@ -278,7 +335,7 @@ function messagePage(
       `SELECT ${messageFields},${useStarts ? 'r.report_started_at' : '0'} AS step_at ${groupMessages}
         AND ${visibleMessages(useStarts)}
         AND (m.side='input' OR (m.request_id,m.message_index)!=(?,?))
-        AND (${order},m.side,m.message_index)>(?,?,?,?)
+        AND (${order},m.side,m.message_index)${inclusive ? '>=' : '>'}(?,?,?,?)
         ORDER BY ${useStarts ? 'r.report_started_at,' : ''}s.turn_index,m.side,m.message_index LIMIT ?`,
     )
     .all(
@@ -328,7 +385,10 @@ export function interactionMessages(
       WHERE s.group_id=? AND r.report_started_at IS NULL LIMIT 1`)
     .get(groupId);
   const position = decode<unknown>(store, cursor, messageScope(groupId, useStarts));
-  numbers(position, 7);
+  if (Array.isArray(position) && position.length === 8) {
+    numbers(position, 8);
+    if (position[7] !== 1) bad('invalid_cursor');
+  } else numbers(position, 7);
   if (!position[1] || position[2]! > 1 || position[6]! > 1) bad('invalid_cursor');
   return messagePage(
     store,
@@ -351,7 +411,7 @@ export function interactionPresentation(
   const lastModel = store.db
     .query<{ turn_index: number }, [number]>(
       `SELECT s.turn_index FROM interaction_steps s JOIN requests r ON r.id=s.request_id
-       WHERE s.group_id=? AND r.codex_compaction=0 ORDER BY ${reverseOrder} LIMIT 1`,
+       WHERE s.group_id=? AND r.request_kind IS NOT 'compaction' ORDER BY ${reverseOrder} LIMIT 1`,
     )
     .get(groupId)?.turn_index;
   const outcome = store.db
@@ -394,10 +454,14 @@ function hasProcess(store: Ledger, presentation: InteractionPresentation) {
   return false;
 }
 
-function summary(store: Ledger, group: Group): InteractionSummary {
+function summary(
+  store: Ledger,
+  group: Group,
+  archivedCost: InteractionSummary['archivedCost'],
+): InteractionSummary {
   const { firstAt, lastAt, stepCount, starts } = store.db
     .query<{ firstAt: number; lastAt: number; stepCount: number; starts: number }, [number]>(
-      `SELECT min(r.received_at) firstAt,max(r.received_at) lastAt,count(*) stepCount,count(r.report_started_at) starts
+      `SELECT min(r.audit_at) firstAt,max(r.audit_at) lastAt,count(*) stepCount,count(r.report_started_at) starts
        FROM interaction_steps s JOIN requests r ON r.id=s.request_id WHERE s.group_id=?`,
     )
     .get(group.id)!;
@@ -426,11 +490,34 @@ function summary(store: Ledger, group: Group): InteractionSummary {
     firstAt,
     lastAt,
     stepCount,
+    archivedCost,
     hasProcess: hasProcess(store, presentation),
     failed: !!lastStep.failed,
     messages: sortInteractionMessages(messages),
     messageCursor: cursor,
   };
+}
+
+function interactionCosts(store: Ledger, groups: Group[]) {
+  const costs = new Map<number, NonNullable<InteractionSummary['archivedCost']>>();
+  if (!groups.length) return costs;
+  const rows = store.db
+    .query<CostTotalsRow & { groupId: number }, number[]>(
+      `WITH steps AS (
+        SELECT group_id,request_id FROM interaction_steps WHERE group_id IN (${groups.map(() => '?').join(',')})
+      ), roots AS (
+        SELECT group_id,request_id AS id FROM steps
+        UNION ALL
+        SELECT s.group_id,l.search_record_id FROM steps s
+        JOIN search_links l ON l.consumer_record_id=s.request_id
+      )
+      SELECT roots.group_id AS groupId,
+        ${archivedCostSql(safeAmountSql('r.charge_quota'), safeAmountSql('r.charge_usd'))}
+      FROM roots JOIN requests r ON r.id=roots.id GROUP BY roots.group_id`,
+    )
+    .all(...groups.map(({ id }) => id));
+  for (const row of rows) costs.set(row.groupId, archivedCostView(row));
+  return costs;
 }
 
 export function interactions(
@@ -473,8 +560,9 @@ export function interactions(
     .all(conversationId, ...(bound === null ? [] : [bound]), limit);
   const accepted: Group[] = [];
   const results: InteractionSummary[] = [];
+  const costs = interactionCosts(store, rows);
   for (const row of rows) {
-    results.push(summary(store, row));
+    results.push(summary(store, row, costs.get(row.id)));
     if (bytes(results) > CONTENT_BUDGET) {
       results.pop();
       break;

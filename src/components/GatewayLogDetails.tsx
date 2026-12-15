@@ -46,8 +46,8 @@ const diagnosticFields = [
   ['streamEndReason', '流结束原因'],
   ['responseStatus', '响应状态'],
   ['streamErrorCount', '流错误数'],
-  ['cacheTokens', '缓存读取 tokens'],
-  ['cacheWriteTokens', '缓存写入 tokens'],
+  ['cacheTokens', '缓存读取 Token'],
+  ['cacheWriteTokens', '缓存写入 Token'],
   ['modelRatio', '模型倍率'],
   ['completionRatio', '补全倍率'],
   ['groupRatio', '分组倍率'],
@@ -105,29 +105,10 @@ function PluginDiagnostics({ summary }: { summary: GatewayLogDiagnostic['request
 }
 
 export function ArchivedGatewayFacts({ archive }: { archive: GatewayArchivedDiagnostics }) {
-  const facts = [
-    ['请求路径', archive.requestPath],
-    ['尝试编号', archive.attempt],
-    ['响应类型', archive.responseContentType],
-    [
-      '原始响应大小',
-      archive.responseBytes === undefined
-        ? undefined
-        : `${archive.responseBytes.toLocaleString()} B`,
-    ],
-  ] as const;
   return (
     <div className="gateway-event">
       <p className="muted">归档诊断</p>
       <dl className="turn-meta">
-        {facts.map(([label, value]) =>
-          value === undefined ? null : (
-            <Fragment key={label}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </Fragment>
-          ),
-        )}
         {archive.requestPlugins && (
           <>
             <dt>插件处理</dt>

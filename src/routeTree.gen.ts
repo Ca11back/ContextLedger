@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as ActivityRouteImport } from './routes/activity'
 import { Route as HealthzRouteImport } from './routes/healthz'
 import { Route as ApiActivityRouteImport } from './routes/api.activity'
+import { Route as ApiBodySearchRouteImport } from './routes/api.body-search'
 import { Route as ApiConversationsRouteImport } from './routes/api.conversations'
 import { Route as ApiGatewayAuditRouteImport } from './routes/api.gateway-audit'
 import { Route as ApiIngestRouteImport } from './routes/api.ingest'
@@ -52,6 +53,11 @@ const HealthzRoute = HealthzRouteImport.update({
 const ApiActivityRoute = ApiActivityRouteImport.update({
   id: '/api/activity',
   path: '/api/activity',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiBodySearchRoute = ApiBodySearchRouteImport.update({
+  id: '/api/body-search',
+  path: '/api/body-search',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiConversationsRoute = ApiConversationsRouteImport.update({
@@ -165,6 +171,7 @@ export interface FileRoutesByFullPath {
   '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
+  '/api/body-search': typeof ApiBodySearchRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
@@ -191,6 +198,7 @@ export interface FileRoutesByTo {
   '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
+  '/api/body-search': typeof ApiBodySearchRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
@@ -218,6 +226,7 @@ export interface FileRoutesById {
   '/activity': typeof ActivityRoute
   '/healthz': typeof HealthzRoute
   '/api/activity': typeof ApiActivityRoute
+  '/api/body-search': typeof ApiBodySearchRoute
   '/api/conversations': typeof ApiConversationsRouteWithChildren
   '/api/gateway-audit': typeof ApiGatewayAuditRouteWithChildren
   '/api/ingest': typeof ApiIngestRoute
@@ -246,6 +255,7 @@ export interface FileRouteTypes {
     | '/activity'
     | '/healthz'
     | '/api/activity'
+    | '/api/body-search'
     | '/api/conversations'
     | '/api/gateway-audit'
     | '/api/ingest'
@@ -272,6 +282,7 @@ export interface FileRouteTypes {
     | '/activity'
     | '/healthz'
     | '/api/activity'
+    | '/api/body-search'
     | '/api/conversations'
     | '/api/gateway-audit'
     | '/api/ingest'
@@ -298,6 +309,7 @@ export interface FileRouteTypes {
     | '/activity'
     | '/healthz'
     | '/api/activity'
+    | '/api/body-search'
     | '/api/conversations'
     | '/api/gateway-audit'
     | '/api/ingest'
@@ -325,6 +337,7 @@ export interface RootRouteChildren {
   ActivityRoute: typeof ActivityRoute
   HealthzRoute: typeof HealthzRoute
   ApiActivityRoute: typeof ApiActivityRoute
+  ApiBodySearchRoute: typeof ApiBodySearchRoute
   ApiConversationsRoute: typeof ApiConversationsRouteWithChildren
   ApiGatewayAuditRoute: typeof ApiGatewayAuditRouteWithChildren
   ApiIngestRoute: typeof ApiIngestRoute
@@ -364,6 +377,13 @@ declare module '@tanstack/react-router' {
       path: '/api/activity'
       fullPath: '/api/activity'
       preLoaderRoute: typeof ApiActivityRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/body-search': {
+      id: '/api/body-search'
+      path: '/api/body-search'
+      fullPath: '/api/body-search'
+      preLoaderRoute: typeof ApiBodySearchRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/conversations': {
@@ -584,6 +604,7 @@ const rootRouteChildren: RootRouteChildren = {
   ActivityRoute: ActivityRoute,
   HealthzRoute: HealthzRoute,
   ApiActivityRoute: ApiActivityRoute,
+  ApiBodySearchRoute: ApiBodySearchRoute,
   ApiConversationsRoute: ApiConversationsRouteWithChildren,
   ApiGatewayAuditRoute: ApiGatewayAuditRouteWithChildren,
   ApiIngestRoute: ApiIngestRoute,

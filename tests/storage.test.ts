@@ -51,10 +51,10 @@ export function envelope(
   },
 ) {
   return {
-    version: 1,
+    version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
-    context: { model: 'synthetic-model', channel: { id: 1 } },
+    context: { model: 'synthetic-model', channelId: 1 },
     report,
   };
 }
@@ -74,12 +74,12 @@ test('configuration requires explicit quota and distinct credentials', () => {
     }),
   ).toThrow();
 });
-test('public ingest preserves bytes, unknown fields, duplicate members, spelling and item order', async () => {
+test('ingest preserves protocol bytes, unknown fields, duplicate members, spelling and item order', async () => {
   const s = store(),
     value = envelope();
   const json = JSON.stringify(value).replace(
-    '"report":',
-    '"unknown":1e+03, "unknown":-0, "escaped":"\\u4e2d",\n"report":',
+    '"messages":',
+    '"unknown":1e+03, "unknown":-0, "escaped":"\\u4e2d",\n"messages":',
   );
   const result = await s.ingest(Buffer.from(json));
   expect(Buffer.from(s.restore(result.id)).toString()).toBe(json);
@@ -99,7 +99,7 @@ test('public ingest preserves bytes, unknown fields, duplicate members, spelling
 });
 test('whole fallback and forced representation both restore exactly', async () => {
   const s = store(),
-    body = encoded(envelope({ arbitrary: { future: null } }));
+    body = encoded(envelope({ request: { body: { arbitrary: { future: null } } } }));
   const result = await s.ingest(body);
   expect(s.detail(result.id).meta.storage_mode).toBe('whole_zstd');
   expect(s.restore(result.id)).toEqual(body);
@@ -127,7 +127,7 @@ test('distinct-root references survive age GC, restart and backup restore', asyn
 
 import { dirname } from 'node:path';
 
-test('prewarm migration removes its receipt and exclusive CAS objects and preserves shared roots and pending pins', async () => {
+test('rebuilding keeps verified prewarm evidence, upload receipts and pending pins', async () => {
   const s = store();
   const receiver = new Transport(s);
   const user = (content: string) => ({ role: 'user', content: `${content} `.repeat(24) });
@@ -178,22 +178,21 @@ test('prewarm migration removes its receipt and exclusive CAS objects and preser
   expect(refcount(s, shared)).toBe(2);
   expect(refcount(s, exclusive)).toBe(1);
   expect(refcount(s, pinned)).toBe(1);
-  s.db.exec('PRAGMA user_version=8');
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-
-  const migrated = new Ledger(s.config);
-  stores.push(migrated);
-  const transport = new Transport(migrated);
-  expect(() => migrated.restore(warmReceipt.record_id!)).toThrow('record_not_found');
-  expect(() => transport.state(warmReceipt.upload_id)).toThrow('upload_not_found');
-  expect(await transport.receive(Buffer.from(retained.manifestBody))).toEqual(retainedReceipt);
-  expect(transport.state(pendingReceipt.upload_id)).toEqual(pendingReceipt);
-  expect(migrated.restore(retainedReceipt.record_id!)).toEqual(Buffer.from(retained.serialized));
-  expect(refcount(migrated, shared)).toBe(1);
-  expect(refcount(migrated, exclusive)).toBeUndefined();
-  expect(refcount(migrated, pinned)).toBe(0);
-  expect(migrated.integrity()).toEqual({ checked: 1, mismatches: 0, rebuilt: false });
+  s.rebuildConversations();
+  expect(
+    s.db
+      .query('SELECT request_kind,conversation_id FROM requests WHERE id=?')
+      .get(warmReceipt.record_id!),
+  ).toEqual({ request_kind: 'prewarm', conversation_id: null });
+  expect(s.restore(warmReceipt.record_id!)).toEqual(Buffer.from(warmup.serialized));
+  expect(receiver.state(warmReceipt.upload_id)).toEqual(warmReceipt);
+  expect(await receiver.receive(Buffer.from(retained.manifestBody))).toEqual(retainedReceipt);
+  expect(receiver.state(pendingReceipt.upload_id)).toEqual(pendingReceipt);
+  expect(s.restore(retainedReceipt.record_id!)).toEqual(Buffer.from(retained.serialized));
+  expect(refcount(s, shared)).toBe(2);
+  expect(refcount(s, exclusive)).toBe(1);
+  expect(refcount(s, pinned)).toBe(1);
+  expect(s.integrity()).toEqual({ checked: 2, mismatches: 0, rebuilt: false });
 });
 
 test('corrupt/missing object fails loudly and transaction refcounts roll back', async () => {
@@ -268,9 +267,13 @@ test('large inadmissible write does not erase old history', async () => {
   // Use independently random blocks to avoid accidental compression savings.
   const random = encoded(
     envelope({
-      random: Array.from({ length: 8 }, () =>
-        Buffer.from(crypto.getRandomValues(new Uint8Array(65536))).toString('base64'),
-      ),
+      request: {
+        body: {
+          random: Array.from({ length: 8 }, () =>
+            Buffer.from(crypto.getRandomValues(new Uint8Array(65536))).toString('base64'),
+          ),
+        },
+      },
     }),
   );
   await expect(s.ingest(random)).rejects.toThrow('record_exceeds_storage_budget');
@@ -508,14 +511,112 @@ test('unbounded metadata cannot bypass quota while received fields remain intact
     requestId: 'r'.repeat(30000),
     user: { username: 'u'.repeat(30000) },
     token: { name: 't'.repeat(30000) },
-    usage: { promptTokens: 5, unexpected: 'x'.repeat(100000) },
-    cost: { usd: 0.01, arbitrary: 'y'.repeat(100000) },
+    request: { body: { path: 'x'.repeat(100000), bytes: 0 } },
+    usage: { promptTokens: 5 },
+    cost: { usd: 0.01 },
   };
   const body = encoded(envelope(report));
   const result = await s.ingest(body);
   const detail = s.detail(result.id);
   expect(detail.meta.host_request_id.length).toBe(512);
   expect(detail.meta.user_label.length).toBe(256);
-  expect(detail.meta.usage_json).toBe('{"promptTokens":5}');
+  expect(detail.meta).not.toHaveProperty('usage_json');
+  expect(
+    s.db.query('SELECT input_tokens,charge_usd FROM requests WHERE id=?').get(result.id),
+  ).toEqual({ input_tokens: 5, charge_usd: 0.01 });
   expect(detail.received_json).toBe(body.toString());
+});
+
+test('rebuild projects billing from archived usage while retaining invalid, zero and missing values', async () => {
+  const s = store();
+  const projections = () =>
+    s.db
+      .query(
+        'SELECT input_tokens,cache_read_tokens,cache_write_tokens,charge_quota,charge_usd FROM requests ORDER BY id',
+      )
+      .all();
+  for (const [usage, cost] of [
+    [
+      { promptTokens: 0, cacheTokens: 0 },
+      { quota: 0, usd: 0 },
+    ],
+    [{ promptTokens: 2, cacheTokens: 0, cacheWriteTokens: null }, { quota: 8 }],
+    [{ promptTokens: 'invalid', cacheTokens: 0, cacheWriteTokens: 0 }, { usd: 0.25 }],
+    [undefined, undefined],
+  ]) {
+    const record = {
+      ...envelope({ request: { body: { messages: [] } }, usage, cost }),
+      context: { format: 'openai' },
+    };
+    const bytes = encoded(record);
+    const result = await s.ingest(bytes);
+    expect(s.restore(result.id)).toEqual(bytes);
+  }
+  const projected = projections();
+  expect(projected).toEqual([
+    {
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      charge_quota: 0,
+      charge_usd: 0,
+    },
+    {
+      input_tokens: 2,
+      cache_read_tokens: 0,
+      cache_write_tokens: null,
+      charge_quota: 8,
+      charge_usd: null,
+    },
+    {
+      input_tokens: null,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      charge_quota: null,
+      charge_usd: 0.25,
+    },
+    {
+      input_tokens: null,
+      cache_read_tokens: null,
+      cache_write_tokens: null,
+      charge_quota: null,
+      charge_usd: null,
+    },
+  ]);
+  expect(
+    s.db
+      .query(
+        "SELECT name FROM pragma_table_xinfo('requests') WHERE name IN ('usage_json','cost_json')",
+      )
+      .all(),
+  ).toEqual([]);
+  s.db.exec('UPDATE requests SET cache_write_tokens=-1,charge_quota=-1,charge_usd=-1');
+  s.rebuildConversations();
+  expect(projections()).toEqual(projected);
+});
+
+test('audit timestamps accept every protocol and retention still uses receipt timestamps', async () => {
+  const s = store({ maxAgeDays: 1 });
+  const recent = Date.now();
+  const old = recent - 3 * 86_400_000;
+  for (const format of ['openai', 'openai_responses', 'claude', 'gemini']) {
+    const retained = await s.ingest(
+      encoded({ ...envelope({ startedAt: old }), context: { format } }),
+      { receivedAt: recent },
+    );
+    expect(s.detail(retained.id).meta).toMatchObject({
+      audit_at: old,
+      report_started_at: old,
+      received_at: recent,
+    });
+    const fallback = await s.ingest(
+      encoded({ ...envelope({ startedAt: 'invalid' }), context: { format } }),
+    );
+    expect(s.detail(fallback.id).meta.audit_at).toBe(s.detail(fallback.id).meta.received_at);
+    expect(s.detail(fallback.id).meta.report_started_at).toBeNull();
+  }
+  const expired = await s.ingest(encoded(envelope({ startedAt: recent })), { receivedAt: old });
+  await s.maintain();
+  expect(() => s.restore(expired.id)).toThrow('record_not_found');
+  expect(s.storageSummary().records).toBe(8);
 });

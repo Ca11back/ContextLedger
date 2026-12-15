@@ -1,16 +1,16 @@
 ---
 changelogVersion: 1
 plugin: "ca11back_contextledger"
-version: "0.3.5"
+version: "0.3.6"
 locale: "en"
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
 
-## [0.3.5]
+## [0.3.6]
 
 ### Changed
 
-- Archive up to 12 request-plugin summary entries for offline diagnosis, with plugin keys, stages, rejection or unchecked status, and available counts. Omit raw plugin diagnostics and unrecognized report wrapper fields.
-- Keep the request path, final attempt number, response content type and byte count alongside request and response evidence, usage and charges. Continue to use wire 2.
+- Use wire 3 and envelope 2. Start the matching ContextLedger service with a fresh archive.
+- Preserve request and response evidence, host timing, usage and charges, capture flags and the compact request-plugin summary. Flatten the channel and plugin instance to IDs and omit request path, attempt, response content type, and response byte count.

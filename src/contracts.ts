@@ -17,14 +17,14 @@ export interface RecordMeta {
   truncated: number;
   media: number;
   duration_ms: number | null;
-  usage_json: string;
-  cost_json: string;
+  audit_at: number;
+  report_started_at: number | null;
   body_hash: string;
   body_length: number;
   storage_mode: 'item_cas' | 'whole_zstd';
 }
 export interface Envelope {
-  version: 1;
+  version: 2;
   upload_id: string;
   source: string;
   context: JsonObject;
@@ -34,14 +34,6 @@ export interface Envelope {
 function label(value: unknown, limit = 256) {
   return text(value).slice(0, limit);
 }
-function numericProjection(value: unknown, keys: string[]) {
-  const source = object(value);
-  return Object.fromEntries(
-    keys
-      .filter((key) => typeof source[key] === 'number' && Number.isFinite(source[key]))
-      .map((key) => [key, source[key]]),
-  );
-}
 export function metadata(envelope: Envelope) {
   const r = envelope.report,
     c = envelope.context,
@@ -49,7 +41,7 @@ export function metadata(envelope: Envelope) {
   return {
     host_request_id: label(r.requestId, 512),
     model: label(c.model),
-    channel: label(object(c.channel).id ?? c.channel),
+    channel: label(c.channelId),
     user_label: label(object(r.user).username),
     token_label: label(object(r.token).name),
     outcome: r.error ? 'error' : Number(response.status) >= 400 ? 'error' : 'reported',
@@ -60,22 +52,5 @@ export function metadata(envelope: Envelope) {
         : 0,
     duration_ms:
       typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) ? r.durationMs : null,
-    usage_json: JSON.stringify(
-      r.usage == null
-        ? null
-        : numericProjection(r.usage, [
-            'promptTokens',
-            'completionTokens',
-            'cacheTokens',
-            'cacheWriteTokens',
-            'cacheCreationTokens',
-            'cacheCreationTokens5m',
-            'cacheCreationTokens1h',
-            'cacheCreationTokens12h',
-            'inputTokensTotal',
-            'totalTokens',
-          ]),
-    ),
-    cost_json: JSON.stringify(r.cost == null ? null : numericProjection(r.cost, ['quota', 'usd'])),
   };
 }

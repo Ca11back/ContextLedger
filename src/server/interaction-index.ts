@@ -1,9 +1,13 @@
 import type { Database } from 'bun:sqlite';
 import type { Envelope } from '../contracts';
+import {
+  bodySearchProjectionCost,
+  indexBodySearchCandidate,
+  installBodySearchSchema,
+} from './body-search-index';
 import { hash } from './codec';
 import { LedgerError } from './errors';
 import { normalizeEnvelope, trailingToolResultsStart } from './normalize';
-import { isCodexPromptContext } from './normalize/codex-context';
 import type { NormalizedMessage, NormalizedRequest } from './normalize/types';
 import { indexProcess, installProcessSchema } from './process-index';
 import {
@@ -24,6 +28,7 @@ export const interactionTables = [
   'interaction_groups',
   'interaction_steps',
   'interaction_messages',
+  'body_search_candidates',
   'interaction_input_context',
   'interaction_process',
   ...replyReplayTables,
@@ -69,6 +74,7 @@ export function installInteractionSchema(db: Database) {
   installProcessSchema(db);
   installInteractionPromptIndex(db);
   installReplyReplaySchema(db);
+  installBodySearchSchema(db);
 }
 
 /** Add the lookup to existing ledgers using their retained prompt projections. */
@@ -92,13 +98,13 @@ export function interactionProjectionCost(normalized: NormalizedRequest): number
   const estimate = (message: NormalizedMessage) => {
     const textLength = message.readerText.reduce((sum, text) => sum + text.length + 1, 0);
     // A control character may take six UTF-8 bytes in JSON.
-    bytes += 256 + Math.min(textLength, readingPreviewLimit) * 6;
+    bytes +=
+      256 + Math.min(textLength, readingPreviewLimit) * 6 + bodySearchProjectionCost(message);
   };
   for (const message of normalized.input) {
     if (message.kind === 'user' || message.kind === 'media') bytes += 96;
     if (prompt(message)) estimate(message);
-    for (const context of message.codexContext ?? [])
-      if (isCodexPromptContext(context)) bytes += 256;
+    for (const context of message.inputContext ?? []) if (context.attachToPrompt) bytes += 256;
   }
   const answerStart = protocolAnswerStart(normalized);
   for (const message of normalized.output)
@@ -107,7 +113,10 @@ export function interactionProjectionCost(normalized: NormalizedRequest): number
 }
 
 function purePromptContext(message: NormalizedMessage): boolean {
-  return message.kind === 'context' && message.codexContext?.every(isCodexPromptContext) === true;
+  return (
+    message.kind === 'context' &&
+    message.inputContext?.every((context) => context.attachToPrompt) === true
+  );
 }
 
 function latestPromptRun(input: readonly NormalizedMessage[]): number {
@@ -179,7 +188,6 @@ function indexInput(
   normalized: NormalizedRequest,
   groupId: number,
 ) {
-  if (normalized.codexCompaction) return;
   const { start, covered } = promptRange(db, request, normalized, groupId);
   const insert = db.query("INSERT INTO interaction_messages VALUES(?,'input',?,'prompt',?,0)");
   for (const message of normalized.input.slice(start)) {
@@ -196,6 +204,7 @@ function indexInput(
           }),
       }),
     );
+    indexBodySearchCandidate(db, request.id, message);
     indexPromptContext(db, request.id, message.index, normalized, covered);
   }
 }
@@ -209,13 +218,13 @@ function indexPromptContext(
 ) {
   let start = promptIndex;
   while (start > covered && purePromptContext(normalized.input[start - 1]!)) start--;
-  if (start === promptIndex && !normalized.input[start]!.codexContext) return;
+  if (start === promptIndex && !normalized.input[start]!.inputContext) return;
   const attach = db.query(`INSERT OR IGNORE INTO interaction_input_context
     (request_id,prompt_index,message_index,part_index,kind,label) VALUES(?,?,?,?,?,?)`);
   for (let source = start; source <= promptIndex; source++) {
-    const contexts = normalized.input[source]!.codexContext ?? [];
+    const contexts = normalized.input[source]!.inputContext ?? [];
     for (const [index, context] of contexts.entries()) {
-      if (context.partIndex !== index || !isCodexPromptContext(context)) break;
+      if (context.partIndex !== index || !context.attachToPrompt) break;
       attach.run(id, promptIndex, source, context.partIndex, context.kind, context.label);
     }
   }
@@ -244,7 +253,7 @@ export function backfillInteractionInput(
   for (const { message_index: index, preview_json: preview } of rows) {
     const message = normalized.input[index];
     if (!message) throw new LedgerError(500, 'interaction_index_integrity_error');
-    if (message.codexContext) {
+    if (message.inputContext) {
       if (!prompt(message)) {
         remove.run(id, index);
         continue;
@@ -252,6 +261,10 @@ export function backfillInteractionInput(
       const { text, truncated } = interactionPreview(message);
       const refreshed = JSON.stringify({ ...JSON.parse(preview), text, truncated });
       if (refreshed !== preview) update.run(refreshed, id, index);
+      db.query(
+        "DELETE FROM body_search_candidates WHERE request_id=? AND side='input' AND message_index=?",
+      ).run(id, index);
+      indexBodySearchCandidate(db, id, message);
     }
     indexPromptContext(db, id, index, normalized, covered);
   }
@@ -283,9 +296,9 @@ export class InteractionIndex {
       .query('INSERT INTO interaction_steps VALUES(?,?,?,?)')
       .run(id, groupId, conversationId, turn);
     indexReplyReplay(this.db, id, normalized, this.restore);
-    if (!normalized.codexCompaction) indexInput(this.db, request, normalized, groupId);
+    if (normalized.requestKind !== 'compaction') indexInput(this.db, request, normalized, groupId);
     indexProcess(this.db, request, normalized);
-    if (normalized.codexCompaction) return;
+    if (normalized.requestKind === 'compaction') return;
     const insert = this.db.query('INSERT INTO interaction_messages VALUES(?,?,?,?,?,?)');
     const answerStart = protocolAnswerStart(normalized);
     for (const message of normalized.output) {
@@ -303,6 +316,7 @@ export class InteractionIndex {
         }),
         +reading.explicit,
       );
+      indexBodySearchCandidate(this.db, id, message, reading.partial);
     }
   }
 }
@@ -341,6 +355,15 @@ export function assertInteractions(db: Database) {
       WHERE s.request_id IS NULL OR (m.side='input')!=(m.kind='prompt')
       OR (m.kind='prompt' AND m.explicit_final!=0)
       OR (m.kind='refusal' AND m.explicit_final!=1) LIMIT 1`)
+      .get() ||
+    db
+      .query(`SELECT 1 FROM interaction_messages m
+      JOIN requests r ON r.id=m.request_id
+      LEFT JOIN body_search_candidates b USING(request_id,side,message_index)
+      WHERE (m.preview_json->'$.text'<>'""')!=(b.request_id IS NOT NULL)
+      OR (b.request_id IS NOT NULL AND (b.audit_at IS NOT r.audit_at
+        OR (b.signature IS NOT NULL AND length(b.signature) NOT IN (32,128,512))))
+      LIMIT 1`)
       .get()
   )
     throw new LedgerError(500, 'interaction_index_integrity_error');

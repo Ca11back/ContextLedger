@@ -24,7 +24,7 @@ try {
   store.db.query('INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)').run('requests', 40);
   for (const env of partialLoopFixtures()) await store.ingest(Buffer.from(JSON.stringify(env)));
   const scroll: Envelope = {
-    version: 1,
+    version: 2,
     source: 'synthetic',
     upload_id: crypto.randomUUID(),
     context: { format: 'openai_responses', model: 'synthetic-scroll-model' },

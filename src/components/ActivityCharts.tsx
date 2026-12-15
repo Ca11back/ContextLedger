@@ -1,13 +1,55 @@
 import { useId } from 'react';
 import {
   type ActivityDay,
-  heatLevel,
+  type Bucket,
+  type Calendar,
+  combine,
   heatLevels,
   hourLabel,
   hours,
+  intensity,
+  metricLabel,
+  metricNames,
+  metricShort,
   weekdays,
 } from '../client/activity';
-import { count } from '../client/format';
+import type { ActivityMetric } from '../conversation-contracts';
+
+export function MetricSelector({
+  metric,
+  change,
+}: {
+  metric: ActivityMetric;
+  change: (value: ActivityMetric) => void;
+}) {
+  const isCost = metric === 'usd' || metric === 'quota';
+  return (
+    <div className="metric-switch">
+      <fieldset aria-label="热力图指标">
+        {(['requests', 'tokens', 'usd'] as const).map((key) => (
+          <button
+            type="button"
+            key={key}
+            aria-pressed={key === 'usd' ? isCost : key === metric}
+            onClick={() => change(key === 'usd' && isCost ? metric : key)}
+          >
+            {key === 'usd' ? '费用' : metricNames[key]}
+          </button>
+        ))}
+      </fieldset>
+      {isCost && (
+        <select
+          aria-label="费用单位"
+          value={metric}
+          onChange={(e) => change(e.target.value === 'quota' ? 'quota' : 'usd')}
+        >
+          <option value="usd">USD</option>
+          <option value="quota">quota</option>
+        </select>
+      )}
+    </div>
+  );
+}
 
 export function localDayLabel(date: string) {
   const [, month, day] = date.split('-').map(Number);
@@ -15,6 +57,7 @@ export function localDayLabel(date: string) {
 }
 
 function CalendarMonth({
+  calendar,
   month,
   days,
   name,
@@ -22,6 +65,7 @@ function CalendarMonth({
   select,
   reselect,
 }: {
+  calendar: Calendar;
   month: string;
   days: ActivityDay[];
   name: string;
@@ -56,13 +100,17 @@ function CalendarMonth({
               return (
                 <td key={weekday}>
                   {day ? (
-                    <label className="activity-date" data-heat={heatLevel(day.total)}>
+                    <label
+                      className="activity-date"
+                      title={day.date + ' · ' + metricLabel(calendar.metric, day.total)}
+                      data-heat={intensity(calendar.metric, day.total, calendar.maxDaily)}
+                    >
                       <input
                         type="radio"
                         className="sr-only"
                         name={name}
                         checked={day.date === selectedDate}
-                        aria-label={`${day.date} · ${count(day.total)} 条请求`}
+                        aria-label={`${day.date} · ${metricLabel(calendar.metric, day.total)}`}
                         onClick={
                           reselect && day.date === selectedDate ? () => select(day.date) : undefined
                         }
@@ -80,7 +128,7 @@ function CalendarMonth({
                       />
                       <span className="activity-date-tile" aria-hidden="true">
                         <b>{day.day}</b>
-                        <small>{count(day.total)}</small>
+                        <small>{metricShort(calendar.metric, day.total)}</small>
                       </span>
                     </label>
                   ) : null}
@@ -94,13 +142,8 @@ function CalendarMonth({
   );
 }
 
-export function WeekdayActivity({
-  weekdaysByHour,
-  total,
-}: {
-  weekdaysByHour: number[][];
-  total: number;
-}) {
+export function WeekdayActivity({ calendar }: { calendar: Calendar }) {
+  const { weekdays: weekdaysByHour, total, metric, maxWeekday } = calendar;
   const caption = useId();
   return (
     <details className="activity-weekdays">
@@ -108,7 +151,7 @@ export function WeekdayActivity({
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll the heatmap. */}
       <section className="activity-weekday-scroll" tabIndex={0} aria-labelledby={caption}>
         <table className="activity-weekday-table">
-          <caption id={caption}>本时段共 {count(total)} 条请求</caption>
+          <caption id={caption}>本时段共 {metricLabel(metric, total)}</caption>
           <thead>
             <tr>
               <th scope="col">星期</th>
@@ -125,11 +168,17 @@ export function WeekdayActivity({
               <tr key={weekdays[day]}>
                 <th scope="row">周{weekdays[day]}</th>
                 {hours.map((hour) => (
-                  <td key={hour} data-heat={heatLevel(row[hour])}>
-                    {count(row[hour])}
+                  <td
+                    key={hour}
+                    title={metricLabel(metric, row[hour])}
+                    data-heat={intensity(metric, row[hour], maxWeekday)}
+                  >
+                    {metricShort(metric, row[hour])}
                   </td>
                 ))}
-                <td>{count(row.reduce((sum, value) => sum + value, 0))}</td>
+                <td title={metricLabel(metric, combine(row))}>
+                  {metricShort(metric, combine(row))}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -140,12 +189,12 @@ export function WeekdayActivity({
 }
 
 export function ActivityMonths({
-  months,
+  calendar,
   selectedDate,
   select,
   reselect,
 }: {
-  months: Map<string, ActivityDay[]>;
+  calendar: Calendar;
   selectedDate: string;
   select: (date: string) => void;
   reselect?: boolean;
@@ -154,8 +203,9 @@ export function ActivityMonths({
   return (
     <fieldset className="activity-months">
       <legend className="sr-only">按日选择请求日期，本地时间</legend>
-      {[...months].map(([month, dates]) => (
+      {[...calendar.months].map(([month, dates]) => (
         <CalendarMonth
+          calendar={calendar}
           key={month}
           month={month}
           days={dates}
@@ -169,23 +219,41 @@ export function ActivityMonths({
   );
 }
 
-export function ActivityLegend({ label }: { label: string }) {
+export function ActivityLegend({ calendar }: { calendar: Calendar }) {
   return (
     <div className="activity-legend small">
-      <span className="muted">{label}</span>
-      {heatLevels.map((level, index) => (
-        <span key={level} data-heat={index}>
-          {level}
-        </span>
-      ))}
+      <span className="muted">每日{metricNames[calendar.metric]}</span>
+      {(calendar.metric === 'requests' ? heatLevels : ['0', '低', '', '', '高']).map(
+        (level, index) => (
+          <span key={heatLevels[index]} data-heat={index}>
+            {level || ' '}
+          </span>
+        ),
+      )}
+      {calendar.metric !== 'requests' && (
+        <span className="muted">各图按峰值着色 · ≥ 已知合计 · — 未知</span>
+      )}
+      {calendar.total.fallback > 0 && (
+        <span className="muted">{calendar.total.fallback} 条按收录时间</span>
+      )}
     </div>
   );
 }
 
-export function ActivityHourBar({ value, maxHourly }: { value: number; maxHourly: number }) {
+export function ActivityHourBar({
+  bucket,
+  metric,
+  maxHourly,
+}: {
+  bucket: Bucket;
+  metric: ActivityMetric;
+  maxHourly: number;
+}) {
+  const label = metricShort(metric, bucket);
+  const height = maxHourly ? Math.abs(bucket.value ?? 0) / maxHourly : 0;
   return (
-    <span className="activity-hour-bar" style={{ blockSize: `${(value / maxHourly) * 100}%` }}>
-      <span>{count(value)}</span>
+    <span className="activity-hour-bar" style={{ blockSize: height * 100 + '%' }}>
+      <span data-long={label.length > 5 || undefined}>{label}</span>
     </span>
   );
 }

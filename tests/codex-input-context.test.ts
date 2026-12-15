@@ -32,7 +32,7 @@ const clientTime = tagged('developer', [clientTimeKind], [text('Synthetic client
 function fixture(input: unknown[], options: { codex?: boolean; partial?: boolean } = {}): Envelope {
   const { codex = true, partial = false } = options;
   return {
-    version: 1,
+    version: 2,
     source: 'synthetic',
     upload_id: crypto.randomUUID(),
     context: { format: 'openai_responses' },
@@ -126,16 +126,16 @@ test('verified Codex source positions keep mixed human content, media and identi
   expect(mixed.parts).toEqual(ordinary.input[2]!.parts);
   expect(mixed.media).toEqual({ label: '图片' });
   expect(mixed.readerText).toEqual(['Human question', 'Unclassified user text']);
-  expect(mixed.codexContext?.map(({ kind, partIndex }) => [kind, partIndex])).toEqual([
+  expect(mixed.inputContext?.map(({ kind, partIndex }) => [kind, partIndex])).toEqual([
     ['environment_context', 0],
     ['agents_md', 4],
   ]);
   expect(recognized.input[3]?.readerText).toEqual([environment]);
   expect(recognized.input[4]?.readerText).toEqual([environment]);
   expect(recognized.input[5]?.parts[0]?.text).toContain('Unknown wire payload');
-  expect(recognized.input[7]?.codexTurnAborted).toBeUndefined();
-  expect(recognized.input[8]?.codexTurnAborted).toBe(true);
-  expect(ordinary.input.some((item) => item.codexContext)).toBe(false);
+  expect(recognized.input[7]?.interrupted).toBeUndefined();
+  expect(recognized.input[8]?.interrupted).toBe(true);
+  expect(ordinary.input.some((item) => item.inputContext)).toBe(false);
 });
 
 test('prompt context is ordered before its human input and respects the known replay boundary', async () => {
@@ -167,7 +167,7 @@ test('prompt context is ordered before its human input and respects the known re
   }
 });
 
-test('schema 10 repairs legacy mixed context projections and leaves source coordinates and archive bytes intact', async () => {
+test('explicit rebuild repairs mixed context projections and leaves source coordinates and archive bytes intact', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-codex-context-'));
   const cfg = config(join(dir, 'ledger.sqlite'));
   let ledger = new Ledger(cfg);
@@ -197,7 +197,7 @@ test('schema 10 repairs legacy mixed context projections and leaves source coord
     ledger.db
       .query("INSERT INTO interaction_messages VALUES (?,'input',0,'prompt',?,0)")
       .run(inserted.id, JSON.stringify({ text: `${agents}\n${environment}`, truncated: false }));
-    ledger.db.exec('DROP TABLE interaction_input_context; PRAGMA user_version=10');
+    ledger.rebuildConversations();
     ledger.close();
     ledger = new Ledger(cfg);
     expect(ledger.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
