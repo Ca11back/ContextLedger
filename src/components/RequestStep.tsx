@@ -3,6 +3,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   cacheHit,
   clock,
+  count,
   dateTime,
   duration,
   exactTokens,
@@ -16,6 +17,7 @@ import type { MessageView, TurnView } from '../client/transcript';
 import type { TurnSummary } from '../conversation-contracts';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { LeadingHistory, MessageList } from './Message';
+import { RequestModel, thinkingLabel } from './RequestModel';
 
 const resetText = {
   window_changed: '上下文在这里发生了变化（客户端换了上下文窗口，常见于压缩）',
@@ -51,10 +53,20 @@ export function TurnMetadata({ turn }: { turn: TurnSummary }) {
             </dd>
           </>
         )}
-        {turn.model && (
+        <dt>请求模型</dt>
+        <dd>{turn.model || '未知模型'}</dd>
+        {turn.thinking?.upstreamModel && (
           <>
-            <dt>模型</dt>
-            <dd>{turn.model}</dd>
+            <dt>上游模型</dt>
+            <dd>{turn.thinking.upstreamModel}</dd>
+          </>
+        )}
+        <dt>思考配置</dt>
+        <dd>{thinkingLabel(turn.thinking) || '未记录'}</dd>
+        {turn.thinking?.reasoningTokens !== undefined && (
+          <>
+            <dt>推理用量</dt>
+            <dd>{count(turn.thinking.reasoningTokens)} Token</dd>
           </>
         )}
         <dt>请求开始</dt>
@@ -180,6 +192,7 @@ export function TurnBlock({
             <strong className="turn-label">请求步骤 {turn.turnIndex}</strong>
             {anchored && <span className="found">已定位</span>}
             <span>{clock(turn.auditAt ?? turn.receivedAt)}</span>
+            <RequestModel model={turn.model} thinking={turn.thinking} />
             <span className="cost" title="归档中的网关计费">
               {requestCostLabel(turn.charge, turn.chargeUsd)}
             </span>

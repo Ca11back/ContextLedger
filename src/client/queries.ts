@@ -18,6 +18,7 @@ import type {
   InteractionList,
   InteractionMessagePage,
   LookupResult,
+  ModelUsagePage,
   RequestList,
   RequestRow,
   TextChunk,
@@ -97,6 +98,18 @@ export function conversationQuery(id: number) {
   return queryOptions({
     queryKey: ['conversation', id],
     queryFn: ({ signal }) => readJson<ConversationDetail>(`/api/conversations/${id}`, signal),
+  });
+}
+
+export function modelUsageQuery(id: number) {
+  return infiniteQueryOptions({
+    queryKey: ['model-usage', id],
+    initialPageParam: null as string | null,
+    queryFn: ({ signal, pageParam }) => {
+      const query = pageParam ? `?${new URLSearchParams({ cursor: pageParam })}` : '';
+      return readJson<ModelUsagePage>(`/api/conversations/${id}/models${query}`, signal);
+    },
+    getNextPageParam: (page) => page.cursor,
   });
 }
 

@@ -242,6 +242,87 @@ details[open] > .workspace-disclosure {
   min-inline-size: 0;
 }
 
+.request-model {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-inline-size: 0;
+  max-inline-size: min(100%, 28ch);
+  color: var(--lineage-ink);
+}
+
+.model-trigger > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.model-trigger > .icon {
+  flex: none;
+}
+
+.model-trigger:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+dialog.conversation-activity:has(.model-usage) {
+  inline-size: min(780px, calc(100% - 32px));
+}
+
+.model-usage {
+  padding: 4px 16px 16px;
+  font-size: 13px;
+}
+
+.model-usage table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.model-usage :is(th, td) {
+  padding: 10px 8px;
+  text-align: inherit;
+  vertical-align: baseline;
+}
+
+.model-usage tr > :first-child {
+  padding-inline-start: 0;
+  text-align: start;
+}
+
+.model-usage tr > :last-child {
+  padding-inline-end: 0;
+}
+
+.model-usage tbody tr {
+  border-block-start: 1px solid var(--rule);
+}
+
+.model-usage tbody :is(th, .cost) {
+  min-inline-size: 10em;
+  max-inline-size: 18em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.model-usage thead th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .conversation-index-identity > span:where(:last-child),
 .conversation-byline > span:where(:has(.icon)) {
   display: flex;

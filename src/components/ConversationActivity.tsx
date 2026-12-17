@@ -23,6 +23,7 @@ import {
   WeekdayActivity,
 } from './ActivityCharts';
 import { ErrorState, Loading } from './Feedback';
+import { RequestModel } from './RequestModel';
 
 type ActivityContext = {
   id: number;
@@ -54,38 +55,49 @@ function HourTurns({
         <ul>
           {query.data.pages
             .flatMap((page) => page.turns)
-            .map(({ receivedAt, auditAt = receivedAt, timeSource, turnIndex, searchRecordId }) => (
-              <li key={searchRecordId ? 'search-' + searchRecordId : turnIndex}>
-                <Link
-                  to="/"
-                  search={
-                    searchRecordId
-                      ? { tab: 'requests', r: searchRecordId }
-                      : openAt(search, id, turnIndex)
-                  }
-                  resetScroll={false}
-                  activeOptions={{ exact: true }}
-                  className="link"
-                  onClick={(event) => {
-                    if (
-                      !event.defaultPrevented &&
-                      event.button === 0 &&
-                      !event.altKey &&
-                      !event.ctrlKey &&
-                      !event.metaKey &&
-                      !event.shiftKey
-                    )
-                      if (!searchRecordId) selectTurn(turnIndex);
-                  }}
-                >
-                  <time className="mono" dateTime={new Date(auditAt).toISOString()}>
-                    {clock(auditAt)}
-                    {timeSource === 'received' ? ' · 收录' : ''}
-                  </time>
-                  <span>{searchRecordId ? '联网搜索' : '请求步骤 ' + turnIndex}</span>
-                </Link>
-              </li>
-            ))}
+            .map(
+              ({
+                receivedAt,
+                auditAt = receivedAt,
+                timeSource,
+                turnIndex,
+                searchRecordId,
+                model,
+                thinking,
+              }) => (
+                <li key={searchRecordId ? 'search-' + searchRecordId : turnIndex}>
+                  <Link
+                    to="/"
+                    search={
+                      searchRecordId
+                        ? { tab: 'requests', r: searchRecordId }
+                        : openAt(search, id, turnIndex)
+                    }
+                    resetScroll={false}
+                    activeOptions={{ exact: true }}
+                    className="link"
+                    onClick={(event) => {
+                      if (
+                        !event.defaultPrevented &&
+                        event.button === 0 &&
+                        !event.altKey &&
+                        !event.ctrlKey &&
+                        !event.metaKey &&
+                        !event.shiftKey
+                      )
+                        if (!searchRecordId) selectTurn(turnIndex);
+                    }}
+                  >
+                    <time className="mono" dateTime={new Date(auditAt).toISOString()}>
+                      {clock(auditAt)}
+                      {timeSource === 'received' ? ' · 收录' : ''}
+                    </time>
+                    <span>{searchRecordId ? '联网搜索' : '请求步骤 ' + turnIndex}</span>
+                    <RequestModel model={model} thinking={thinking} />
+                  </Link>
+                </li>
+              ),
+            )}
         </ul>
       ) : (
         <p className="muted small">这个小时没有保留的请求。</p>

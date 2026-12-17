@@ -59,6 +59,7 @@ async function insert(
       request: {
         body: {
           input,
+          reasoning: { effort: 'high' },
           client_metadata: {
             'x-codex-turn-metadata': JSON.stringify({
               thread_id: thread,
@@ -156,7 +157,14 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
       activity(store, conversationId, { ...params, ...(cursor ? { cursor } : {}) }),
     );
     expect(page.turns).toEqual([
-      { turnIndex, receivedAt, auditAt: receivedAt, timeSource: 'received' },
+      {
+        turnIndex,
+        receivedAt,
+        auditAt: receivedAt,
+        timeSource: 'received',
+        model: 'model',
+        thinking: { effort: 'high' },
+      },
     ]);
     cursor = page.cursor;
     if (index === 0) {

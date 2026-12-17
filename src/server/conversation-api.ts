@@ -50,6 +50,7 @@ import {
   retainedListPrompt,
   timelineMessageIds,
 } from './interaction-api';
+import { modelUsage } from './model-usage';
 import { type Completeness, normalizeEnvelope } from './normalize';
 import type { NormalizedMessage } from './normalize/types';
 import { processInputs, replayKey, requestHistoryBoundary } from './process-index';
@@ -71,6 +72,7 @@ import { interactionText } from './reply-reading';
 import { replyReplaySource } from './reply-replay';
 import type { Statistics } from './statistics';
 import type { Ledger } from './storage';
+import { thinkingColumn, thinkingView } from './thinking-index';
 
 export { boundedJson } from './read-api';
 
@@ -93,6 +95,7 @@ interface RequestDb extends RecordMeta, Statistics {
   stop_reason: string | null;
   retry_of_turn: number | null;
   superseded: number;
+  thinking_json: string | null;
   search_summary: string | null;
 }
 interface ConversationDb extends Statistics {
@@ -130,12 +133,13 @@ interface ConversationDb extends Statistics {
   token_label: string | null;
   search_count: number;
 }
-const requestColumns = `id,received_at,audit_at,report_started_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
+const requestFields = `id,received_at,audit_at,report_started_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
   protocol,completeness,input_tokens,output_tokens,charge_quota,cache_read_tokens,cache_write_tokens,input_total_tokens,charge_usd,conversation_id,turn_index,link_rule,parent_id,
   context_reset,evidence_count,parent_coverage,stop_reason,retry_of_turn,superseded,search_summary`;
-const scopedRequestColumns = requestColumns
+const requestColumns = requestFields
   .split(',')
   .map((c) => `r.${c.trim()}`)
+  .concat(thinkingColumn)
   .join(',');
 const conversationFields = `c.*, t.subagent_of, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
@@ -166,7 +170,7 @@ function existingConversation(store: Ledger, value: number): ConversationDb {
 }
 function existingRequest(store: Ledger, value: number): RequestDb {
   const row = store.db
-    .query<RequestDb, [number]>(`SELECT ${requestColumns} FROM requests WHERE id=?`)
+    .query<RequestDb, [number]>(`SELECT ${requestColumns} FROM requests r WHERE id=?`)
     .get(value);
   if (!row) throw new LedgerError(404, 'record_not_found');
   return row;
@@ -197,14 +201,15 @@ function conversationCost(store: Ledger, row: ConversationDb): ArchivedCost {
 }
 
 function rowView(store: Ledger, row: ConversationDb): ConversationRow {
+  const models = (JSON.parse(row.models) as string[]).slice(0, 4).map((m) => cap(m, 256));
   return {
     ...statisticsView(row),
     id: row.id,
     title: cap(row.title, 120),
     user: cap(row.user_label ?? '', 256),
     token: cap(row.token_label ?? '', 256),
-    models: (JSON.parse(row.models) as string[]).slice(0, 4).map((m) => cap(m, 256)),
-    moreModels: !!row.more_models,
+    models,
+    modelCount: models.length + row.more_models,
     ownTurns: row.own_turns,
     inheritedTurns: row.inherited_turns,
     firstAt: row.first_at,
@@ -247,6 +252,7 @@ function turnView(row: RequestDb): TurnSummary {
     auditAt: row.audit_at,
     timeSource: auditTimeSource(row.report_started_at),
     model: row.model,
+    ...thinkingView(row),
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
     charge: row.charge_quota,
@@ -284,6 +290,7 @@ function requestView(store: Ledger, row: RequestDb): RequestRow {
     user: row.user_label,
     token: row.token_label,
     model: row.model,
+    ...thinkingView(row),
     protocol: row.protocol,
     failed: row.completeness === 'error',
     truncated: !!row.truncated,
@@ -565,7 +572,7 @@ export function requests(store: Ledger, params: URLSearchParams): RequestList {
   }
   const rows = store.db
     .query<RequestDb, Args>(
-      `SELECT ${scopedRequestColumns} FROM requests r
+      `SELECT ${requestColumns} FROM requests r
        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.audit_at DESC,r.id DESC LIMIT ?`,
     )
     .all(...args, limit + 1);
@@ -770,7 +777,7 @@ export function turns(store: Ledger, conversationId: number, params: URLSearchPa
   }
   const rows = store.db
     .query<RequestDb, [number, number, number]>(
-      `SELECT ${requestColumns} FROM requests WHERE conversation_id=? AND turn_index${inclusive ? '>=' : '>'}? ORDER BY turn_index LIMIT ?`,
+      `SELECT ${requestColumns} FROM requests r WHERE conversation_id=? AND turn_index${inclusive ? '>=' : '>'}? ORDER BY turn_index LIMIT ?`,
     )
     .all(conversationId, after, limit + 1);
   const result = page(store, rows, limit, scope, turnView, (r) => [r.turn_index, r.id]);
@@ -778,6 +785,8 @@ export function turns(store: Ledger, conversationId: number, params: URLSearchPa
 }
 
 interface ActivityTurnDb {
+  model: string;
+  thinking_json: string | null;
   id: number;
   audit_at: number;
   received_at: number;
@@ -851,7 +860,7 @@ export function conversationActivity(
   }
   const candidates = store.db.query<ActivityTurnDb, [number, number, number, number, number]>(
     `SELECT * FROM (
-      ${activityRootsSql('r.id,r.audit_at,r.received_at,r.report_started_at')}
+      ${activityRootsSql(`r.id,r.audit_at,r.received_at,r.report_started_at,r.model,${thinkingColumn}`)}
     ) WHERE (audit_at,id)>(?4,?5) ORDER BY audit_at,id`,
   );
   const rows: ActivityTurnDb[] = [];
@@ -871,6 +880,8 @@ export function conversationActivity(
       receivedAt: row.received_at,
       auditAt: row.audit_at,
       timeSource: auditTimeSource(row.report_started_at),
+      model: row.model,
+      ...thinkingView(row),
       ...(row.search_record_id !== null && { searchRecordId: row.search_record_id }),
     }),
     (row) => [row.audit_at, row.id],
@@ -1066,7 +1077,7 @@ function interactionRequestList(
   }
   const rows = store.db
     .query<RequestDb, [number, number, number]>(
-      `SELECT ${scopedRequestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+      `SELECT ${requestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
      WHERE s.group_id=? AND s.turn_index>? ORDER BY s.turn_index LIMIT ?`,
     )
     .all(groupId, after, limit + 1);
@@ -1134,12 +1145,12 @@ function fragmentPage(
     groupId === undefined
       ? store.db
           .query<RequestDb, [number, number]>(
-            `SELECT ${requestColumns} FROM requests WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index`,
+            `SELECT ${requestColumns} FROM requests r WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index`,
           )
           .iterate(conversationId, lower)
       : store.db
           .query<RequestDb, [number, number]>(
-            `SELECT ${scopedRequestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
+            `SELECT ${requestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
              WHERE s.group_id=? AND s.turn_index${single ? '=' : '>='}? ORDER BY s.turn_index`,
           )
           .iterate(groupId, lower);
@@ -1264,6 +1275,7 @@ function fragmentPage(
 export type ConversationEndpoint =
   | 'conversations'
   | 'detail'
+  | 'models'
   | 'branches'
   | 'subagents'
   | 'turns'
@@ -1287,6 +1299,9 @@ export function conversationHttp(
     switch (endpoint) {
       case 'conversations':
         result = conversations(store, params);
+        break;
+      case 'models':
+        result = modelUsage(store, id(target ?? ''), params);
         break;
       case 'detail':
         result = conversationDetail(store, id(target ?? ''));

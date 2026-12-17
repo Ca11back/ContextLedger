@@ -45,7 +45,7 @@ export interface ConversationRow {
   user: string;
   token: string;
   models: string[];
-  moreModels: boolean;
+  modelCount: number;
   ownTurns: number;
   inheritedTurns: number;
   firstAt: number;
@@ -88,6 +88,25 @@ export interface ConversationList {
   cursor: string | null;
 }
 
+export interface RequestThinking {
+  effort?: string;
+  mode?: 'adaptive' | 'enabled' | 'disabled' | 'between_tools';
+  budget?: number;
+  reasoningTokens?: number;
+  upstreamModel?: string;
+}
+
+export interface ModelUsagePage {
+  rows: {
+    model: string;
+    inputTotalTokens: number | null;
+    outputTokens: number | null;
+    archivedCost: ArchivedCost;
+  }[];
+  searches: ArchivedCost | null;
+  cursor: string | null;
+}
+
 export interface ConversationDetail {
   conversation: ConversationRow;
   /** Null when the source conversation was removed by retention but the link is known. */
@@ -108,6 +127,7 @@ export interface TurnSummary extends AuditTime {
   requestId: string;
   receivedAt: number;
   model: string;
+  thinking?: RequestThinking;
   inputTokens: number | null;
   outputTokens: number | null;
   charge: number | null;
@@ -147,6 +167,9 @@ export interface InteractionInputContext {
 export interface InteractionMessage {
   id: string;
   turnIndex: number;
+  /** Only for outputs. A later replay can supply text but never the original request settings. */
+  model?: string;
+  thinking?: RequestThinking;
   /** Gateway start time when every retained step in this interaction supplies it. */
   stepAt?: number;
   /** Order within the same request, with input before output. */
@@ -229,7 +252,7 @@ export interface ConversationActivity {
 export const MAX_ACTIVITY_TIMESTAMP = Date.UTC(9999, 11, 31) - 1;
 
 export interface ConversationActivityTurns {
-  turns: (Pick<TurnSummary, 'turnIndex' | 'receivedAt'> &
+  turns: (Pick<TurnSummary, 'turnIndex' | 'receivedAt' | 'model' | 'thinking'> &
     AuditTime & { searchRecordId?: number })[];
   cursor: string | null;
 }
@@ -290,6 +313,7 @@ export interface RequestRow extends AuditTime {
   user: string;
   token: string;
   model: string;
+  thinking?: RequestThinking;
   protocol: string;
   failed: boolean;
   truncated: boolean;

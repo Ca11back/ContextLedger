@@ -832,11 +832,15 @@ label.activity-hour:hover .activity-hour-plot {
   gap: 3px 12px;
 }
 .activity-turns li a {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  gap: 0 5px;
   color: var(--lineage-ink);
   font-size: 12px;
+}
+.activity-turns .request-model {
+  grid-column: 1 / -1;
 }
 .activity-weekdays {
   min-inline-size: 0;

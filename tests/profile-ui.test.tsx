@@ -677,7 +677,7 @@ function rowOf(conversation: Partial<ConversationRow>): ConversationRow {
     user: 'u',
     token: 'k',
     models: ['m'],
-    moreModels: false,
+    modelCount: 1,
     ownTurns: 2,
     inheritedTurns: 0,
     firstAt: 0,
@@ -1485,4 +1485,70 @@ test('a selected search hit highlights literal source only in the matched messag
   } finally {
     client.clear();
   }
+});
+
+test('reader labels each output at its source, including repeated models, stages and refusals', () => {
+  const html = renderInteraction([
+    { ...readingMessage, id: 'prompt', kind: 'user', turnIndex: 1, text: '提问', model: 'hidden' },
+    {
+      ...readingMessage,
+      id: 'stage',
+      kind: 'assistant',
+      turnIndex: 1,
+      text: '过程',
+      stage: true,
+      model: 'model-a',
+      thinking: { effort: 'high' },
+    },
+    {
+      ...readingMessage,
+      id: 'answer',
+      kind: 'assistant',
+      turnIndex: 2,
+      text: '答复',
+      model: 'model-a',
+      thinking: { effort: 'xhigh' },
+    },
+    {
+      ...readingMessage,
+      id: 'refusal',
+      kind: 'refusal',
+      turnIndex: 3,
+      text: '拒绝',
+      model: 'model-b',
+      thinking: { mode: 'adaptive', effort: 'medium' },
+    },
+  ]);
+  expect(html.match(/<bdi>model-a<\/bdi>/g)).toHaveLength(2);
+  expect(html).not.toContain('<bdi>hidden</bdi>');
+  expect(html).toContain(' · High</span>');
+  expect(html).toContain(' · XHigh</span>');
+  expect(html).toContain(' · Adaptive · Medium</span>');
+  expect(html).not.toContain('切换至');
+});
+
+test('request heading separates budget from reported usage and exposes upstream mapping in details', () => {
+  const html = renderTurnView(
+    summaryOf({
+      thinking: { mode: 'enabled', budget: 8192, reasoningTokens: 0, upstreamModel: 'mapped' },
+    }),
+    [],
+  );
+  expect(html.slice(0, html.indexOf('<details'))).toContain('已启用 · 预算 8,192 Token');
+  expect(html).toContain('<dt>推理用量</dt><dd>0 Token</dd>');
+  expect(html).toContain('<dt>上游模型</dt><dd>mapped</dd>');
+  const missing = renderTurnView(summaryOf({}), []);
+  expect(missing).toContain('<dt>思考配置</dt><dd>未记录</dd>');
+  expect(missing).not.toContain('推理用量');
+});
+
+test('conversation heading uses a compact model count and opens usage on demand', () => {
+  expect(renderHeader({ models: ['m1', 'm2', 'm3', 'm4'], modelCount: 8 })).toContain(
+    '>8 个模型</span>',
+  );
+  expect(renderHeader({ models: ['model-a'] })).toContain('>model-a</span>');
+  expect(renderHeader({ models: ['', 'known'], modelCount: 2 })).toContain(
+    '>known · 另有未知</span>',
+  );
+  expect(renderHeader({ models: [''] })).toContain('>未知模型</span>');
 });

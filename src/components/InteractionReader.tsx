@@ -38,6 +38,7 @@ import { InteractionRequests } from './InteractionRequests';
 import { MaskedMedia } from './Message';
 import { MessageMarkdown, SourceToggle } from './MessageMarkdown';
 import { RawDrawer } from './RawDrawer';
+import { RequestModel } from './RequestModel';
 import { TurnBlock } from './RequestStep';
 
 type OpenRaw = (recordId: number, title: string) => void;
@@ -288,6 +289,9 @@ function InteractionText({
             <Icon name={message.kind === 'user' ? 'human' : 'agent'} size={14} />
             {label}
           </h3>
+          {message.kind !== 'user' && (
+            <RequestModel model={message.model} thinking={message.thinking} />
+          )}
           {hit && (
             <button
               className="link small"

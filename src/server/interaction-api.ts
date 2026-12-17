@@ -28,6 +28,7 @@ import {
 import type { InteractionPreview } from './reply-reading';
 import { replyReplaySource } from './reply-replay';
 import type { Ledger } from './storage';
+import { thinkingColumn, thinkingView } from './thinking-index';
 
 interface Group {
   id: number;
@@ -42,6 +43,8 @@ interface IndexedMessage {
   message_index: number;
   kind: 'prompt' | 'answer' | 'refusal';
   preview_json: string;
+  model: string;
+  thinking_json: string | null;
   capture_truncated: number;
   capture_failed: number;
   host_request_id: string;
@@ -65,8 +68,7 @@ export interface InteractionPresentation {
   outcomeIsLatest: number;
 }
 
-const messageFields =
-  "m.*,s.turn_index,r.truncated AS capture_truncated,r.completeness='error' AS capture_failed,r.host_request_id";
+const messageFields = `m.*,s.turn_index,r.truncated AS capture_truncated,r.completeness='error' AS capture_failed,r.host_request_id,r.model,${thinkingColumn}`;
 const groupMessages = `FROM interaction_groups g
   CROSS JOIN interaction_steps s ON s.group_id=g.id
   CROSS JOIN interaction_messages m ON m.request_id=s.request_id
@@ -242,6 +244,7 @@ function messageView(store: Ledger, row: IndexedMessage): InteractionMessage {
     ...(row.step_at > 0 && { stepAt: row.step_at }),
     order: row.message_index + (row.side === 'output' ? 2 ** 32 : 0),
     kind: row.kind === 'prompt' ? 'user' : row.kind === 'answer' ? 'assistant' : 'refusal',
+    ...(row.side === 'output' && { model: row.model, ...thinkingView(row) }),
     text: preview.text,
     truncated: row.side === 'output' && !!row.capture_truncated,
     ...(original.stage && { stage: true }),

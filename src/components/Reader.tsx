@@ -17,12 +17,14 @@ import {
 import { conversationQuery, recordViewQuery, requestQuery } from '../client/queries';
 import { initialStart, type ReadingStart } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
-import type { ConversationDetail, ConversationRow, RequestRow } from '../conversation-contracts';
+import type { ConversationDetail, RequestRow } from '../conversation-contracts';
 import { ErrorState, Loading } from './Feedback';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { Icon } from './Icon';
 import { InteractionTranscript } from './InteractionReader';
+import { ModelUsage } from './ModelUsage';
 import { RawBrowser } from './RawDrawer';
+import { thinkingLabel } from './RequestModel';
 import { SearchOperations } from './Search';
 
 const ConversationActivity = lazy(() => import('./ConversationActivity'));
@@ -40,7 +42,12 @@ export function ConversationHeader({
   const title = c.title || '（无标题）';
   const user = c.user || '未知用户';
   const token = c.token || '未知 Key';
-  const models = c.models.join('、') || '未知模型';
+  const [showModels, setShowModels] = useState(false);
+  const missing = c.models.includes('');
+  const knownModels = c.modelCount - Number(missing);
+  const names =
+    knownModels > 1 ? `${count(knownModels)} 个模型` : c.models.find(Boolean) || '未知模型';
+  const modelLabel = missing && knownModels ? `${names} · 另有未知` : names;
   return (
     <header className="reader-head conversation-head">
       <div className="conversation-heading">
@@ -57,10 +64,16 @@ export function ConversationHeader({
             <Icon name="key" size={14} />
             <span>{token}</span>
           </span>
-          <span title={models}>
-            {models}
-            {c.moreModels ? ' 等' : ''}
-          </span>
+          <button
+            type="button"
+            className="model-trigger"
+            aria-haspopup="dialog"
+            title={`${modelLabel} · 查看模型用量`}
+            onClick={() => setShowModels(true)}
+          >
+            <span>{modelLabel}</span>
+            <Icon name="right" size={12} />
+          </button>
           <span>{count(c.ownTurns)} 条请求</span>
           <span className="cost conversation-cost" title="整段已归档会话的网关计费">
             整段费用 <b>{archivedCostLabel(c.archivedCost)}</b>
@@ -74,6 +87,11 @@ export function ConversationHeader({
           <ConversationMetadata detail={detail} search={search} />
         </details>
       </div>
+      {showModels && (
+        <ConversationDialog title="整段会话的模型用量" dismiss={() => setShowModels(false)}>
+          {() => <ModelUsage id={c.id} />}
+        </ConversationDialog>
+      )}
     </header>
   );
 }
@@ -253,16 +271,14 @@ export function JumpControls({
   );
 }
 
-function ActivityDialog({
-  conversation,
-  search,
+function ConversationDialog({
+  title,
   dismiss,
-  selectTurn,
+  children,
 }: {
-  conversation: ConversationRow;
-  search: AppSearch;
+  title: string;
   dismiss: () => void;
-  selectTurn: (turn: number) => void;
+  children: (close: () => void) => ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -278,11 +294,11 @@ function ActivityDialog({
       onClose={dismiss}
     >
       <header className="activity-dialog-head">
-        <h2 id={titleId}>会话活动</h2>
+        <h2 id={titleId}>{title}</h2>
         <button
           type="button"
           className="icon-button"
-          aria-label="关闭会话活动"
+          aria-label={`关闭${title}`}
           onClick={() => dialog.current?.close()}
         >
           <Icon name="close" size={18} />
@@ -294,19 +310,12 @@ function ActivityDialog({
           errorComponent={({ error }) => (
             <ErrorState
               error={error instanceof Error ? error : new Error(String(error))}
-              title="无法显示会话活动"
+              title={`无法显示${title}`}
             />
           )}
         >
-          <Suspense fallback={<Loading label="正在打开会话活动…" />}>
-            <ConversationActivity
-              conversation={conversation}
-              search={search}
-              selectTurn={(turn) => {
-                dialog.current?.close();
-                selectTurn(turn);
-              }}
-            />
+          <Suspense fallback={<Loading label={`正在打开${title}…`} />}>
+            {children(() => dialog.current?.close())}
           </Suspense>
         </CatchBoundary>
       </div>
@@ -359,14 +368,18 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
         search={search}
       />
       {activityOpen && (
-        <ActivityDialog
-          conversation={detail.data.conversation}
-          search={search}
-          dismiss={() => setActivityOpen(false)}
-          selectTurn={(turn) => {
-            if (search.t === turn) restart({ kind: 'anchor', turn });
-          }}
-        />
+        <ConversationDialog title="会话活动" dismiss={() => setActivityOpen(false)}>
+          {(close) => (
+            <ConversationActivity
+              conversation={detail.data.conversation}
+              search={search}
+              selectTurn={(turn) => {
+                close();
+                if (search.t === turn) restart({ kind: 'anchor', turn });
+              }}
+            />
+          )}
+        </ConversationDialog>
       )}
     </div>
   );
@@ -475,6 +488,11 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
         {meta && (
           <p className="facts">
             {title && <span>{meta.model || '未知模型'}</span>}
+            {row && <span>思考配置 {thinkingLabel(row.thinking) || '未记录'}</span>}
+            {row?.thinking?.upstreamModel && <span>上游模型 {row.thinking.upstreamModel}</span>}
+            {row?.thinking?.reasoningTokens !== undefined && (
+              <span>推理用量 {count(row.thinking.reasoningTokens)} Token</span>
+            )}
             <span title={'收录时间 ' + dateTime(meta.received_at)}>
               {dateTime(meta.audit_at)}
               {meta.report_started_at === null ? ' · 收录' : ''}

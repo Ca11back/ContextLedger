@@ -54,7 +54,7 @@ export function activityMetric(params: URLSearchParams): ActivityMetric {
   return metric;
 }
 
-function safeTokenSql(column: string) {
+export function safeTokenSql(column: string) {
   return `CASE WHEN ${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
     AND ${column}=CAST(${column} AS INTEGER) THEN ${column} END`;
 }

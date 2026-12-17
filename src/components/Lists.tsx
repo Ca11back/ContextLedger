@@ -20,6 +20,7 @@ import { ConversationFilters } from './ConversationFilters';
 import { DateRangePicker } from './DateRangePicker';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
+import { RequestModel } from './RequestModel';
 
 type Navigate = (next: AppSearch) => void;
 
@@ -418,7 +419,7 @@ export function RequestList({
                     {row.timeSource === 'received' ? ' · 收录' : ''}
                   </span>
                   <span>{row.user || '未知用户'}</span>
-                  <span>{row.model || '未知模型'}</span>
+                  <RequestModel model={row.model} thinking={row.thinking} />
                   <span
                     title={`${exactTokens(row.inputTokens) ?? '未知'} → ${exactTokens(row.outputTokens) ?? '未知'}`}
                   >

@@ -6,6 +6,7 @@ const endpointNames = [
   'ingest',
   'conversations',
   'detail',
+  'models',
   'branches',
   'subagents',
   'turns',

@@ -381,9 +381,11 @@ const deliveryThread = 'delivery-review';
 let previousResponseId: string | undefined;
 async function deliveryStep(turnId: string, input: unknown[], output: unknown[]) {
   const entry = env(input, output, deliveryThread);
+  entry.report.cost = { quota: 20, usd: 0.00004 };
   entry.report.request = {
     body: {
       input,
+      reasoning: { effort: turnId === 'handoff' ? 'xhigh' : sequence % 3 ? 'medium' : 'high' },
       previous_response_id: previousResponseId,
       client_metadata: {
         'x-codex-turn-metadata': JSON.stringify({ thread_id: deliveryThread, turn_id: turnId }),

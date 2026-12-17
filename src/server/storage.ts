@@ -23,6 +23,7 @@ import { normalizeEnvelope } from './normalize';
 import { assertReadingMembership } from './reading-integrity';
 import { deleteRequestRoot } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
+import { indexThinking, installThinkingIndex, thinkingJson } from './thinking-index';
 
 interface Root extends RecordMeta {
   payload: Uint8Array;
@@ -137,6 +138,7 @@ export class Ledger {
           installInteractionSchema(this.db);
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
+      installThinkingIndex(this.db);
       if (config.gateway) installGatewayAudit(this.db);
       this.hasGatewayAudit = Boolean(
         this.db
@@ -306,12 +308,14 @@ export class Ledger {
     }
     const prepared = options.prepared ?? (await prepare(bytes, options.forceWhole));
     const meta = metadata(envelope);
+    const thinking = thinkingJson(envelope);
     const normalized = normalizeEnvelope(envelope);
     const searchProjection = projectSearch(envelope, normalized);
     const searchEvidence = searchToolEvidence(envelope, normalized);
     // Conservative B-tree/WAL expansion reserve; reject an inadmissible single record before deleting history.
     const baseCost =
       prepared.payload.length +
+      (thinking ? Buffer.byteLength(thinking) * 3 + 256 : 0) +
       Buffer.byteLength(JSON.stringify(searchProjection)) * 3 +
       searchEvidence.origins.reduce(
         (sum, origin) => sum + Buffer.byteLength(origin.callId) + 768,
@@ -444,6 +448,7 @@ export class Ledger {
           options.manifestHash ?? null,
         );
       const id = Number(result.lastInsertRowid);
+      indexThinking(this.db, id, thinking);
       const membership = this.conversations.insert(
         id,
         { ...indexMeta, received_at: options.receivedAt ?? committedAt },
@@ -688,6 +693,18 @@ export class Ledger {
       return { checked, mismatches: errors.length, rebuilt: rebuild };
     };
     return rebuild ? this.transaction(check) : this.db.transaction(check).deferred();
+  }
+  rebuildThinking() {
+    return this.transaction(() => {
+      this.db.exec('DELETE FROM request_thinking');
+      let checked = 0;
+      for (const { id } of this.db.query<{ id: number }, []>('SELECT id FROM requests').iterate()) {
+        const envelope: Envelope = JSON.parse(new TextDecoder().decode(this.restore(id)));
+        indexThinking(this.db, id, thinkingJson(envelope));
+        checked++;
+      }
+      return checked;
+    });
   }
   rebuildConversations() {
     backfillConversations(this.db, (id) => this.restore(id));

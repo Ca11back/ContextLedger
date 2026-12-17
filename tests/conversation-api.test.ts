@@ -139,6 +139,7 @@ test('every new endpoint authenticates independently and sends no-store on error
   for (const endpoint of [
     'conversations',
     'detail',
+    'models',
     'branches',
     'subagents',
     'turns',
@@ -2684,4 +2685,127 @@ test('read-only schema4 partial forecast verifies evidence, metadata and source 
   ).toEqual(assignments);
   expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
   expect(JSON.stringify(result)).not.toContain('Synthetic ordered tool loop');
+});
+
+function withThinking(env: Envelope, model: string, effort: string) {
+  env.context.model = model;
+  const { body } = env.report.request as { body: Record<string, unknown> };
+  body.reasoning = { effort };
+  return env;
+}
+
+test('each response, step and request keeps its own model and effort without restoring archives', async () => {
+  const store = fixture();
+  const start = await insert(
+    store,
+    withThinking(
+      declaredInteraction(
+        'mixed',
+        'group',
+        'start',
+        [{ role: 'user', content: 'Question' }],
+        [answer('partial_answer', 'First')],
+      ),
+      'model-A',
+      'high',
+    ),
+  );
+  const finish = await insert(
+    store,
+    withThinking(
+      declaredInteraction(
+        'mixed',
+        'group',
+        'finish',
+        [{ role: 'user', content: 'Supplement' }],
+        [answer('final_answer', 'Last')],
+        'start',
+      ),
+      'model-B',
+      'xhigh',
+    ),
+  );
+  expect(start.conversation).toBe(finish.conversation);
+  store.restore = () => {
+    throw new Error('metadata must not restore evidence');
+  };
+  const params = new URLSearchParams();
+  const detail = conversationDetail(store, start.conversation);
+  expect(detail.conversation.modelCount).toBe(2);
+  const group = interactions(store, start.conversation, params).interactions[0]!;
+  expect(group.messages.map((m) => [m.text, m.model, m.thinking?.effort])).toEqual([
+    ['Question', undefined, undefined],
+    ['First', 'model-A', 'high'],
+    ['Supplement', undefined, undefined],
+    ['Last', 'model-B', 'xhigh'],
+  ]);
+  expect(turns(store, start.conversation, params).turns.map((t) => t.thinking?.effort)).toEqual([
+    'high',
+    'xhigh',
+  ]);
+  expect(requests(store, params).rows.map((r) => r.thinking?.effort)).toEqual(['xhigh', 'high']);
+  expect(requestDetail(store, start.id).thinking).toEqual({ effort: 'high' });
+  const headers = {
+    authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
+  };
+  const endpoint = (name: 'models' | 'steps', query = '') =>
+    conversationHttp(
+      new Request(`http://local/${query}`, { headers }),
+      store,
+      name,
+      String(start.conversation),
+    );
+  const models = endpoint('models');
+  expect(models.status).toBe(200);
+  expect(models.headers.get('cache-control')).toBe('no-store');
+  expect(await models.json()).toMatchObject({ rows: [{ model: 'model-A' }, { model: 'model-B' }] });
+  expect(await endpoint('steps', `?view=requests&interaction=${group.id}`).json()).toMatchObject({
+    turns: [
+      { model: 'model-A', thinking: { effort: 'high' } },
+      { model: 'model-B', thinking: { effort: 'xhigh' } },
+    ],
+  });
+});
+
+test('a verified reply retains the original model and effort even when the witness changes both', async () => {
+  const store = fixture();
+  const origin = await insert(
+    store,
+    withThinking(replayOrigin('models', 'origin'), 'first', 'medium'),
+  );
+  const witness = await insert(
+    store,
+    withThinking(replayWitness('models', 'later', 'Captured exactly'), 'second', 'low'),
+  );
+  expect(selectedReply(store, origin)).toMatchObject({
+    text: 'Captured exactly',
+    model: 'first',
+    thinking: { effort: 'medium' },
+    verifiedBy: { recordId: witness.id },
+  });
+});
+
+test('thinking projection is sparse, repairable, atomic and removed with its archived request', async () => {
+  const store = fixture();
+  const original = withThinking(envelope(), 'original', 'low');
+  original.context.upstreamModel = 'mapped';
+  const first = await insert(store, original);
+  const second = await insert(store);
+  const bytes = store.restore(first.id);
+  const count = () => store.db.query('SELECT count(*) AS n FROM request_thinking').get();
+  expect(count()).toEqual({ n: 1 });
+  expect(requestDetail(store, second.id).thinking).toBeUndefined();
+  store.db.exec('DELETE FROM request_thinking');
+  expect(requestDetail(store, first.id).thinking).toBeUndefined();
+  expect(store.rebuildThinking()).toBe(2);
+  expect(requestDetail(store, first.id).thinking).toEqual({
+    effort: 'low',
+    upstreamModel: 'mapped',
+  });
+  expect(store.restore(first.id)).toEqual(bytes);
+  store.db.query("UPDATE requests SET body_hash='bad' WHERE id=?").run(second.id);
+  expect(() => store.rebuildThinking()).toThrow();
+  expect(count()).toEqual({ n: 1 });
+  remove(store, first.id);
+  expect(count()).toEqual({ n: 0 });
 });

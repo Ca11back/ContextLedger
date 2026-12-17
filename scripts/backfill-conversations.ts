@@ -11,12 +11,16 @@ import { Ledger } from '../src/server/storage';
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
   console.log(
-    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild]\nStop the collector and back up before deployment. Requires an existing schema ${SCHEMA_VERSION} database. Older databases can be copied with the standalone backup command for use with their matching service version. --rebuild recomputes membership and may change derived conversation/turn ids.`,
+    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild] [--thinking]\nStop the collector and back up before deployment. Requires an existing schema ${SCHEMA_VERSION} database. Older databases can be copied with the standalone backup command for use with their matching service version. --thinking rebuilds only request thinking metadata from retained evidence. --rebuild recomputes membership and may change derived conversation/turn ids.`,
   );
 } else {
   if (
     args.some(
-      (arg, index) => arg !== '--rebuild' && arg !== '--backup' && args[index - 1] !== '--backup',
+      (arg, index) =>
+        arg !== '--thinking' &&
+        arg !== '--rebuild' &&
+        arg !== '--backup' &&
+        args[index - 1] !== '--backup',
     )
   )
     throw new Error('Unknown argument');
@@ -37,6 +41,7 @@ if (args.includes('--help')) {
   }
   const ledger = new Ledger(config);
   try {
+    if (args.includes('--thinking')) ledger.rebuildThinking();
     if (args.includes('--rebuild')) ledger.rebuildConversations();
     console.log(
       JSON.stringify({

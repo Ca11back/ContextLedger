@@ -29,6 +29,7 @@ import { Route as ApiConversationsIdActivityRouteImport } from './routes/api.con
 import { Route as ApiConversationsIdBranchesRouteImport } from './routes/api.conversations.$id.branches'
 import { Route as ApiConversationsIdFragmentsRouteImport } from './routes/api.conversations.$id.fragments'
 import { Route as ApiConversationsIdInteractionsRouteImport } from './routes/api.conversations.$id.interactions'
+import { Route as ApiConversationsIdModelsRouteImport } from './routes/api.conversations.$id.models'
 import { Route as ApiConversationsIdStepsRouteImport } from './routes/api.conversations.$id.steps'
 import { Route as ApiConversationsIdSubagentsRouteImport } from './routes/api.conversations.$id.subagents'
 import { Route as ApiConversationsIdTurnsRouteImport } from './routes/api.conversations.$id.turns'
@@ -139,6 +140,12 @@ const ApiConversationsIdInteractionsRoute =
     path: '/interactions',
     getParentRoute: () => ApiConversationsIdRoute,
   } as any)
+const ApiConversationsIdModelsRoute =
+  ApiConversationsIdModelsRouteImport.update({
+    id: '/models',
+    path: '/models',
+    getParentRoute: () => ApiConversationsIdRoute,
+  } as any)
 const ApiConversationsIdStepsRoute = ApiConversationsIdStepsRouteImport.update({
   id: '/steps',
   path: '/steps',
@@ -187,6 +194,7 @@ export interface FileRoutesByFullPath {
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/interactions': typeof ApiConversationsIdInteractionsRoute
+  '/api/conversations/$id/models': typeof ApiConversationsIdModelsRoute
   '/api/conversations/$id/steps': typeof ApiConversationsIdStepsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
@@ -214,6 +222,7 @@ export interface FileRoutesByTo {
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/interactions': typeof ApiConversationsIdInteractionsRoute
+  '/api/conversations/$id/models': typeof ApiConversationsIdModelsRoute
   '/api/conversations/$id/steps': typeof ApiConversationsIdStepsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
@@ -242,6 +251,7 @@ export interface FileRoutesById {
   '/api/conversations/$id/branches': typeof ApiConversationsIdBranchesRoute
   '/api/conversations/$id/fragments': typeof ApiConversationsIdFragmentsRoute
   '/api/conversations/$id/interactions': typeof ApiConversationsIdInteractionsRoute
+  '/api/conversations/$id/models': typeof ApiConversationsIdModelsRoute
   '/api/conversations/$id/steps': typeof ApiConversationsIdStepsRoute
   '/api/conversations/$id/subagents': typeof ApiConversationsIdSubagentsRoute
   '/api/conversations/$id/turns': typeof ApiConversationsIdTurnsRoute
@@ -271,6 +281,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/interactions'
+    | '/api/conversations/$id/models'
     | '/api/conversations/$id/steps'
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
@@ -298,6 +309,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/interactions'
+    | '/api/conversations/$id/models'
     | '/api/conversations/$id/steps'
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
@@ -325,6 +337,7 @@ export interface FileRouteTypes {
     | '/api/conversations/$id/branches'
     | '/api/conversations/$id/fragments'
     | '/api/conversations/$id/interactions'
+    | '/api/conversations/$id/models'
     | '/api/conversations/$id/steps'
     | '/api/conversations/$id/subagents'
     | '/api/conversations/$id/turns'
@@ -491,6 +504,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiConversationsIdInteractionsRouteImport
       parentRoute: typeof ApiConversationsIdRoute
     }
+    '/api/conversations/$id/models': {
+      id: '/api/conversations/$id/models'
+      path: '/models'
+      fullPath: '/api/conversations/$id/models'
+      preLoaderRoute: typeof ApiConversationsIdModelsRouteImport
+      parentRoute: typeof ApiConversationsIdRoute
+    }
     '/api/conversations/$id/steps': {
       id: '/api/conversations/$id/steps'
       path: '/steps'
@@ -534,6 +554,7 @@ interface ApiConversationsIdRouteChildren {
   ApiConversationsIdBranchesRoute: typeof ApiConversationsIdBranchesRoute
   ApiConversationsIdFragmentsRoute: typeof ApiConversationsIdFragmentsRoute
   ApiConversationsIdInteractionsRoute: typeof ApiConversationsIdInteractionsRoute
+  ApiConversationsIdModelsRoute: typeof ApiConversationsIdModelsRoute
   ApiConversationsIdStepsRoute: typeof ApiConversationsIdStepsRoute
   ApiConversationsIdSubagentsRoute: typeof ApiConversationsIdSubagentsRoute
   ApiConversationsIdTurnsRoute: typeof ApiConversationsIdTurnsRoute
@@ -544,6 +565,7 @@ const ApiConversationsIdRouteChildren: ApiConversationsIdRouteChildren = {
   ApiConversationsIdBranchesRoute: ApiConversationsIdBranchesRoute,
   ApiConversationsIdFragmentsRoute: ApiConversationsIdFragmentsRoute,
   ApiConversationsIdInteractionsRoute: ApiConversationsIdInteractionsRoute,
+  ApiConversationsIdModelsRoute: ApiConversationsIdModelsRoute,
   ApiConversationsIdStepsRoute: ApiConversationsIdStepsRoute,
   ApiConversationsIdSubagentsRoute: ApiConversationsIdSubagentsRoute,
   ApiConversationsIdTurnsRoute: ApiConversationsIdTurnsRoute,

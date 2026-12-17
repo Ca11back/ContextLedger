@@ -8,6 +8,7 @@ import type { TurnSummary } from '../conversation-contracts';
 import { ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { MessageList } from './Message';
+import { RequestModel } from './RequestModel';
 import { TurnMetadata } from './RequestStep';
 
 const evidenceLabels = {
@@ -93,7 +94,7 @@ function RequestDetails({
         <Icon name="down" size={13} />
         <strong>请求 {turn.turnIndex}</strong>
         <span className="request-summary-meta">{clock(turn.auditAt ?? turn.receivedAt)}</span>
-        {turn.model && <span className="request-summary-meta">{turn.model}</span>}
+        <RequestModel model={turn.model} thinking={turn.thinking} />
         <span className="cost request-summary-meta" title="归档中的网关计费">
           {requestCostLabel(turn.charge, turn.chargeUsd)}
         </span>
