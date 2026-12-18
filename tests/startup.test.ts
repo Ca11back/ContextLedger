@@ -37,7 +37,7 @@ test('public health response uses the packaged version and requires an open ledg
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({
       status: 200,
-      body: { status: 'ok', service: 'contextledger', version, wire: [3] },
+      body: { status: 'ok', service: 'contextledger', version, wire: [3], entryCategory: true },
     });
     expect(existsSync(database)).toBe(true);
   } finally {

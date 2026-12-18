@@ -5,7 +5,7 @@ translations:
 ---
 # ContextLedger
 
-Version 0.3.6 uses wire 3 and stores a compact request-plugin summary with the archive. ContextLedger can also read diagnostic details from the gateway logs when configured.
+Version 0.3.7 identifies the client protocol across upstream conversions and adds an option to record conversation requests only.
 
 new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of eligible finished requests and replies to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
 
@@ -14,12 +14,12 @@ new-api logs who called which model and how many tokens they used, but not what 
 This plugin only sends data. You need a running ContextLedger service that new-api can reach, for example in the same Docker network. Follow the [deployment guide](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md) first.
 
 - The reporting scope controls described below are available in new-api v1.0.0-rc.52.
-- Install the matching ContextLedger service with wire 3 support and use a fresh ledger database before enabling this version.
+- Upgrade ContextLedger first. Check that `/healthz` includes 3 in `wire` and returns `entryCategory: true` before enabling this version. You can keep a schema 12 database.
 - It is not a channel type. It needs no vendor account or API key.
 
 ## Privacy
 
-This plugin stores what your users write to the models and what the models answer, in full. That can include personal data, internal documents or keys that someone pasted into a prompt.
+This plugin stores request and reply content provided by the gateway. That can include personal data, internal documents or keys that someone pasted into a prompt.
 
 - The data goes only to the address you configure. Nothing is sent to the plugin author or any third party.
 - Tell your users that their conversations are recorded, and follow the rules that apply to you.
@@ -35,6 +35,12 @@ This plugin stores what your users write to the models and what the models answe
 3. Choose which requests the instance applies to, then enable it.
 
 Clients do not change anything. After the next requests pass through the gateway, refresh the ContextLedger page to see them.
+
+### Choose request categories
+
+**All eligible requests** keeps the existing scope by default. **Conversation requests only** includes Chat, Responses, Messages, Gemini generation, context compaction, Codex search and DeepSeek search and fetch routes. Memory requests, failures and retries on these routes count too. This option skips standalone image, audio, reranking, moderation, Realtime, task and unknown routes. Both options respect user and key filters.
+
+Activity and charges cover recorded requests only. Check new-api for final billing. The plugin sends a client category without the request URL.
 
 ### Filter reports by user or API key
 

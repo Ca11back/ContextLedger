@@ -57,6 +57,7 @@ interface Options {
   userId?: number | null;
   tokenId?: number;
   format?: string;
+  entry?: string;
   model?: string;
   charge?: number | null;
 }
@@ -86,7 +87,11 @@ function envelope(input: unknown[], answer = 'answer', o: Options = {}): Envelop
     version: 2,
     upload_id: crypto.randomUUID(),
     source: 'synthetic',
-    context: { format: o.format ?? 'openai_responses', model: o.model ?? 'test-model' },
+    context: {
+      format: o.format ?? 'openai_responses',
+      entry: o.entry,
+      model: o.model ?? 'test-model',
+    },
     report: {
       requestId: crypto.randomUUID(),
       user: { id: o.userId === undefined ? 1 : o.userId },
@@ -1113,7 +1118,8 @@ test('announced continuation requires exact input/domain/thread, excludes errors
       ...(variant === 'thread' ? { thread: 'other' } : {}),
       ...(variant === 'token' ? { tokenId: 2 } : {}),
       ...(variant === 'user' ? { userId: 2 } : {}),
-      ...(variant === 'protocol' ? { format: 'openai' } : {}),
+      // Changing the upstream format alone is a legitimate channel switch.
+      ...(variant === 'protocol' ? { entry: 'openai' } : {}),
       ...(variant === 'undeclared' ? { thread: undefined } : {}),
     };
     const child = await put(
@@ -1128,6 +1134,7 @@ test('announced continuation requires exact input/domain/thread, excludes errors
       childOptions,
     );
     expect(child.parent_id).toBeNull();
+    if (variant === 'protocol') expect(child.conversation_id).toBeNull();
     if (['error', 'undeclared', 'previous'].includes(variant))
       expect(parent.announcements_valid).toBe(0);
   }
@@ -1460,4 +1467,126 @@ test('conversation bounds follow audit time on late insert, rebuild and deletion
   expect(conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
   s.db.transaction(() => remove(s, early.id)).immediate();
   expect(conv(s, cid)).toMatchObject({ first_at: base + 20, last_at: base + 20 });
+});
+
+test('converted Codex requests preserve threads and gateway usage through an offline copy rebuild', async () => {
+  const s = store();
+  const options = { thread: 'cross-channel', turn: 'one' };
+  const first = await put(s, [user('question')], 'answer', options);
+  const second = envelope([user('question'), assistant('answer'), user('next')], 'second', {
+    ...options,
+    turn: 'two',
+    entry: 'openai_responses',
+    format: 'claude',
+  });
+  second.report.usage = {
+    promptTokens: 100,
+    cacheTokens: 40,
+    cacheCreationTokens: 20,
+    completionTokens: 4,
+  };
+  second.report.cost = { quota: 123, usd: 0.25 };
+  second.context.channelId = 42;
+  const bytes = Buffer.from(JSON.stringify(second));
+  const { id } = await s.ingest(bytes);
+  const getRows = (source: Ledger) =>
+    source.db
+      .query(
+        'SELECT id,protocol,conversation_id,parent_id,thread_key,input_total_tokens,charge_quota,charge_usd FROM requests ORDER BY id',
+      )
+      .all();
+  expect(first.thread_key).toBeTruthy();
+  expect(getRows(s)[1]).toMatchObject({
+    protocol: 'openai_responses',
+    conversation_id: first.conversation_id,
+    parent_id: first.id,
+    thread_key: first.thread_key,
+    input_total_tokens: 160,
+    charge_quota: 123,
+    charge_usd: 0.25,
+  });
+  const standalone = envelope([user('ambiguous')], 'answer', {
+    ...options,
+    entry: 'other',
+    format: 'claude',
+  });
+  standalone.report.usage = { inputTokensTotal: 10, promptTokens: 5 };
+  await s.ingest(Buffer.from(JSON.stringify(standalone)));
+  expect(getRows(s)[2]).toMatchObject({
+    protocol: 'unknown',
+    conversation_id: null,
+    thread_key: null,
+    input_total_tokens: 10,
+    charge_quota: 2,
+  });
+  const copyConfig = config();
+  s.backup(copyConfig.database);
+  const copy = store(copyConfig);
+  expect(copy.rebuildThinking()).toBe(3);
+  copy.rebuildConversations();
+  expect(copy.integrity()).toMatchObject({ checked: 3, mismatches: 0 });
+  expect(getRows(copy)).toEqual(getRows(s));
+  expect(hash(copy.restore(id))).toBe(hash(bytes));
+});
+
+test('entry must be a bounded category, never a raw client path', async () => {
+  const s = store();
+  for (const entry of ['/v1/responses', 'unknown', '', false, null, {}]) {
+    const value = envelope([user('question')]);
+    value.context.entry = entry;
+    await expect(s.ingest(Buffer.from(JSON.stringify(value)))).rejects.toThrow('invalid_envelope');
+  }
+});
+
+test('a Chat custom tool result continues its parent even with an upstream switch', async () => {
+  const s = store();
+  const call = { id: 'c', type: 'custom', custom: { name: 'patch', input: 'diff text' } };
+  async function chatRequest(messages: unknown[], message: object, format: string) {
+    const value = envelope([], '', { entry: 'openai', format });
+    value.report.request = { body: { messages } };
+    value.report.response = {
+      status: 200,
+      body: { choices: [{ message, finish_reason: 'stop' }] },
+    };
+    const { id } = await s.ingest(Buffer.from(JSON.stringify(value)));
+    return row(s, id);
+  }
+  const first = await chatRequest(
+    [user('edit')],
+    { role: 'assistant', content: '', tool_calls: [call] },
+    'openai_responses',
+  );
+  const second = await chatRequest(
+    [
+      user('edit'),
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: 'c', content: 'ok' },
+    ],
+    assistant('done'),
+    'openai',
+  );
+  expect(second.parent_id).toBe(first.id);
+  expect(second.conversation_id).toBe(first.conversation_id);
+});
+
+test('one converted turn includes failed requests, retries, memory and compaction once each', async () => {
+  const s = store();
+  const scope = { thread: 'active', turn: 'one', entry: 'openai_responses', format: 'claude' };
+  const failed = await put(s, [user('question')], '', { ...scope, error: true, charge: 1 });
+  const retry = await put(s, [user('question')], 'done', { ...scope, charge: 2 });
+  const memory = await put(s, [user('memory')], 'summary', { ...scope, kind: 'memory', charge: 4 });
+  const compact = await putOutput(s, [user('question')], [{ type: 'compaction' }], {
+    ...scope,
+    entry: 'openai_responses_compaction',
+    charge: 8,
+  });
+  for (const step of [retry, memory, compact])
+    expect(step.conversation_id).toBe(failed.conversation_id);
+  expect(retry.retry_of).toBe(failed.id);
+  const page = interactions(s, retry.conversation_id!, new URLSearchParams());
+  expect(page.interactions).toHaveLength(1);
+  expect(page.interactions[0]).toMatchObject({
+    stepCount: 4,
+    archivedCost: { requestCount: 4, quota: { total: 15 } },
+  });
 });

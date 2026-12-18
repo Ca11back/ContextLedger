@@ -20,8 +20,12 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
   const role = string(item.role) || 'assistant';
   const calls = [...array(item.tool_calls)];
   const result: NormalizedMessage[] = [];
+  // Chat conversions can send an empty string for a tool-only reply. History
+  // and streamed completions often omit that content or use null.
+  const emptyCustomReply =
+    item.content === '' && calls.some((call) => object(call).type === 'custom');
   if (
-    (item.content !== null && item.content !== undefined) ||
+    (item.content !== null && item.content !== undefined && !emptyCustomReply) ||
     (calls.length === 0 && !item.function_call)
   ) {
     result.push(
@@ -84,7 +88,13 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
   if (item.function_call) calls.push({ type: 'function', function: item.function_call });
   for (const value of calls) {
     const call = object(value);
-    const fn = object(call.function);
+    const custom = call.type === 'custom';
+    const tool = object(custom ? call.custom : call.function);
+    const input = custom ? tool.input : tool.arguments;
+    if (custom && (typeof tool.name !== 'string' || !tool.name || typeof input !== 'string')) {
+      result.push(message('other', { role, call }, [call], { role }, completed));
+      continue;
+    }
     result.push(
       message(
         'tool_call',
@@ -92,11 +102,11 @@ function chatMessage(value: unknown, completed = true): NormalizedMessage[] {
           type: call.type ?? 'function',
           role,
           call_id: call.id,
-          name: fn.name,
-          arguments: fn.arguments,
+          name: tool.name,
+          arguments: input,
         },
-        [fn.arguments ?? ''],
-        { role, name: fn.name, callId: call.id },
+        [input ?? ''],
+        { role, name: tool.name, callId: call.id },
         completed,
       ),
     );
@@ -109,7 +119,15 @@ interface Choice {
   refusal: string;
   finished: boolean;
   reason?: string;
-  calls: Map<number, { id: string; type: string; function: { name: string; arguments: string } }>;
+  calls: Map<
+    number,
+    {
+      id: string;
+      type: string;
+      function: { name: string; arguments: string };
+      custom?: { name: string; input: string };
+    }
+  >;
 }
 export function chat(
   body: Record<string, unknown>,
@@ -158,7 +176,13 @@ export function chat(
           state.calls.set(callIndex, tool);
         }
         tool.id ||= string(call.id);
-        tool.type = string(call.type) || tool.type;
+        tool.type = string(call.type) || (call.custom ? 'custom' : tool.type);
+        if (call.custom) {
+          const custom = object(call.custom);
+          tool.custom ??= { name: '', input: '' };
+          tool.custom.name += string(custom.name);
+          tool.custom.input += string(custom.input);
+        }
         tool.function.name += string(fn.name);
         tool.function.arguments += string(fn.arguments);
       }

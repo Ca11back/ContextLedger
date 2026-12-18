@@ -306,6 +306,7 @@ test('wire 3 selects only archive wrappers while keeping protocol data and plugi
   expect(envelope.version).toBe(2);
   expect(envelope.context).toEqual({
     format: 'openai_responses',
+    entry: 'openai_responses',
     channelId: 7,
     instanceId: 'fixture-instance',
   });
@@ -607,4 +608,12 @@ test('done-only visible text or tools cannot disagree with finalsnapshot', () =>
     (e: any) => e.data.type === 'response.output_item.done',
   ).data.item.content[0].text = 'mismatching visible text';
   expect(normalize(r).capture.response.mode).toBe('events_retained');
+});
+
+test('only Responses entries compact stream events across upstream conversions', () => {
+  const responses = envelopeFor(fixture(), { path: '/v1/responses', format: 'claude' });
+  expect(responses.capture.response.mode).toBe('final_snapshot');
+  const chat = envelopeFor(fixture(), { path: '/v1/chat/completions', format: 'openai_responses' });
+  expect(chat.capture.response.mode).toBe('events_retained');
+  expect(chat.capture.response.reason).toBe('unsupported_protocol');
 });

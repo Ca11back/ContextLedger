@@ -497,3 +497,94 @@ test('Codex prewarm acknowledgements share the same filter at upload and histori
     else expect(calls, label).toContain('fetch');
   }
 });
+
+function reportEntry(path: string, format: string, reportCategories?: string, record: object = {}) {
+  let context: Record<string, unknown> | undefined;
+  runInNewContext(code, {
+    TextEncoder,
+    ctx: {
+      path,
+      format,
+      config: { source: 'synthetic', url: 'http://local', token: 'test', reportCategories },
+    },
+    record,
+    utils: {
+      uuid: () => 'test',
+      sha256: hash,
+      fetch: ({ body }: { body: string }) => {
+        const manifest = JSON.parse(body);
+        context = JSON.parse(manifest.recipe.map((part: string[]) => part[1]).join('')).context;
+        return { status: 200, body: { ...manifest, state: 'complete', missing_count: 0 } };
+      },
+    },
+  });
+  return context;
+}
+
+test('conversation scope selects client routes before reading bodies and never uploads paths', () => {
+  for (const [path, entry] of [
+    ['/v1/messages', 'claude'],
+    ['/v1/chat/completions', 'openai'],
+    ['/v1/responses', 'openai_responses'],
+    ['/v1/responses/compact', 'openai_responses_compaction'],
+    ['/v1/alpha/search', 'openai_alpha_search'],
+    ['/v1/tools/search', 'deepseek_tools'],
+    ['/v1/tools/fetch', 'deepseek_tools'],
+    ['/v1beta/models/private:generateContent', 'gemini'],
+    ['/v1/models/private:streamGenerateContent', 'gemini'],
+  ] as const) {
+    expect(reportEntry(path, 'openai', 'conversation', { error: { message: 'retry' } })).toEqual({
+      entry,
+      format: 'openai',
+    });
+  }
+  const unreadable = {
+    get request() {
+      throw new Error('filtered body accessed');
+    },
+  };
+  for (const path of [
+    '/v1/audio/speech',
+    '/v1/images/generations',
+    '/v1/rerank',
+    '/v1/moderations',
+    '/v1/realtime',
+    '/v1/videos',
+    '/mj/submit/imagine',
+    '/v1beta/models/private:embedContent',
+    '/private/new',
+    '',
+  ]) {
+    expect(reportEntry(path, 'openai', 'conversation', unreadable)).toBeUndefined();
+  }
+  expect(reportEntry('/v1/responses', 'openai', 'conversation', { task: {} })).toBeUndefined();
+  expect(reportEntry('/private/new', 'openai')).toEqual({ format: 'openai', entry: 'other' });
+  expect(reportEntry('/v1/images/generations', 'openai', 'all')).toEqual({
+    format: 'openai',
+    entry: 'openai_image',
+  });
+  expect(reportEntry('/v1/responses', 'openai', 'typo', unreadable)).toBeUndefined();
+});
+
+test('Codex prewarm suppression follows the entry even across upstream conversion', () => {
+  const record = {
+    request: {
+      body: {
+        input: [],
+        client_metadata: {
+          'x-codex-turn-metadata': JSON.stringify({ thread_id: 't', request_kind: 'prewarm' }),
+        },
+      },
+    },
+    response: {
+      status: 200,
+      stream: false,
+      truncated: false,
+      body: { status: 'completed', output: [] },
+    },
+  };
+  expect(reportEntry('/v1/responses', 'claude', 'conversation', record)).toBeUndefined();
+  expect(
+    reportEntry('/v1/chat/completions', 'openai_responses', 'conversation', record)?.entry,
+  ).toBe('openai');
+});

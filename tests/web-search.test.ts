@@ -156,6 +156,8 @@ test('Code Mode links two exact text parts on one result, including either arriv
   const store = fixture();
   await ingest(store, response([prompt], [execCall]));
   const firstSearch = search();
+  firstSearch.context.entry = 'openai_alpha_search';
+  firstSearch.context.format = 'openai';
   const first = await ingest(store, firstSearch);
   const consumer = await ingest(
     store,

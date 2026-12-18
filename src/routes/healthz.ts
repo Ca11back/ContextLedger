@@ -13,6 +13,7 @@ export const Route = createFileRoute('/healthz')({
           service: 'contextledger',
           version,
           wire: SUPPORTED_WIRE_VERSIONS,
+          entryCategory: true,
         });
       },
     },

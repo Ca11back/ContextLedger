@@ -1488,3 +1488,116 @@ test('unverified client assertions do not suppress billable turns or contaminate
     requestKind: 'turn',
   });
 });
+
+test('client body and stream projections survive gateway conversion, including legacy archives', () => {
+  const cases: [string, object, object, unknown[]][] = [
+    [
+      'openai',
+      { messages: [user] },
+      { choices: [{ message: { role: 'assistant', content: 'a' }, finish_reason: 'stop' }] },
+      chatEvents(),
+    ],
+    [
+      'claude',
+      { messages: [user] },
+      { type: 'message', content: [{ type: 'text', text: 'a' }], stop_reason: 'end_turn' },
+      claudeEvents(),
+    ],
+    [
+      'openai_responses',
+      { input: [user] },
+      responseFinal([responseMessage('a')]).body,
+      [event('response.completed', { response: responseFinal([responseMessage('a')]).body })],
+    ],
+    [
+      'gemini',
+      { contents: [{ role: 'user', parts: [{ text: 'q' }] }] },
+      {
+        candidates: [{ content: { role: 'model', parts: [{ text: 'a' }] }, finishReason: 'STOP' }],
+      },
+      geminiEvents(),
+    ],
+  ];
+  for (const [entry, request, body, events] of cases) {
+    const format = entry === 'openai' ? 'claude' : 'openai';
+    for (const response of [{ body }, { events, stream: true }]) {
+      const native = normalize(entry, request, response);
+      expect(native.protocol).toBe(entry);
+      expect(native.output.length).toBeGreaterThan(0);
+      const converted = envelope(format, request, response);
+      const expected = { ...native, gatewayFormat: format };
+      expect(normalizeEnvelope(converted)).toEqual(expected);
+      converted.context.entry = entry;
+      expect(normalizeEnvelope(converted)).toEqual(expected);
+    }
+  }
+});
+
+test('contradictory or unknown protocols cannot provide conversation evidence', () => {
+  for (const [entry, body, response] of [
+    ['other', { messages: [user] }, { events: chatEvents() }],
+    ['claude', { messages: [user] }, { events: chatEvents() }],
+    ['openai_responses_compaction', { messages: [user] }, { events: chatEvents() }],
+    [undefined, { input: [user] }, {}],
+    [undefined, { messages: [user], contents: [] }, { events: chatEvents() }],
+    [undefined, { messages: [user] }, { events: [...chatEvents(), ...claudeEvents()] }],
+    [undefined, { messages: [user] }, { body: { choices: [], candidates: [] } }],
+  ] as const) {
+    const raw = envelope('openai', body, response);
+    raw.context.entry = entry;
+    expect(normalizeEnvelope(raw)).toMatchObject({
+      protocol: 'unknown',
+      chat: false,
+      evidenceChain: null,
+      identity: null,
+    });
+  }
+});
+
+test('custom Chat input and function arguments have identical JSON, stream and replay projections', () => {
+  const calls = [
+    { id: 'custom-1', type: 'custom', custom: { name: 'apply_patch', input: 'line 1\n第二行' } },
+    { id: 'fn-2', type: 'function', function: { name: 'find', arguments: '{}' } },
+  ];
+  const message = { role: 'assistant', content: '', tool_calls: calls };
+  const parent = normalize(
+    'openai',
+    { messages: [user] },
+    { body: { choices: [{ message, finish_reason: 'tool_calls' }] } },
+  );
+  const chunk = (tool_calls: unknown[], finish_reason?: string) => ({
+    data: { choices: [{ index: 0, delta: { tool_calls }, finish_reason }] },
+  });
+  const events = [
+    chunk([
+      { index: 1, ...calls[1] },
+      { index: 0, id: 'custom-1', type: 'custom', custom: { name: 'apply_', input: 'line 1' } },
+    ]),
+    chunk([{ index: 0, custom: { name: 'patch', input: '\n第二行' } }], 'tool_calls'),
+  ];
+  const streamed = normalize('openai', { messages: [user] }, { stream: true, events });
+  expect(streamed.output).toEqual(parent.output);
+  expect(parent.output[0]).toMatchObject({
+    kind: 'tool_call',
+    name: 'apply_patch',
+    callId: 'custom-1',
+    parts: [{ kind: 'text', text: 'line 1\n第二行' }],
+  });
+  expect(streamed.evidenceChain).toBeTruthy();
+  const child = normalize('openai', {
+    messages: [
+      user,
+      { ...message, content: null },
+      { role: 'tool', tool_call_id: 'custom-1', content: 'ok' },
+    ],
+  });
+  expect(child.inputPrefixes[parent.evidenceCount - 1]).toBe(streamed.evidenceChain!);
+  expect(
+    normalize('openai', { messages: [user] }, { events: events.slice(0, 1) }).evidenceChain,
+  ).toBeNull();
+  const malformed = { ...message, tool_calls: [{ type: 'custom', custom: { name: 'missing' } }] };
+  expect(
+    normalize('openai', { messages: [user] }, { body: { choices: [{ message: malformed }] } })
+      .evidenceChain,
+  ).toBeNull();
+});

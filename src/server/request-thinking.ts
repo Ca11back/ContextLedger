@@ -1,6 +1,7 @@
 import { type Envelope, type JsonObject, object } from '../contracts';
 import type { RequestThinking } from '../conversation-contracts';
-import { array, capturedEvents, string } from './normalize/common';
+import { array, type CapturedEvent, capturedEvents, string } from './normalize/common';
+import { bodyProtocol } from './normalize/protocol';
 
 const openAIEfforts = new Set([
   'none',
@@ -45,10 +46,9 @@ function reasoningUsage(format: unknown, body: JsonObject): number | undefined {
   }
 }
 
-function streamReasoningUsage(format: unknown, value: unknown): number | undefined {
+function streamReasoningUsage(format: unknown, events: CapturedEvent[]): number | undefined {
   let result: number | undefined;
   let geminiFinished = false;
-  const events = capturedEvents(value);
   for (const [index, { type, data }] of events.entries()) {
     switch (format) {
       case 'openai':
@@ -99,9 +99,11 @@ function streamReasoningUsage(format: unknown, value: unknown): number | undefin
 
 /** Project only explicit archived controls and terminal usage into compact request metadata. */
 export function requestThinking(envelope: Envelope): RequestThinking {
-  const { format, model, upstreamModel } = envelope.context;
+  const { model, upstreamModel } = envelope.context;
   const body = object(object(envelope.report.request).body);
   const response = object(envelope.report.response);
+  const events = capturedEvents(response.events);
+  const format = bodyProtocol(envelope, events);
   let requestedEffort: string | undefined;
   let mode: RequestThinking['mode'];
   let budget: number | undefined;
@@ -153,7 +155,7 @@ export function requestThinking(envelope: Envelope): RequestThinking {
   if (mode !== undefined) result.mode = mode;
   if (budget !== undefined) result.budget = budget;
   const usage =
-    reasoningUsage(format, object(response.body)) ?? streamReasoningUsage(format, response.events);
+    reasoningUsage(format, object(response.body)) ?? streamReasoningUsage(format, events);
   if (usage !== undefined) result.reasoningTokens = usage;
   if (
     typeof upstreamModel === 'string' &&

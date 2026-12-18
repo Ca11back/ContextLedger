@@ -77,6 +77,8 @@ export interface NormalizedMessage {
   evidence: boolean;
 }
 export interface NormalizedRequest {
+  /** Gateway report label for usage semantics, independent of the client body. */
+  gatewayFormat: string;
   protocol: string;
   answer: { start: number; refusal: boolean; incomplete: boolean; itemCompletion: boolean };
   chat: boolean;

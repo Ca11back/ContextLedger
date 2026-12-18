@@ -13,6 +13,15 @@ export interface Transfer {
   objects: { hash: string; data: string; bytes: number }[];
   refs: [string, number][];
 }
+export function pluginTransfer(ctx: object, record: object): Transfer {
+  return runInNewContext(`${plugin}\ncreateTransfer(ctx, record, uploadId);`, {
+    ctx,
+    record,
+    uploadId: crypto.randomUUID(),
+    TextEncoder,
+    utils: { sha256: hash },
+  });
+}
 export function transfer(envelope: unknown): Transfer {
   return runInNewContext(plugin + '\npartitionEnvelope(envelope);', {
     envelope,

@@ -258,3 +258,13 @@ test('Chat-compatible requests preserve explicit mode and budget without guessin
     ),
   ).toEqual({});
 });
+
+test('thinking effort and terminal usage are interpreted using the client protocol', () => {
+  const raw = record(
+    'claude',
+    { messages: [{ role: 'user', content: 'question' }], reasoning_effort: 'high' },
+    { body: { choices: [], usage: { completion_tokens_details: { reasoning_tokens: 42 } } } },
+  );
+  raw.context.entry = 'openai';
+  expect(requestThinking(raw)).toEqual({ effort: 'high', reasoningTokens: 42 });
+});

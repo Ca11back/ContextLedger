@@ -8,6 +8,7 @@ import { codexProfile } from './codex';
 import { type AdapterResult, capturedEvents, chainHashes, string } from './common';
 import { gemini } from './gemini';
 import { answerEvidence } from './outcome';
+import { bodyProtocol, chatFormats } from './protocol';
 import { responses } from './responses';
 import type { NormalizedMessage, NormalizedRequest } from './types';
 
@@ -22,7 +23,6 @@ export type {
   NormalizedRequest,
 } from './types';
 
-const chatProtocols = new Set(['openai', 'openai_responses', 'claude', 'gemini']);
 function hasContent(messages: NormalizedMessage[]): boolean {
   return messages.some(
     (m) =>
@@ -58,16 +58,16 @@ export function leadingHistoryCount(input: NormalizedMessage[]): number {
   return 0;
 }
 export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
-  const format = string(envelope.context.format);
   const report = envelope.report;
+  const response = object(report.response);
+  const events = capturedEvents(response.events);
+  const format = bodyProtocol(envelope, events);
   const body = object(object(report.request).body);
   const client = codexProfile(envelope, format, body);
   const protocol = client?.protocol ?? format;
   const identity = client?.identity ?? null;
   const requestKind = client?.requestKind ?? 'turn';
-  const response = object(report.response);
   const final = object(response.body);
-  const events = capturedEvents(response.events);
   let adapted: AdapterResult = { input: [], output: [], terminal: false };
   switch (protocol) {
     case 'openai':
@@ -145,8 +145,9 @@ export function normalizeEnvelope(envelope: Envelope): NormalizedRequest {
     !previousResponseId &&
     adapted.announcementsValid === true;
   return {
+    gatewayFormat: string(envelope.context.format),
     protocol,
-    chat: chatProtocols.has(protocol),
+    chat: chatFormats.has(protocol),
     answer: answerEvidence({
       protocol,
       output,

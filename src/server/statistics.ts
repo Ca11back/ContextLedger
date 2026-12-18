@@ -20,7 +20,11 @@ const writeEvidenceKeys = [
 ] as const;
 
 /** Gateway billing projections; use raw usage so malformed fields remain present evidence. */
-export function statistics(protocol: string, usageValue: unknown, costValue: unknown): Statistics {
+export function statistics(
+  gatewayFormat: string,
+  usageValue: unknown,
+  costValue: unknown,
+): Statistics {
   const usage = object(usageValue);
   const cost = object(costValue);
   const read = tokens(usage.cacheTokens);
@@ -33,8 +37,12 @@ export function statistics(protocol: string, usageValue: unknown, costValue: unk
   let write =
     tokens(usage.cacheWriteTokens) ??
     tokens(creation === null ? durations : Math.max(creation, durations ?? 0));
-  const includesCachedInput =
-    protocol === 'openai' || protocol === 'openai_responses' || protocol === 'gemini';
+  const includesCachedInput = [
+    'openai',
+    'openai_responses',
+    'openai_responses_compaction',
+    'gemini',
+  ].includes(gatewayFormat);
   // These formats omit zero writes. Valid read evidence distinguishes a usage
   // report from missing usage; any write field, including malformed/12h-only,
   // prevents interpreting that omission as a known zero.
@@ -49,7 +57,7 @@ export function statistics(protocol: string, usageValue: unknown, costValue: unk
   let total = tokens(usage.inputTokensTotal);
   if (total === null) {
     if (includesCachedInput) total = prompt;
-    else if (protocol === 'claude' && prompt !== null && read !== null && write !== null)
+    else if (gatewayFormat === 'claude' && prompt !== null && read !== null && write !== null)
       total = prompt + read + write;
   }
   return {

@@ -6,7 +6,14 @@ import { hash } from '../src/server/codec';
 import { ingestHttp } from '../src/server/http';
 import { Ledger } from '../src/server/storage';
 import { Transport } from '../src/server/transport';
-import { batches, literalManifest, objectBody, type Transfer, transfer } from './transfer-helpers';
+import {
+  batches,
+  literalManifest,
+  objectBody,
+  pluginTransfer,
+  type Transfer,
+  transfer,
+} from './transfer-helpers';
 
 const roots: string[] = [],
   stores: Ledger[] = [];
@@ -664,4 +671,24 @@ test('small unique response inside a large literalrun still gets uploadpriority'
       t.manifest.recipe.some((p: any) => p[0] === 'l' && p[1].includes('UNIQUE_ANSWER_ONLY')),
   ).toBe(true);
   if (answer >= 0) expect(t.manifest.priority).toContain(answer);
+});
+
+test('wire 3 accepts converted reports with client category while keeping hints generic', async () => {
+  const { wire, store } = setup();
+  const ctx = {
+    format: 'claude',
+    path: '/v1/responses',
+    model: 'test',
+    config: { source: 'synthetic' },
+  };
+  const t = pluginTransfer(ctx, env([{ role: 'user', content: 'history'.repeat(2000) }]).report);
+  expect(t.manifest.hint.context).toEqual({ format: 'claude', model: 'test' });
+  expect(t.serialized).not.toContain(ctx.path);
+  const { state, calls } = await finish(wire, t);
+  expect(calls).toBeGreaterThan(1);
+  expect(state.state).toBe('complete');
+  expect(store.restore(state.record_id)).toEqual(encode(t.serialized));
+  expect(store.db.query('SELECT protocol FROM requests WHERE id=?').get(state.record_id)).toEqual({
+    protocol: 'openai_responses',
+  });
 });

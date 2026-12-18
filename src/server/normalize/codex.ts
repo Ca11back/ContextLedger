@@ -83,7 +83,7 @@ export function codexProfile(envelope: Envelope, format: string, body: Record<st
   if (!compact && format !== 'openai_responses') return null;
   const declared = parseCodexIdentity(body, isolationDomain(envelope, 'openai_responses'));
   const identity = compact && !declared?.turnKey ? null : declared;
-  const requestKind: RequestKind = isCodexPrewarm(envelope)
+  const requestKind: RequestKind = isCodexPrewarm(envelope, format)
     ? 'prewarm'
     : identity && (compact || identity.requestKind === 'compaction')
       ? 'compaction'

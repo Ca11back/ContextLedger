@@ -397,7 +397,7 @@ export class ConversationIndex {
       inputTokens: numeric(usage.promptTokens),
       outputTokens: numeric(usage.completionTokens),
       charge: numeric(cost.quota),
-      statistics: statistics(n.protocol, usage, cost),
+      statistics: statistics(n.gatewayFormat, usage, cost),
     };
   }
   /** Call synchronously in the root transaction immediately after prepare, with no await. */

@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isEntryCategory } from '../../plugins/ca11back_contextledger/plugin.js';
 import { type Envelope, metadata, object, type RecordMeta } from '../contracts';
 import { backupOpenDatabase, prepareDatabase, readDatabaseVersion } from './backup';
 import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
@@ -735,7 +736,15 @@ const captureKeys = [
   'lifecycle_omissions',
   'request_plugins',
 ];
-const contextKeys = ['format', 'model', 'upstreamModel', 'group', 'channelId', 'instanceId'];
+const contextKeys = [
+  'format',
+  'entry',
+  'model',
+  'upstreamModel',
+  'group',
+  'channelId',
+  'instanceId',
+];
 const reportKeys = [
   'requestId',
   'user',
@@ -783,9 +792,11 @@ function validEnvelopeWrappers(envelope: Record<string, unknown>) {
   const allowed = (value: unknown, keys: string[]) =>
     Object.keys(object(value)).every((key) => keys.includes(key));
   const report = object(envelope.report);
+  const context = object(envelope.context);
   return (
     allowed(envelope, envelopeKeys) &&
-    allowed(envelope.context, contextKeys) &&
+    allowed(context, contextKeys) &&
+    (!Object.hasOwn(context, 'entry') || isEntryCategory(context.entry)) &&
     allowed(report, reportKeys) &&
     allowed(envelope.capture, captureKeys) &&
     allowed(object(report.task).result, ['urls', 'texts', 'truncated']) &&

@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.6',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.7',
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -12,6 +12,20 @@ export const meta = {
       url: { type: 'string', format: 'url', title: { en: 'Ingestion URL', 'zh-CN': '接收地址' } },
       token: { type: 'string', format: 'password', title: { en: 'Ingestion token', 'zh-CN': '上传令牌' } },
       source: { type: 'string', title: { en: 'Source identity', 'zh-CN': '来源名称' } },
+      reportCategories: {
+        type: 'string',
+        title: { en: 'Request categories', 'zh-CN': '请求类别' },
+        description: {
+          en: 'Conversation requests include searches, compaction and failed attempts on supported routes.',
+          'zh-CN': '会话相关请求包含支持的对话入口、搜索、上下文压缩及这些入口的失败请求。',
+        },
+        default: 'all',
+        enum: ['all', 'conversation'],
+        enumTitles: [
+          { en: 'All eligible requests', 'zh-CN': '全部可记录请求' },
+          { en: 'Conversation requests only', 'zh-CN': '仅会话相关请求' },
+        ],
+      },
       reportFilterMode: {
         type: 'string',
         title: { en: 'Reporting scope', 'zh-CN': '记录范围' },
@@ -50,6 +64,42 @@ export const meta = {
     }, required: ['url', 'token', 'source'],
   },
 };
+// Report bodies face the client, whereas format can name the final upstream.
+// Never copy a path, model segment or query string into the archive.
+const conversationEntries = ['openai', 'openai_responses', 'openai_responses_compaction', 'claude', 'gemini', 'openai_alpha_search', 'deepseek_tools'];
+export function isEntryCategory(value) {
+  return conversationEntries.includes(value) ||
+    ['completion', 'moderation', 'embedding', 'rerank', 'openai_audio', 'openai_image', 'openai_realtime', 'task', 'mj_proxy', 'other'].includes(value);
+}
+function entryCategory(ctx, record) {
+  if (record.task) return 'task';
+  const path = ctx.path;
+  if (typeof path !== 'string' || !path) return undefined;
+  switch (path) {
+    case '/pg/chat/completions':
+    case '/v1/chat/completions': return 'openai';
+    case '/v1/responses': return 'openai_responses';
+    case '/v1/responses/compact': return 'openai_responses_compaction';
+    case '/v1/messages': return 'claude';
+    case '/v1/alpha/search': return 'openai_alpha_search';
+    case '/v1/tools/search':
+    case '/v1/tools/fetch': return 'deepseek_tools';
+    case '/v1/completions': return 'completion';
+    case '/v1/moderations': return 'moderation';
+    case '/v1/embeddings': return 'embedding';
+    case '/v1/rerank': return 'rerank';
+    case '/v1/realtime': return 'openai_realtime';
+    case '/v1/edits': return 'openai_image';
+  }
+  if (/^\/v1(?:beta)?\/models\/[^/]+:(?:generateContent|streamGenerateContent)$/.test(path)) return 'gemini';
+  if (/^\/v1(?:beta)?\/models\/[^/]+:(?:embedContent|batchEmbedContents)$/.test(path) ||
+      /^\/v1\/engines\/[^/]+\/embeddings$/.test(path)) return 'embedding';
+  if (path.startsWith('/v1/audio/')) return 'openai_audio';
+  if (path.startsWith('/v1/images/')) return 'openai_image';
+  if (/^\/(?:[^/]+\/)?mj\//.test(path)) return 'mj_proxy';
+  if (/^\/v1\/(?:tasks|videos)\//.test(path) || ctx.format === 'task') return 'task';
+  return 'other';
+}
 function utf8Length(value) { return new TextEncoder().encode(value).length; }
 // Per-call budgets only; parsed host JSON and ordinary strings are never mutated.
 function stripEncrypted(record) {
@@ -82,7 +132,7 @@ function eventType(event) {
 }
 function stripResponsesObfuscation(ctx, report) {
   const response = report.response;
-  if (ctx.format !== 'openai_responses' || !object(response) || response.stream !== true || !Array.isArray(response.events)) return 0;
+  if ((ctx.entry ?? ctx.format) !== 'openai_responses' || !object(response) || response.stream !== true || !Array.isArray(response.events)) return 0;
   let removed = 0;
   for (const event of response.events) {
     const type = eventType(event);
@@ -98,7 +148,7 @@ function finalEvents(ctx, report, residue, omissions) {
   const result = { mode: !object(response) ? 'no_response' : response.stream === true ? 'events_retained' : 'nonstream', reason: 'not_streaming', origin: 'reported', omitted_events: 0, omitted_event_json_bytes: 0, retained_events: events.length };
   const retain = reason => { result.reason = reason; return result; };
   if (!object(response) || response.stream !== true) return result;
-  if (ctx.format !== 'openai_responses') return retain('unsupported_protocol');
+  if ((ctx.entry ?? ctx.format) !== 'openai_responses') return retain('unsupported_protocol');
   if (response.truncated !== false) return retain('host_truncated_or_unknown');
   if (report.error || !(response.status >= 200 && response.status < 300)) return retain('reported_error');
   if (!events.length) return retain('missing_events');
@@ -305,13 +355,15 @@ function selectReport(record) {
 }
 export function createEnvelope(ctx, record, uploadId) {
   const context = {};
+  const entry = entryCategory(ctx, record);
+  if (entry) context.entry = entry;
   for (const key of ['format', 'model', 'upstreamModel', 'group'])
     if (typeof ctx[key] === 'string') context[key] = ctx[key].slice(0, 256);
   if (object(ctx.channel) && Number.isSafeInteger(ctx.channel.id) && ctx.channel.id > 0)
     context.channelId = ctx.channel.id;
   if (object(ctx.instance) && typeof ctx.instance.id === 'string' && ctx.instance.id)
     context.instanceId = ctx.instance.id.slice(0, 256);
-  const normalized = normalizeReport(ctx, selectReport(record));
+  const normalized = normalizeReport(context, selectReport(record));
   const requestPlugins = summarizeRequestPlugins(record.requestPlugins);
   if (requestPlugins) normalized.capture.request_plugins = requestPlugins;
   return { version: 2, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
@@ -438,7 +490,7 @@ function shouldReport(config, record) {
 // Keep this proof in sync with the receiver. A warm acknowledgement can contain input
 // history and gateway input charges. Neither establishes that output was generated.
 export function isCodexPrewarmReport(ctx, record) {
-  if (ctx.format !== 'openai_responses' || record.error || record.task) return false;
+  if ((ctx.entry ?? ctx.format) !== 'openai_responses' || record.error || record.task) return false;
   const body = record.request?.body;
   if (body?.type !== undefined && body.type !== 'response.create') return false;
   const encoded = body?.client_metadata?.['x-codex-turn-metadata'];
@@ -487,7 +539,12 @@ export function isCodexPrewarmReport(ctx, record) {
 
 export function report(ctx, record) {
   if (ctx.format === 'embedding') return;
-  if (!shouldReport(ctx.config, record) || isCodexPrewarmReport(ctx, record)) return;
+  if (!shouldReport(ctx.config, record)) return;
+  const entry = entryCategory(ctx, record);
+  const categories = ctx.config?.reportCategories;
+  if (categories !== undefined && categories !== 'all' &&
+      (categories !== 'conversation' || !conversationEntries.includes(entry))) return;
+  if (isCodexPrewarmReport({ entry, format: ctx.format }, record)) return;
   const send = (contentType, body) => utils.fetch({
     url: ctx.config.url,
     method: 'POST',
