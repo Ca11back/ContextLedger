@@ -22,6 +22,7 @@ import {
   type CostTotalsRow,
   safeAmountSql,
 } from './archived-cost';
+import { backgroundSql } from './background';
 import { hash } from './codec';
 import { adminHttp } from './http';
 import { identityId } from './identity';
@@ -238,7 +239,7 @@ function overviewConversations(
           missingUsageRequests, costCount, quotaCount, usdCount, usdTotal,
           ${safeAmountSql('quotaTotal')} AS quotaTotal,
           CASE WHEN knownTokens<=${Number.MAX_SAFE_INTEGER} THEN knownTokens END AS totalTokens
-        FROM ranked WHERE position=1${sort === 'cost' ? '' : ' AND requestCount>0'}
+        FROM ranked WHERE position=1 AND NOT ${backgroundSql('ranked.conversationId')}${sort === 'cost' ? '' : ' AND requestCount>0'}
         ORDER BY ${order} LIMIT ?
       )
       SELECT conversationId, title, lastAt, report_started_at, turnIndex, searchRecordId, requestCount,

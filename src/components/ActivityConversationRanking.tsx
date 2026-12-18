@@ -125,7 +125,9 @@ export function ActivityConversationRanking({
           ) : null}
         </div>
       </div>
-      <p className="muted small">费用按已知 quota 排序，quota 未知的会话排在最后。</p>
+      <p className="muted small">
+        排行不含后台任务，热力图和总消耗仍计入。费用按已知 quota 排序，quota 未知的会话排在最后。
+      </p>
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: Let keyboard users scroll the table if needed. */}
       <section className="overview-ranking-scroll" tabIndex={0} aria-labelledby={caption}>
         <table className="overview-ranking">

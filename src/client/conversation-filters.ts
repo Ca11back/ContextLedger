@@ -4,6 +4,7 @@ import type { AppSearch } from './search';
 export const conversationKinds = [
   { value: 'main', label: '主会话' },
   { value: 'subagent', label: '子代理' },
+  { value: 'background', label: '后台任务' },
 ] as const;
 
 export const metadataFilterFields = [

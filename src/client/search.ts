@@ -3,7 +3,7 @@
 // than classic `zod`; `z.catch(...)` is the mini form of `.catch()`.
 import * as z from 'zod/mini';
 
-const kindValues = ['main', 'subagent'] as const;
+const kindValues = ['main', 'subagent', 'background'] as const;
 
 /** URL values arrive as strings or (JSON-parsed) numbers; compare them as written. */
 const written = z.pipe(z.union([z.string(), z.number()]), z.transform(String));

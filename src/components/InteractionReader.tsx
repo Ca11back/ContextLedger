@@ -383,6 +383,7 @@ function InteractionSteps({
     ({ turn, messages, reset }) =>
       messages.length > 0 ||
       turn.failed ||
+      turn.partial ||
       turn.superseded ||
       turn.retryOf != null ||
       turn.truncated ||
@@ -628,6 +629,7 @@ export function InteractionCard({
             openRaw={openRaw}
           />
         ))}
+        {summary.partial && <p className="note">最新请求的回复不完整，可展开执行过程查看。</p>}
         {firstReply < 0 && (
           <p className="interaction-no-reply">
             未见最终答复

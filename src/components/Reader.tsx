@@ -24,6 +24,7 @@ import { Icon } from './Icon';
 import { InteractionTranscript } from './InteractionReader';
 import { ModelUsage } from './ModelUsage';
 import { RawBrowser } from './RawDrawer';
+import { RequestBadges } from './RequestBadges';
 import { thinkingLabel } from './RequestModel';
 import { SearchOperations } from './Search';
 
@@ -74,6 +75,7 @@ export function ConversationHeader({
             <span>{modelLabel}</span>
             <Icon name="right" size={12} />
           </button>
+          {c.background && <span className="tag quiet">后台任务</span>}
           <span>{count(c.ownTurns)} 条请求</span>
           <span className="cost conversation-cost" title="仅汇总本会话已收录请求的费用">
             整段费用 <b>{archivedCostLabel(c.archivedCost)}</b>
@@ -519,8 +521,11 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
                 </span>
               </>
             )}
-            {row?.failed && <span className="tag danger">请求失败</span>}
+            {row && <RequestBadges request={row} />}
           </p>
+        )}
+        {row?.partial && (
+          <p className="note">回复不完整，可能是流中断或提前停止。可在网关日志中核对结束原因。</p>
         )}
         {row?.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
         {info ? (

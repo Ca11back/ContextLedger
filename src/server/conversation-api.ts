@@ -35,6 +35,7 @@ import {
   readArchivedConversationCost,
   safeAmountSql,
 } from './archived-cost';
+import { backgroundSql } from './background';
 import { hash } from './codec';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
@@ -81,6 +82,7 @@ interface RequestDb extends RecordMeta, Statistics {
   audit_at: number;
   report_started_at: number | null;
   protocol: string;
+  request_kind: string;
   completeness: Completeness;
   input_tokens: number | null;
   output_tokens: number | null;
@@ -99,6 +101,7 @@ interface RequestDb extends RecordMeta, Statistics {
   search_summary: string | null;
 }
 interface ConversationDb extends Statistics {
+  background: number;
   id: number;
   title: string;
   first_at: number;
@@ -134,14 +137,14 @@ interface ConversationDb extends Statistics {
   search_count: number;
 }
 const requestFields = `id,received_at,audit_at,report_started_at,source,host_request_id,model,user_label,token_label,truncated,media,duration_ms,
-  protocol,completeness,input_tokens,output_tokens,charge_quota,cache_read_tokens,cache_write_tokens,input_total_tokens,charge_usd,conversation_id,turn_index,link_rule,parent_id,
+  protocol,request_kind,completeness,input_tokens,output_tokens,charge_quota,cache_read_tokens,cache_write_tokens,input_total_tokens,charge_usd,conversation_id,turn_index,link_rule,parent_id,
   context_reset,evidence_count,parent_coverage,stop_reason,retry_of_turn,superseded,search_summary`;
 const requestColumns = requestFields
   .split(',')
   .map((c) => `r.${c.trim()}`)
   .concat(thinkingColumn)
   .join(',');
-const conversationFields = `c.*, t.subagent_of, t.agent_name, t.subagent_kind,
+const conversationFields = `c.*, ${backgroundSql('c.id')} AS background, t.subagent_of, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
   origin.primary_conversation_id AS forked_from_thread,
   CASE WHEN c.id=t.primary_conversation_id THEN (
@@ -205,6 +208,7 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
   return {
     ...statisticsView(row),
     id: row.id,
+    ...(row.background && { background: true }),
     title: cap(row.title, 120),
     user: cap(row.user_label ?? '', 256),
     token: cap(row.token_label ?? '', 256),
@@ -242,6 +246,17 @@ function addArchivedSubtotals(own: number, search: number) {
     ? null
     : own + search;
 }
+function requestStatus(row: RequestDb) {
+  return {
+    ...(row.request_kind === 'memory' && { memory: true }),
+    ...(row.completeness === 'partial' &&
+      !row.truncated &&
+      row.conversation_id !== null && { partial: true }),
+    failed: row.completeness === 'error',
+    truncated: !!row.truncated,
+  };
+}
+
 function turnView(row: RequestDb): TurnSummary {
   return {
     ...statisticsView(row),
@@ -257,8 +272,7 @@ function turnView(row: RequestDb): TurnSummary {
     outputTokens: row.output_tokens,
     charge: row.charge_quota,
     durationMs: row.duration_ms,
-    failed: row.completeness === 'error',
-    truncated: !!row.truncated,
+    ...requestStatus(row),
     linkRule: row.link_rule,
     contextReset: row.context_reset,
     media: !!row.media,
@@ -292,8 +306,7 @@ function requestView(store: Ledger, row: RequestDb): RequestRow {
     model: row.model,
     ...thinkingView(row),
     protocol: row.protocol,
-    failed: row.completeness === 'error',
-    truncated: !!row.truncated,
+    ...requestStatus(row),
     media: !!row.media,
     durationMs: row.duration_ms,
     inputTokens: row.input_tokens,
@@ -366,8 +379,8 @@ function filters(params: URLSearchParams, conversation: boolean) {
     if (key === 'request' && conversation) bad();
     scope.push(key, value);
     if (key === 'kind') {
-      if (!conversation || !['main', 'subagent', 'all'].includes(value)) bad();
-      if (value !== 'all')
+      if (!conversation || !['main', 'subagent', 'background', 'all'].includes(value)) bad();
+      if (value === 'main' || value === 'subagent')
         conversationWhere.push(`t.subagent_of IS ${value === 'main' ? '' : 'NOT '}NULL`);
     } else if (key === 'from' || key === 'to') {
       where.push(`r.audit_at ${key === 'from' ? '>=' : '<='} ?`);
@@ -386,6 +399,8 @@ function filters(params: URLSearchParams, conversation: boolean) {
       args.push(value);
     }
   }
+  if (conversation && params.get('kind') !== 'all')
+    conversationWhere.push(params.get('kind') === 'background' ? 'background' : 'NOT background');
   const title = params.get('title');
   if (title !== null) {
     if (!conversation || title.length > 512 || !title.trim()) bad();
@@ -1201,6 +1216,7 @@ function fragmentPage(
             turnIndex: row.turn_index!,
             side: m.side,
             kind: m.kind,
+            ...(m.kind === 'tool_call' && !m.completed && { partial: true }),
             ...(m.responsePhase === 'commentary' ||
             m.responsePhase === 'partial_answer' ||
             m.responsePhase === 'final_answer'

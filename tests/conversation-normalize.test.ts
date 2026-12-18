@@ -1601,3 +1601,57 @@ test('custom Chat input and function arguments have identical JSON, stream and r
       .evidenceChain,
   ).toBeNull();
 });
+
+test('Responses recovers incomplete parallel tool inputs by item, without claiming completion', () => {
+  const custom = 'response.custom_tool_call_input';
+  const fn = 'response.function_call_arguments';
+  const item = { id: 'a', type: 'custom_tool_call', call_id: 'c1', name: 'apply_patch', input: '' };
+  const delta = event(custom + '.delta', { item_id: 'a', sequence_number: 2, delta: 'first' });
+  const events = [
+    event('response.output_item.added', { output_index: 0, item }),
+    event('response.output_item.added', {
+      output_index: 1,
+      item: { id: 'b', type: 'function_call', call_id: 'c2', name: 'read', arguments: '' },
+    }),
+    event(custom + '.delta', {
+      output_index: 0,
+      item_id: 'a',
+      sequence_number: 3,
+      delta: ' second',
+    }),
+    event(fn + '.delta', { output_index: 1, item_id: 'b', delta: '{"a":' }),
+    delta,
+    delta,
+    event(custom + '.delta', { output_index: 0, item_id: 'wrong', delta: 'wrong' }),
+    event(fn + '.delta', { output_index: 0, item_id: 'a', delta: 'wrong type' }),
+    event(fn + '.delta', { output_index: 1, item_id: 'b', delta: '1' }),
+  ];
+  const read = () =>
+    normalize('openai_responses', { input: [user] }, { truncated: true, stream: true, events });
+  const partial = read();
+  expect(partial.output.map((m) => m.parts[0]?.text)).toEqual(['first second', '{"a":1']);
+  expect(partial.output.every((m) => !m.completed && !m.evidence)).toBe(true);
+  expect(partial.evidenceChain).toBeNull();
+  events.push(
+    event(custom + '.done', { item_id: 'a', input: 'full patch' }),
+    event(fn + '.done', { item_id: 'b', arguments: '{"a":1}' }),
+  );
+  expect(read().output.map((m) => m.parts[0]?.text)).toEqual(['full patch', '{"a":1}']);
+  expect(read().output[0]!.completed).toBe(false);
+  events.push(
+    event('response.output_item.done', {
+      output_index: 0,
+      item: { ...item, input: 'authoritative' },
+    }),
+  );
+  expect(read().output[0]).toMatchObject({
+    completed: true,
+    parts: [{ kind: 'text', text: 'authoritative' }],
+  });
+  const final = normalize(
+    'openai_responses',
+    { input: [user] },
+    { ...responseFinal([{ ...item, input: 'final' }]), events, stream: true },
+  );
+  expect(final.output[0]?.parts[0]?.text).toBe('final');
+});

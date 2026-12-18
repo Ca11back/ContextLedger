@@ -58,6 +58,13 @@ test('URL state keeps conversation, turn and filters and rejects unsafe values',
   expect(validateAppSearch({ user: 'a'.repeat(257) })).toEqual({});
 });
 
+test('background selection survives navigation and only filters conversations', () => {
+  const search = validateAppSearch({ kind: 'background' });
+  expect(appliedConversationFilters(search)[0]?.label).toBe('后台任务');
+  expect(listParams(search, null, conversationFilterKeys).get('kind')).toBe('background');
+  expect(listParams(search, null, requestFilterKeys).has('kind')).toBe(false);
+});
+
 test('URL search schema applies each field fallback on its own', () => {
   // Numbers arrive as numbers from the router's JSON-aware search parser, or as strings.
   expect(validateAppSearch({ c: 5, t: 2, r: 9 })).toEqual({ c: 5, t: 2, r: 9 });

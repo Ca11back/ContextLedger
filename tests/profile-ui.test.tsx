@@ -396,6 +396,36 @@ function renderTurnView(
   }
 }
 
+test('empty partial steps and truncated tool input show distinct diagnostics', () => {
+  const empty = renderTurnView(summaryOf({ partial: true, memory: true }), [], false, true);
+  expect(empty).toContain('记忆任务');
+  expect(empty).toContain('回复不完整');
+  expect(empty).toContain('流中断');
+  expect(empty).not.toContain('请求失败');
+  expect(empty).not.toContain('采集截断');
+  const truncated = renderTurnView(
+    summaryOf({ truncated: true }),
+    [
+      {
+        ...base,
+        side: 'output',
+        kind: 'tool_call',
+        name: 'patch',
+        partial: true,
+        parts: [
+          { partIndex: 0, partKind: 'text', partTotal: 5, text: 'input', continuation: null },
+        ],
+      },
+    ],
+    false,
+    true,
+  );
+  expect(truncated).toContain('工具调用记录不完整');
+  expect(truncated).toContain('input');
+  expect(truncated).toContain('采集截断');
+  expect(truncated).not.toContain('流中断');
+});
+
 const reply: MessageView = {
   ...base,
   messageId: 'reply',

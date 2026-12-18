@@ -207,6 +207,7 @@ export function Message({
           />
         )}
       </div>
+      {message.partial && <p className="note">工具调用记录不完整，仅展示已收到的参数。</p>}
       {message.media && <MaskedMedia label={message.media.label} />}
       {message.searches?.map((summary) => (
         <SearchBlock key={summary.recordId} summary={summary} search={search} />

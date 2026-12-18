@@ -7,7 +7,7 @@ export interface BodySearchInput {
   user?: string;
   token?: string;
   model?: string;
-  kind?: 'main' | 'subagent';
+  kind?: 'main' | 'subagent' | 'background';
 }
 
 export interface BodySearchHit {

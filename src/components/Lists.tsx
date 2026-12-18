@@ -20,6 +20,7 @@ import { ConversationFilters } from './ConversationFilters';
 import { DateRangePicker } from './DateRangePicker';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
+import { RequestBadges } from './RequestBadges';
 import { RequestModel } from './RequestModel';
 
 type Navigate = (next: AppSearch) => void;
@@ -318,6 +319,7 @@ export function ConversationList({
                       {scoped && row.match ? '范围费用 ' : ''}
                       {archivedCostLabel(scoped && row.match ? row.match.cost : row.archivedCost)}
                     </span>
+                    {row.background && <span className="tag quiet">后台任务</span>}
                     {row.subagentOf && (
                       <span className="tag lineage">
                         子代理{row.agentName ? ` · ${row.agentName}` : ''} · 由 #{row.subagentOf.id}{' '}
@@ -430,7 +432,7 @@ export function RequestList({
                   <span className="cost" title="归档中的网关计费">
                     {requestCostLabel(row.charge, row.chargeUsd)}
                   </span>
-                  {row.failed && <span className="tag danger">请求失败</span>}
+                  <RequestBadges request={row} />
                   {row.search && row.search.resultCount !== null && (
                     <span>{row.search.resultCount.toLocaleString()} 条结果</span>
                   )}

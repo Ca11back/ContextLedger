@@ -5,9 +5,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Envelope } from '../src/contracts';
+import { bodySearch } from '../src/server/body-search';
 import { hash } from '../src/server/codec';
 import type { Config } from '../src/server/config';
-import { conversationDetail, interactionSteps, lookup } from '../src/server/conversation-api';
+import {
+  conversationDetail,
+  conversations,
+  interactionSteps,
+  lookup,
+  requests,
+} from '../src/server/conversation-api';
 import { interactions } from '../src/server/interaction-api';
 import { SCHEMA_VERSION } from '../src/server/linking';
 import { normalizeEnvelope } from '../src/server/normalize';
@@ -1589,4 +1596,120 @@ test('one converted turn includes failed requests, retries, memory and compactio
     stepCount: 4,
     archivedCost: { requestCount: 4, quota: { total: 15 } },
   });
+});
+
+test('only dedicated memory conversations are hidden from default lists and body search', async () => {
+  const s = store();
+  async function task(declaration: object | string) {
+    const e = envelope([]);
+    e.report.request = {
+      body: {
+        input: [user('memory sample')],
+        client_metadata: {
+          'x-codex-turn-metadata':
+            typeof declaration === 'string' ? declaration : JSON.stringify(declaration),
+        },
+      },
+    };
+    const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
+    return row(s, id);
+  }
+  const detached = await task({ request_kind: 'memory' });
+  const source = await task({
+    thread_id: 'source',
+    request_kind: 'turn',
+    thread_source: 'memory_consolidation',
+  });
+  const trigger = await task({
+    thread_id: 'trigger',
+    request_kind: 'turn',
+    turn_trigger: 'memory_consolidation',
+  });
+  const ordinary = await task('malformed memory_consolidation');
+  const visible = await task({ thread_id: 'mixed', request_kind: 'memory' });
+  const normal = await put(s, [user('normal')], 'answer', { thread: 'mixed', turn: 'two' });
+  expect(visible.conversation_id).toBe(normal.conversation_id);
+  expect(detached.thread_key).toBeNull();
+  const list = (params: Record<string, string> = {}) =>
+    conversations(s, new URLSearchParams(params)).rows;
+  const hidden = [detached, source, trigger].map((r) => r.conversation_id!);
+  const scopes: Record<string, string>[] = [{}, { sort: 'cost' }, { kind: 'main' }, { from: '0' }];
+  for (const params of scopes) {
+    expect(new Set(list(params).map((r) => r.id))).toEqual(
+      new Set([ordinary.conversation_id!, normal.conversation_id!]),
+    );
+  }
+  expect(new Set(list({ kind: 'background' }).map((r) => r.id))).toEqual(new Set(hidden));
+  expect(list({ kind: 'background', sort: 'cost' }).every((r) => r.background)).toBe(true);
+  expect(list({ kind: 'all' })).toHaveLength(5);
+  expect(conversationDetail(s, source.conversation_id!).conversation.background).toBe(true);
+  expect(requests(s, new URLSearchParams()).rows.filter((r) => r.memory)).toHaveLength(4);
+  expect(bodySearch(s, { query: 'memory sample' }).rows).toHaveLength(2);
+  expect(bodySearch(s, { query: 'memory sample', kind: 'background' }).rows).toHaveLength(3);
+  const raw = s.restore(detached.id);
+  s.db.exec("UPDATE requests SET request_kind='turn' WHERE request_kind='memory'");
+  expect(list()).toHaveLength(5);
+  expect(s.backfillBackground()).toBe(4);
+  expect(s.backfillBackground()).toBe(0);
+  expect(new Set(list({ kind: 'background' }).map((r) => r.id))).toEqual(new Set(hidden));
+  expect(s.restore(detached.id)).toEqual(raw);
+});
+
+test('empty HTTP 200 streams remain visible in process and do not mask a successful retry', async () => {
+  const s = store();
+  const scope = { thread: 'thread', turn: 'one' };
+  const e = envelope([user('ask')], '', scope);
+  e.report.response = { status: 200, stream: true, truncated: false, events: [] };
+  const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
+  const cid = row(s, id).conversation_id!;
+  const current = () => interactions(s, cid, new URLSearchParams()).interactions[0]!;
+  expect(current()).toMatchObject({ partial: true, failed: false, hasProcess: true });
+  expect(requests(s, new URLSearchParams()).rows[0]).toMatchObject({
+    partial: true,
+    failed: false,
+    truncated: false,
+  });
+  const steps = () =>
+    interactionSteps(s, cid, new URLSearchParams({ interaction: String(current().id) })).fragments;
+  expect(steps().find((f) => f.type === 'turn')).toMatchObject({
+    turn: { partial: true, failed: false },
+  });
+  await put(s, [user('ask')], 'answer', scope);
+  expect(current().partial).toBeFalsy();
+  expect(current().hasProcess).toBe(true);
+  expect(steps().filter((f) => f.type === 'turn')).toHaveLength(2);
+});
+
+test('truncation is distinct from an interrupted response and exposes surviving tool arguments', async () => {
+  const s = store();
+  const e = envelope([user('ask')]);
+  e.report.response = {
+    status: 200,
+    stream: true,
+    truncated: true,
+    events: [
+      {
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { type: 'custom_tool_call', name: 'patch', id: 'a', call_id: 'b', input: '' },
+      },
+      { type: 'response.custom_tool_call_input.delta', item_id: 'a', delta: 'patch fragment' },
+    ],
+  };
+  const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
+  const cid = row(s, id).conversation_id!;
+  const summary = interactions(s, cid, new URLSearchParams()).interactions[0]!;
+  expect(summary.partial).toBeFalsy();
+  expect(requests(s, new URLSearchParams()).rows[0]?.partial).toBeFalsy();
+  const steps = interactionSteps(
+    s,
+    cid,
+    new URLSearchParams({ interaction: String(summary.id) }),
+  ).fragments;
+  expect(steps.find((f) => f.type === 'turn')).toMatchObject({ turn: { truncated: true } });
+  expect(steps.find((f) => f.type === 'message' && f.kind === 'tool_call')).toMatchObject({
+    name: 'patch',
+    partial: true,
+  });
+  expect(steps).toContainEqual(expect.objectContaining({ type: 'chunk', text: 'patch fragment' }));
 });

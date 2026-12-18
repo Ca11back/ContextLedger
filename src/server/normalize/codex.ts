@@ -15,20 +15,34 @@ function identityValue(value: unknown, limit = 256): string | null {
     ? value
     : null;
 }
+function turnDeclaration(body: unknown) {
+  const metadata = object(object(body).client_metadata);
+  const encoded = metadata['x-codex-turn-metadata'];
+  if (typeof encoded !== 'string') return {};
+  try {
+    return object(JSON.parse(encoded));
+  } catch {
+    return {};
+  }
+}
+
+// Extraction omits thread identity. Consolidation can run ordinary turns on a
+// dedicated thread, sometimes with only the trigger to identify its purpose.
+function memoryTask(declaration: Record<string, unknown>) {
+  return (
+    declaration.request_kind === 'memory' ||
+    declaration.thread_source === 'memory_consolidation' ||
+    declaration.turn_trigger === 'memory_consolidation'
+  );
+}
+
 export function parseCodexIdentity(
   body: unknown,
   domain: IsolationDomain | null,
+  declaration = turnDeclaration(body),
 ): DeclaredIdentity | null {
   if (!domain) return null;
   const metadata = object(object(body).client_metadata);
-  const encoded = metadata['x-codex-turn-metadata'];
-  if (typeof encoded !== 'string') return null;
-  let declaration: Record<string, unknown>;
-  try {
-    declaration = object(JSON.parse(encoded));
-  } catch {
-    return null;
-  }
   const thread = identityValue(declaration.thread_id);
   if (thread === null) return null;
   const turn = identityValue(declaration.turn_id);
@@ -81,13 +95,18 @@ const enrichInput: InputEnhancer = (item, message) => {
 export function codexProfile(envelope: Envelope, format: string, body: Record<string, unknown>) {
   const compact = format === 'openai_responses_compaction';
   if (!compact && format !== 'openai_responses') return null;
-  const declared = parseCodexIdentity(body, isolationDomain(envelope, 'openai_responses'));
+  const declaration = turnDeclaration(body);
+  const declared = parseCodexIdentity(
+    body,
+    isolationDomain(envelope, 'openai_responses'),
+    declaration,
+  );
   const identity = compact && !declared?.turnKey ? null : declared;
   const requestKind: RequestKind = isCodexPrewarm(envelope, format)
     ? 'prewarm'
     : identity && (compact || identity.requestKind === 'compaction')
       ? 'compaction'
-      : identity?.requestKind === 'memory'
+      : !compact && memoryTask(declaration)
         ? 'memory'
         : 'turn';
   return {

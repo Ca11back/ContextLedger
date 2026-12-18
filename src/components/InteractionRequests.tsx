@@ -8,6 +8,7 @@ import type { TurnSummary } from '../conversation-contracts';
 import { ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { MessageList } from './Message';
+import { RequestBadges } from './RequestBadges';
 import { RequestModel } from './RequestModel';
 import { TurnMetadata } from './RequestStep';
 
@@ -98,7 +99,7 @@ function RequestDetails({
         <span className="cost request-summary-meta" title="归档中的网关计费">
           {requestCostLabel(turn.charge, turn.chargeUsd)}
         </span>
-        {turn.failed && <span className="tag danger">请求失败</span>}
+        <RequestBadges request={turn} />
         {turn.retryOf ? (
           <span className="request-summary-meta">重试请求 {turn.retryOf}</span>
         ) : null}

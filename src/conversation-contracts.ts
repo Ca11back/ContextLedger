@@ -40,6 +40,7 @@ export interface AuditTime {
 }
 
 export interface ConversationRow {
+  background?: boolean;
   id: number;
   title: string;
   user: string;
@@ -133,6 +134,8 @@ export interface TurnSummary extends AuditTime {
   charge: number | null;
   durationMs: number | null;
   failed: boolean;
+  partial?: boolean;
+  memory?: boolean;
   truncated: boolean;
   linkRule: LinkRule;
   contextReset: ContextReset;
@@ -213,6 +216,7 @@ export interface InteractionSummary {
   hasProcess: boolean;
   /** The most recent request in this interaction recorded a failure. */
   failed: boolean;
+  partial?: boolean;
   messages: InteractionMessage[];
   messageCursor: string | null;
 }
@@ -266,6 +270,7 @@ export type Fragment =
       turnIndex: number;
       side: 'input' | 'output';
       kind: MessageKind;
+      partial?: boolean;
       phase?: 'commentary' | 'partial_answer' | 'final_answer';
       role?: string;
       name?: string;
@@ -316,6 +321,8 @@ export interface RequestRow extends AuditTime {
   thinking?: RequestThinking;
   protocol: string;
   failed: boolean;
+  partial?: boolean;
+  memory?: boolean;
   truncated: boolean;
   media: boolean;
   durationMs: number | null;

@@ -21,6 +21,7 @@ import {
   SCHEMA_VERSION,
 } from './linking';
 import { normalizeEnvelope } from './normalize';
+import { codexProfile } from './normalize/codex';
 import { assertReadingMembership } from './reading-integrity';
 import { deleteRequestRoot } from './root-deletion';
 import { projectSearch, searchToolEvidence } from './search-evidence';
@@ -139,6 +140,9 @@ export class Ledger {
           installInteractionSchema(this.db);
           this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
         });
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS requests_memory ON requests(conversation_id) WHERE request_kind='memory'",
+      );
       installThinkingIndex(this.db);
       if (config.gateway) installGatewayAudit(this.db);
       this.hasGatewayAudit = Boolean(
@@ -694,6 +698,23 @@ export class Ledger {
       return { checked, mismatches: errors.length, rebuilt: rebuild };
     };
     return rebuild ? this.transaction(check) : this.db.transaction(check).deferred();
+  }
+  backfillBackground() {
+    return this.transaction(() => {
+      const candidates = this.db.query<{ id: number }, []>(
+        "SELECT id FROM requests WHERE protocol='openai_responses' AND request_kind='turn'",
+      );
+      const matches: number[] = [];
+      for (const { id } of candidates.iterate()) {
+        const envelope: Envelope = JSON.parse(new TextDecoder().decode(this.restore(id)));
+        const body = object(object(envelope.report.request).body);
+        if (codexProfile(envelope, 'openai_responses', body)?.requestKind === 'memory')
+          matches.push(id);
+      }
+      const update = this.db.query("UPDATE requests SET request_kind='memory' WHERE id=?");
+      for (const id of matches) update.run(id);
+      return matches.length;
+    });
   }
   rebuildThinking() {
     return this.transaction(() => {

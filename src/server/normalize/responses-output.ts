@@ -27,6 +27,7 @@ interface OutputSlot {
   snapshots: ItemSnapshot[];
   content: Map<number, ContentSnapshot[]>;
   deltas: Map<number, TextDelta[]>;
+  toolEvents?: (StreamOrder & { type: string; data: CapturedEvent['data'] })[];
   ambiguous: boolean;
 }
 interface ObservedItem {
@@ -158,7 +159,34 @@ function itemContent({
   return canonicalJson(item);
 }
 
-/** Assemble received message text by output item and content position. */
+// An input.done finishes the arguments, not the call. Keep the original
+// completion state so recovered fragments supply no new linking evidence.
+function withToolInput(slot: OutputSlot, best: ItemSnapshot) {
+  const { item } = best;
+  if (best.complete || slot.ambiguous || !slot.toolEvents) return item;
+  const custom = item.type === 'custom_tool_call';
+  if (!custom && item.type !== 'function_call') return item;
+  const key = custom ? 'input' : 'arguments';
+  const prefix = custom ? 'response.custom_tool_call_input.' : 'response.function_call_arguments.';
+  const parts = slot.toolEvents.filter((event) => event.type.startsWith(prefix));
+  if (parts.every((part) => part.sequence !== undefined))
+    parts.sort((a, b) => a.sequence! - b.sequence!);
+  const done = parts.find((part) => part.type.endsWith('.done'))?.data[key];
+  if (typeof done === 'string') return { ...item, [key]: done };
+  const added = slot.snapshots.find(
+    (snapshot) => snapshot.start && snapshot.item.type === item.type,
+  );
+  const deltas = parts.filter((part) => part.type.endsWith('.delta'));
+  if (!deltas.length) return item;
+  const initial =
+    added?.start && deltas.every((part) => comesAfter(part, added.start!))
+      ? string(added.item[key])
+      : '';
+  const text = initial + deltas.map((part) => string(part.data.delta)).join('');
+  return text.startsWith(string(item[key])) ? { ...item, [key]: text } : item;
+}
+
+/** Assemble received message text and tool inputs by output item. */
 export function observedResponsesOutput(
   snapshots: ResponseOutputSnapshot[],
   events: CapturedEvent[],
@@ -301,6 +329,16 @@ export function observedResponsesOutput(
       );
       continue;
     }
+    if (
+      index !== undefined &&
+      /^response\.(?:custom_tool_call_input|function_call_arguments)\.(?:delta|done)$/.test(type)
+    ) {
+      const slot = slotAt(index);
+      if (id && slot.id && id !== slot.id) continue;
+      slot.toolEvents ??= [];
+      slot.toolEvents.push({ type, data, ...streamOrder });
+      continue;
+    }
     if (!textEvent || index === undefined || contentIndex === undefined) continue;
     const slot = slotAt(index);
     if (id && slot.id && id !== slot.id) continue;
@@ -345,7 +383,7 @@ export function observedResponsesOutput(
       if (type !== 'message' || item.role !== 'assistant')
         return [
           {
-            item,
+            item: best ? withToolInput(slot, best) : item,
             index,
             complete: best?.complete ?? false,
             ambiguous: slot.ambiguous,

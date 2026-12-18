@@ -439,7 +439,7 @@ function hasProcess(store: Ledger, presentation: InteractionPresentation) {
     { request_id: number; diagnostic: number; inputs: string | null; output_count: number },
     [number]
   >(`SELECT s.request_id, p.inputs, p.output_count,
-    (r.completeness='error' OR r.superseded OR r.retry_of_turn IS NOT NULL
+    (r.completeness!='complete' OR r.superseded OR r.retry_of_turn IS NOT NULL
       OR r.truncated OR r.context_reset IS NOT NULL) AS diagnostic
     FROM interaction_steps s JOIN requests r ON r.id=s.request_id
     JOIN interaction_process p ON p.request_id=s.request_id WHERE s.group_id=?`);
@@ -471,8 +471,8 @@ function summary(
   const useStarts = starts === stepCount;
   const reverseOrder = `${useStarts ? 'r.report_started_at DESC,' : ''}s.turn_index DESC`;
   const lastStep = store.db
-    .query<{ failed: number }, [number]>(
-      `SELECT r.completeness='error' AS failed FROM interaction_steps s
+    .query<{ failed: number; partial: number }, [number]>(
+      `SELECT r.completeness='error' AS failed,r.completeness='partial' AND NOT r.truncated AS partial FROM interaction_steps s
        JOIN requests r ON r.id=s.request_id WHERE s.group_id=? ORDER BY ${reverseOrder} LIMIT 1`,
     )
     .get(group.id)!;
@@ -496,6 +496,7 @@ function summary(
     archivedCost,
     hasProcess: hasProcess(store, presentation),
     failed: !!lastStep.failed,
+    ...(lastStep.partial && { partial: true }),
     messages: sortInteractionMessages(messages),
     messageCursor: cursor,
   };

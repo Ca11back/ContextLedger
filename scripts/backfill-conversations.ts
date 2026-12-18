@@ -11,12 +11,13 @@ import { Ledger } from '../src/server/storage';
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
   console.log(
-    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild] [--thinking]\nStop the collector and back up before deployment. Requires an existing schema ${SCHEMA_VERSION} database. Older databases can be copied with the standalone backup command for use with their matching service version. --thinking rebuilds only request thinking metadata from retained evidence. --rebuild recomputes membership and may change derived conversation/turn ids.`,
+    `bun run scripts/backfill-conversations.ts [--backup <new-path>] [--rebuild] [--thinking] [--background]\nStop the collector and back up before deployment. Requires an existing schema ${SCHEMA_VERSION} database. Older databases can be copied with the standalone backup command for use with their matching service version. --background identifies retained memory requests without changing conversation ids. --thinking rebuilds only request thinking metadata from retained evidence. --rebuild recomputes membership and may change derived conversation/turn ids.`,
   );
 } else {
   if (
     args.some(
       (arg, index) =>
+        arg !== '--background' &&
         arg !== '--thinking' &&
         arg !== '--rebuild' &&
         arg !== '--backup' &&
@@ -43,8 +44,13 @@ if (args.includes('--help')) {
   try {
     if (args.includes('--thinking')) ledger.rebuildThinking();
     if (args.includes('--rebuild')) ledger.rebuildConversations();
+    const background =
+      args.includes('--background') && !args.includes('--rebuild')
+        ? ledger.backfillBackground()
+        : undefined;
     console.log(
       JSON.stringify({
+        background,
         schema: SCHEMA_VERSION,
         records: ledger.metrics().records,
         conversations: ledger.db.query('SELECT count(*) AS count FROM conversations').get(),

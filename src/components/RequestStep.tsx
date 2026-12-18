@@ -17,6 +17,7 @@ import type { MessageView, TurnView } from '../client/transcript';
 import type { TurnSummary } from '../conversation-contracts';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { LeadingHistory, MessageList } from './Message';
+import { RequestBadges } from './RequestBadges';
 import { RequestModel, thinkingLabel } from './RequestModel';
 
 const resetText = {
@@ -197,7 +198,7 @@ export function TurnBlock({
               {requestCostLabel(turn.charge, turn.chargeUsd)}
             </span>
             {turn.retryOf ? <span className="tag quiet">重试请求步骤 {turn.retryOf}</span> : null}
-            {turn.failed && <span className="tag danger">请求失败</span>}
+            <RequestBadges request={turn} />
             {turn.superseded && !expanded && <span className="tag quiet">已被重试取代</span>}
             {process && anchored && turn.requestId && (
               <span className="step-request-id mono">{turn.requestId}</span>
@@ -242,6 +243,9 @@ export function TurnBlock({
                 />
               )}
               <MessageList messages={own} pendingId={pendingId} search={search} />
+              {turn.partial && !turn.stopReason && (
+                <p className="note">未确认回复正常结束，可能发生了流中断。</p>
+              )}
               {turn.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
               {turn.superseded ? (
                 <p className="note">

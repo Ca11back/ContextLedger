@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import * as z from 'zod/mini';
 import type { BodySearchHit, BodySearchInput, BodySearchPage } from '../body-search-contracts';
 import { privateHeaders, requireAdmin } from './auth';
+import { backgroundSql } from './background';
 import { foldSearchText, mayContainSearchGrams, searchGrams } from './body-search-index';
 import { normalizeRecord } from './conversation-api';
 import { failure, LedgerError } from './errors';
@@ -44,7 +45,7 @@ const inputSchema = z.strictObject({
   user: z.optional(filterText),
   token: z.optional(filterText),
   model: z.optional(filterText),
-  kind: z.optional(z.enum(['main', 'subagent'])),
+  kind: z.optional(z.enum(['main', 'subagent', 'background'])),
 });
 
 type Side = 'input' | 'output';
@@ -65,6 +66,7 @@ interface Candidate {
   token_label: string;
   model: string;
   subagent: number;
+  background: number;
 }
 
 function searchScope(store: Ledger, input: BodySearchInput, query: string) {
@@ -105,7 +107,7 @@ function candidates(store: Ledger, input: BodySearchInput, scope: string) {
     SELECT b.*,m.kind,json_extract(m.preview_json,'$.partial')=1 AS partial,
       s.group_id,s.conversation_id,s.turn_index,
       r.user_label,r.token_label,r.model,r.report_started_at IS NOT NULL AS started,
-      t.subagent_of IS NOT NULL AS subagent
+      ${backgroundSql('c.id')} AS background, t.subagent_of IS NOT NULL AS subagent
     FROM batch b
     JOIN interaction_messages m USING (request_id,side,message_index)
     JOIN interaction_steps s ON s.request_id=b.request_id
@@ -123,7 +125,10 @@ function inScope(row: Candidate, input: BodySearchInput): boolean {
     (input.user === undefined || row.user_label === input.user) &&
     (input.token === undefined || row.token_label === input.token) &&
     (input.model === undefined || row.model === input.model) &&
-    (input.kind === undefined || Boolean(row.subagent) === (input.kind === 'subagent'))
+    Boolean(row.background) === (input.kind === 'background') &&
+    (input.kind === undefined ||
+      input.kind === 'background' ||
+      Boolean(row.subagent) === (input.kind === 'subagent'))
   );
 }
 

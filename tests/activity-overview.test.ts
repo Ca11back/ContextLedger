@@ -52,6 +52,7 @@ interface RequestOptions {
   tokenId?: string | null;
   keyName?: string;
   thread?: string;
+  trigger?: string;
   question?: string;
   usage?: JsonObject;
   cost?: JsonObject;
@@ -69,6 +70,7 @@ async function insert(
     tokenId = '20',
     keyName = 'Same Key',
     thread,
+    trigger,
     question = 'question',
     usage,
     cost,
@@ -97,6 +99,7 @@ async function insert(
               client_metadata: {
                 'x-codex-turn-metadata': JSON.stringify({
                   thread_id: thread,
+                  turn_trigger: trigger,
                   turn_id: crypto.randomUUID(),
                 }),
               },
@@ -744,4 +747,34 @@ test('conversation rankings keep safely representable token sums and mark larger
     [singleOverflow.conversationId, 1, null, 0],
     [cumulativeOverflow.conversationId, 2, null, 0],
   ]);
+});
+
+test('background work counts toward heatmaps and Key costs but never occupies a ranking slot', async () => {
+  const store = fixture();
+  const when = '2026-11-01T05:15:00.000Z';
+  const chat = await insertConversation(store, when, {
+    cost: { quota: 2, usd: 0.5 },
+    usage: { promptTokens: 2, completionTokens: 1 },
+  });
+  await insertConversation(store, when, {
+    thread: 'background',
+    trigger: 'memory_consolidation',
+    cost: { quota: 15, usd: 1 },
+    usage: { promptTokens: 11, completionTokens: 6 },
+  });
+  for (const sort of ['recent', 'tokens', 'cost']) {
+    const result = await boundedResponse<ActivityOverviewConversations>(
+      activity(store, { view: 'conversations', ...user, sort }),
+    );
+    expect(result.items.map((item) => item.conversationId)).toEqual([chat.conversationId]);
+  }
+  const keys = await boundedResponse<ActivityOverviewKeys>(
+    activity(store, { view: 'keys', ...user }),
+  );
+  expect(keys.items[0]!.cost).toEqual(archived(2, [17, 2], [1.5, 2]));
+  const heatmap = await boundedResponse<ActivityOverviewHeatmap>(
+    activity(store, { view: 'heatmap', ...user, metric: 'tokens' }),
+  );
+  expect(heatmap.days[0]?.hours[1]).toBe(2);
+  expect(heatmap.days[0]?.metricHours?.[1]).toBe(20);
 });
