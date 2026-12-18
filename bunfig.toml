@@ -1,5 +1,4 @@
 [install]
-registry = "https://registry.npmmirror.com"
 exact = true
 
 [test]

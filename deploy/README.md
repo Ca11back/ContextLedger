@@ -26,7 +26,7 @@ chmod 600 contextledger/ledger.env
 
 ```yaml
   contextledger:
-    image: local/contextledger:0.9.0
+    image: local/contextledger:0.9.1
     container_name: contextledger
     restart: unless-stopped
     networks:
@@ -76,8 +76,8 @@ ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
 ```sh
 bun install --frozen-lockfile
 bun run build
-bun run package:runtime --output artifacts/contextledger-0.9.0
-docker build -t local/contextledger:0.9.0 artifacts/contextledger-0.9.0
+bun run package:runtime --output artifacts/contextledger-0.9.1
+docker build -t local/contextledger:0.9.1 artifacts/contextledger-0.9.1
 ```
 
 ### 升级到插件 0.3.7
