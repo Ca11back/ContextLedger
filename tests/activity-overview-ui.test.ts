@@ -209,6 +209,8 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
     );
     expect(html).toContain('本时段共 6 条请求');
     expect(html).toContain('已归档费用');
+    expect(html).toContain('仅统计已收录请求');
+    expect(html).toContain('最终结算以 New API 为准');
     expect(html).toContain('按请求开始时间，缺失时使用收录时间');
     expect(html).toContain('热力图指标');
     expect(html).toContain('已知合计 $0.00 · 120 quota，USD 有 2 条费用未知');

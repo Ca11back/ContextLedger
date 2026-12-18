@@ -542,7 +542,10 @@ export function InteractionCard({
             </time>
           </h2>
           {summary.archivedCost && (
-            <span className="cost interaction-cost" title="本轮费用（包含已确认关联的搜索）">
+            <span
+              className="cost interaction-cost"
+              title="仅汇总本轮已收录请求的费用，含已确认关联的搜索"
+            >
               本轮 {archivedCostLabel(summary.archivedCost)}
             </span>
           )}

@@ -182,7 +182,9 @@ function ActivityCost({
           {cost && cost.requestCount > 0 ? ` · ${count(cost.requestCount)} 条请求` : null}
         </p>
       )}
-      <p className="muted small">金额是归档中的网关计费。退款和异步任务后续结算以网关日志为准。</p>
+      <p className="muted small">
+        仅汇总已收录请求的费用。退款和异步任务等最终结算以 New API 为准。
+      </p>
     </section>
   );
 }
@@ -303,7 +305,7 @@ export function ActivityOverview() {
       <header className="overview-title">
         <h1>活动总览</h1>
         <p className="muted small" role="status">
-          {dateRangeLabel(range)} · 本地时间 ({range.zone})
+          {dateRangeLabel(range)} · 本地时间 ({range.zone}) · 仅统计已收录请求
         </p>
       </header>
       <section className="overview-card overview-filters" aria-label="活动筛选">

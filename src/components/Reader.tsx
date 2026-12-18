@@ -75,7 +75,7 @@ export function ConversationHeader({
             <Icon name="right" size={12} />
           </button>
           <span>{count(c.ownTurns)} 条请求</span>
-          <span className="cost conversation-cost" title="整段已归档会话的网关计费">
+          <span className="cost conversation-cost" title="仅汇总本会话已收录请求的费用">
             整段费用 <b>{archivedCostLabel(c.archivedCost)}</b>
           </span>
         </p>
@@ -536,7 +536,14 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
             </Link>
           </p>
         ) : (
-          row && <p className="note">这条请求未归入会话，可在下方查看原始数据。</p>
+          row && (
+            <p className="note">
+              {row.protocol === 'unknown'
+                ? '无法确定正文协议，已单独保留这条请求。'
+                : '这条请求未归入会话。'}
+              可在下方查看原始数据。
+            </p>
+          )
         )}
       </section>
       <div className="thread">

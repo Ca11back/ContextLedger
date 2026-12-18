@@ -309,8 +309,10 @@ export function ConversationList({
                       className="cost"
                       title={
                         scoped && row.match
-                          ? '整段费用：' + archivedCostLabel(row.archivedCost)
-                          : '整段已归档会话的网关计费'
+                          ? '整段费用：' +
+                            archivedCostLabel(row.archivedCost) +
+                            ' · 范围和整段均仅统计已收录请求'
+                          : '仅汇总本会话已收录请求的费用'
                       }
                     >
                       {scoped && row.match ? '范围费用 ' : ''}

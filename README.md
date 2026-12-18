@@ -14,7 +14,7 @@ ContextLedger 由采集插件与独立记录服务两部分协作运行，客户
 
 | 组件 | 位置 / 交付物 | 职责 |
 | :--- | :--- | :--- |
-| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.6），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
+| **采集插件** | [plugins/ca11back\_contextledger/plugin.js](plugins/ca11back_contextledger/plugin.js) | 安装于 new-api 内（插件 key 为 `ca11back_contextledger`，v0.3.7），在请求完成后清洗不可审计字段，以分块增量协议推送至服务端。 |
 | **记录服务** | Bun 服务或 Docker 运行镜像 | 独立的单进程服务，负责鉴权接收、分块去重与 zstd 压缩落库、会话拓扑还原、容量配额淘汰以及管理员 Web 控制台。 |
 
 ## 核心特性
@@ -83,8 +83,8 @@ Token 用量按已上报的输入和输出合计。部分缺失时显示「至�
 
 生产环境建议将 ContextLedger 与 new-api 置于同一 Docker 网络内，通过内网地址通信。完整的镜像标签说明、升级与回滚、热/冷备份及全量配置项请参阅 [部署与运维文档](deploy/README.md)。
 
-1. **准备服务与新库**。当前源码 0.8.0 使用 wire 3、envelope 2 和 SQLite schema 12。按[本地构建说明](deploy/README.md#构建当前源码的运行镜像)准备配套制品。已有数据的实例需单独离线迁移，直接指向旧库会拒绝启动。
-2. **安装配套插件**。确认服务健康检查支持 wire 3，再上传 [plugin.js](plugins/ca11back_contextledger/plugin.js) 和同目录的 `icon.png`（插件 0.3.6）。
+1. **准备服务**。当前源码使用 wire 3、envelope 2 和 SQLite schema 12。按[本地构建说明](deploy/README.md#构建当前源码的运行镜像)准备制品。已有 schema 12 可沿用，更早的库需单独迁移。
+2. **先升级服务，再安装插件**。确认 `/healthz` 同时返回 wire 3 和 `entryCategory: true`，再上传 [plugin.js](plugins/ca11back_contextledger/plugin.js) 和同目录的 `icon.png`（插件 0.3.7）。[升级和历史重建说明](deploy/README.md#升级到插件-037)涵盖旧版兼容和回退。
 3. **配置请求处理实例**：新建实例并填写以下三项配置，按需设定生效范围后启用：
 
 | 插件配置项 | 说明 | 示例 |
@@ -92,6 +92,8 @@ Token 用量按已上报的输入和输出合计。部分缺失时显示「至�
 | `url` | 记录服务接收地址 | `http://contextledger:3000/api/ingest` |
 | `token` | 与服务端一致的 `LEDGER_INGEST_TOKEN` | 至少 24 位随机字符串 |
 | `source` | 与服务端一致的 `LEDGER_SOURCE` | `new-api` |
+
+可选的「请求类别」默认保留现有采集范围。选择「仅会话相关请求」可跳过独立图片、音频、任务等入口。活动和费用只反映已收录请求，最终结算以 new-api 为准。
 
 4. **访问审计台**：在宿主机打开映射端口（或通过 SSH 端口转发到本地），使用默认账号 `admin` 及 `LEDGER_ADMIN_PASSWORD` 登录。
 

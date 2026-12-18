@@ -795,7 +795,7 @@ test('conversation header totals cost, quota and cache with the gateway note', (
   expect(html).toContain(
     '缓存读取 <b title="9000">9K</b> · 写入 <b title="1234">1.23K</b> · 命中率 90%',
   );
-  expect(html).toContain('整段已归档会话的网关计费');
+  expect(html).toContain('仅汇总本会话已收录请求的费用');
   const complete = renderHeader({ charge: 30000, chargeUsd: 0.06 });
   expect(complete).not.toContain('费用未知');
   const quotaOnly = renderHeader({ charge: 30000, chargeUsd: null, chargePartial: true });
@@ -846,7 +846,7 @@ test('conversation list exposes complete, partial and unknown costs in both list
   expect(byCost).toContain('aria-pressed="false">最近活跃</button>');
   expect(byCost).toContain('aria-pressed="true">费用从高到低</button>');
   expect(byCost).toContain('aria-label="移除费用从高到低"');
-  expect(byCost).toContain('title="整段已归档会话的网关计费">$0.024 · 12,000 quota</span>');
+  expect(byCost).toContain('title="仅汇总本会话已收录请求的费用">$0.024 · 12,000 quota</span>');
   expect(byCost).toContain('已知合计 500 quota，USD 有 2 条费用未知');
   expect(byCost).toContain('费用未知');
   expect(byCost).not.toContain('至少');
@@ -1419,7 +1419,7 @@ test('filtered conversation rows show the latest prompt, matched cost and exact 
   });
   const html = renderConversationList({ model: 'B' }, [row]);
   expect(html).toContain('范围费用 $0.90 · 900 quota');
-  expect(html).toContain('title="整段费用：$1.00 · 1,000 quota"');
+  expect(html).toContain('title="整段费用：$1.00 · 1,000 quota · 范围和整段均仅统计已收录请求"');
   expect(html).toContain('最新的问题');
   expect(html).toContain('title="收录时间 ');
   expect(html).toContain('focus=interaction');

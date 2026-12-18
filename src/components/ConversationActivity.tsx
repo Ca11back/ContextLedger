@@ -226,7 +226,7 @@ export default function ConversationActivity({
     <div className="activity-content" data-metric={metric}>
       <div className="activity-toolbar">
         <p className="activity-range small muted" aria-live="polite">
-          {rangeLabel} · 本地时间 · 优先按请求开始时间
+          {rangeLabel} · 本地时间 · 仅统计已收录请求，优先按请求开始时间
         </p>
         <MetricSelector metric={metric} change={setMetric} />
         {lastPage ? (
