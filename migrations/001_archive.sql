@@ -299,7 +299,7 @@ BEGIN
   RETURN OLD;
 END $$;
 CREATE TRIGGER interaction_steps_prune_group AFTER DELETE ON interaction_steps
-FOR EACH ROW 
+FOR EACH ROW
     EXECUTE FUNCTION interaction_steps_prune_group();
 
 CREATE TABLE interaction_process (
