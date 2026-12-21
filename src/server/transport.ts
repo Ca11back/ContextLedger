@@ -1,7 +1,15 @@
 import { object } from '../contracts';
 import { decodeParts, hash, type Part, type Prepared, verify } from './codec';
 import { LedgerError } from './errors';
+import { hashBytes, loadObjects, writeObjects } from './objects';
+import { projectionJson } from './pg-text';
 import type { Ledger } from './storage';
+
+function terminalFailure(error: unknown) {
+  if (!(error instanceof LedgerError)) return null;
+  if (error.code === 'record_exceeds_storage_budget') return error.code;
+  return [400, 500].includes(error.status) ? 'assembly_integrity_failed' : null;
+}
 
 const WIRE_VERSION = 3;
 export const SUPPORTED_WIRE_VERSIONS: readonly number[] = [WIRE_VERSION];
@@ -112,18 +120,20 @@ export class Transport {
     readonly store: Ledger,
     readonly clock: () => number = Date.now,
   ) {}
-  private transaction<T>(fn: () => T) {
-    return this.store.db.transaction(fn).immediate();
+  private async transaction<T>(fn: () => Promise<T>) {
+    return await this.store.db.transaction(fn);
   }
-  private get(id: string) {
-    return this.store.db.query<Upload, [string]>('SELECT * FROM uploads WHERE upload_id=?').get(id);
+  private async get(id: string) {
+    return await this.store.db
+      .query<Upload, [string]>('SELECT * FROM uploads WHERE upload_id=?')
+      .get(id);
   }
   async receive(bytes: Uint8Array) {
     if (bytes.length > Math.min(1048576, this.store.config.maxBodyBytes))
       fail(413, 'body_too_large');
     if (this.pending >= 4) fail(503, 'ingestion_busy');
     this.pending++;
-    const result = this.queue.then(() => this.operation(bytes));
+    const result = this.queue.then(() => this.store.db.write(() => this.operation(bytes)));
     this.queue = result.catch(() => undefined);
     try {
       return await result;
@@ -149,19 +159,19 @@ export class Transport {
     if (data.op === 'manifest') await this.manifest(data as unknown as Manifest, bytes);
     else if (data.op === 'objects') await this.objects(data);
     else fail(400, 'invalid_wire');
-    const older = this.ready(id, id);
+    const older = await this.ready(id, id);
     await this.finalize(id, id);
     if (older) {
       try {
         await this.finalize(older, id);
       } catch (error) {
-        if (!(error instanceof LedgerError) || ![400, 500].includes(error.status)) throw error;
+        if (!terminalFailure(error)) throw error;
       }
     }
     // A just-completed receipt may tie the terminal-history cutoff timestamp.
     // Capture its ACK before bounded UI-history trimming can remove that row.
-    const state = this.state(id);
-    this.trimTerminal();
+    const state = await this.state(id);
+    await this.trimTerminal();
     return state;
   }
   private async manifest(m: Manifest, bytes: Uint8Array) {
@@ -196,8 +206,8 @@ export class Transport {
     )
       fail(400, 'invalid_hint');
     const identity = hash(bytes),
-      existing = this.get(m.upload_id);
-    const retained = this.store.db
+      existing = await this.get(m.upload_id);
+    const retained = await this.store.db
       .query<
         { id: number; received_at: number; body_hash: string; wire_manifest_hash: string | null },
         [string, string]
@@ -209,13 +219,13 @@ export class Transport {
       if (retained.wire_manifest_hash !== identity || retained.body_hash !== m.envelope_hash)
         fail(409, 'upload_id_conflict');
       if (!existing)
-        this.rehydrate(
+        await this.rehydrate(
           retained.id,
           m.upload_id,
           identity,
           m.envelope_hash,
           m.envelope_bytes,
-          JSON.stringify(m.hint),
+          projectionJson(m.hint),
           retained.received_at,
         );
       return;
@@ -228,15 +238,10 @@ export class Transport {
     const cost = bytes.length + refs.length * 200 + 8192;
     if (cost * 3 + this.store.config.reserveBytes > this.store.config.maxStorageBytes * 0.8)
       fail(507, 'staging_pressure');
-    // Reject impossible staging work before retention can remove any evidence.
-    // Recheck inside the commit in case reachability changed while yielding.
-    this.checkStaging(refs, bytes.length);
-    await this.store.prepareAdmission(cost, this.clock());
-    this.transaction(() => {
-      this.checkStaging(refs, bytes.length);
-      this.store.checkAdmission(cost);
+    await this.transaction(async () => {
+      await this.checkStaging(refs, bytes.length);
       const now = this.clock();
-      this.store.db
+      await this.store.db
         .query(
           "INSERT INTO uploads(upload_id,source,manifest_hash,manifest,envelope_hash,envelope_bytes,state,created_at,expires_at,updated_at,hint) VALUES(?,?,?,?,?,?,'partial',?,?,?,?)",
         )
@@ -250,22 +255,35 @@ export class Transport {
           now,
           now + ttl,
           now,
-          JSON.stringify(m.hint),
+          projectionJson(m.hint),
         );
-      const pin = this.store.db.query(
-        'INSERT INTO pending_pins(upload_id,hash,length,idx,priority) VALUES(?,?,?,?,?)',
-      );
-      for (const ref of refs) pin.run(m.upload_id, ref.hash, ref.length, ref.index, ref.priority);
+      if (refs.length)
+        await this.store.db
+          .query(
+            `INSERT INTO pending_pins(upload_id,hash,length,idx,priority) VALUES ${refs.map(() => '(?,?,?,?,?)')}`,
+          )
+          .run(
+            ...refs.flatMap((ref) => [
+              m.upload_id,
+              hashBytes(ref.hash),
+              ref.length,
+              ref.index,
+              ref.priority,
+            ]),
+          );
     });
   }
-  private checkStaging(refs: Ref[], manifestBytes: number) {
-    const active = this.store.db
+  async partialCount() {
+    return (await this.store.db
       .query<{ n: number }, []>("SELECT count(*) n FROM uploads WHERE state='partial'")
-      .get()!.n;
-    if (active >= 16) throw new LedgerError(507, 'staging_limit', 'active_upload_count');
-    const lengths = this.store.db
+      .get())!.n;
+  }
+  private async checkStaging(refs: Ref[], manifestBytes: number) {
+    if ((await this.partialCount()) >= 16)
+      throw new LedgerError(507, 'staging_limit', 'active_upload_count');
+    const lengths = await this.store.db
       .query<{ hash: string; length: number }, []>(
-        'SELECT hash,length FROM pending_pins GROUP BY hash',
+        "SELECT encode(hash,'hex') AS hash,length FROM pending_pins GROUP BY hash,length",
       )
       .all();
     const unique = new Map(lengths.map((row) => [row.hash, row.length]));
@@ -273,22 +291,27 @@ export class Transport {
       const old = unique.get(ref.hash);
       if (old !== undefined && old !== ref.length) fail(409, 'inconsistent_length');
       unique.set(ref.hash, ref.length);
-      const present = this.store.db
-        .query<{ length: number }, [string]>('SELECT length FROM objects WHERE hash=?')
-        .get(ref.hash);
-      if (present && present.length !== ref.length) fail(409, 'inconsistent_length');
     }
-    const manifests = this.store.db
+    if (refs.length) {
+      const present = await this.store.db
+        .query<{ hash: string; length: number }>(
+          `SELECT encode(hash,'hex') AS hash,length FROM objects WHERE hash IN (${refs.map(() => '?')})`,
+        )
+        .all(...refs.map((r) => hashBytes(r.hash)));
+      for (const row of present)
+        if (row.length !== unique.get(row.hash)) fail(409, 'inconsistent_length');
+    }
+    const manifests = (await this.store.db
       .query<{ n: number }, []>(
-        "SELECT coalesce(sum(length(CAST(manifest AS BLOB))),0) n FROM uploads WHERE state='partial'",
+        "SELECT coalesce(sum(octet_length(manifest)),0) n FROM uploads WHERE state='partial'",
       )
-      .get()!.n;
+      .get())!.n;
     const reservation =
       [...unique.values()].reduce((n, len) => n + len, 0) + manifests + manifestBytes;
     if (reservation > Math.min(64 * 1024 * 1024, Math.floor(this.store.config.maxStorageBytes / 4)))
       throw new LedgerError(507, 'staging_limit', 'reserved_bytes');
   }
-  private rehydrate(
+  private async rehydrate(
     recordId: number,
     id: string,
     identity: string,
@@ -298,7 +321,7 @@ export class Transport {
     completedAt: number,
   ) {
     const now = this.clock();
-    this.store.db
+    await this.store.db
       .query(
         "INSERT INTO uploads(upload_id,source,manifest_hash,envelope_hash,envelope_bytes,state,reason,created_at,expires_at,updated_at,completed_at,record_id,hint) VALUES(?,?,?,?,?,'complete','verified_assembled',?,?,?,?,?,?)",
       )
@@ -325,9 +348,9 @@ export class Transport {
     )
       fail(400, 'invalid_objects');
     const id = data.upload_id as string;
-    let upload = this.get(id);
+    let upload = await this.get(id);
     if (!upload) {
-      const root = this.store.db
+      const root = await this.store.db
         .query<
           {
             id: number;
@@ -342,7 +365,7 @@ export class Transport {
         )
         .get(this.store.config.source, id);
       if (root?.wire_manifest_hash) {
-        this.rehydrate(
+        await this.rehydrate(
           root.id,
           id,
           root.wire_manifest_hash,
@@ -351,7 +374,7 @@ export class Transport {
           '{}',
           root.received_at,
         );
-        upload = this.get(id);
+        upload = await this.get(id);
       }
     }
     if (!upload) fail(404, 'upload_not_found');
@@ -363,25 +386,29 @@ export class Transport {
       fail(410, 'upload_expired');
     // Completed retries still validate against the retained complete recipe.
     const expected = new Map(
-      this.store.db
-        .query<{ hash: string; length: number }, [string]>(
-          'SELECT hash,length FROM pending_pins WHERE upload_id=?',
-        )
-        .all(id)
-        .map((ref) => [ref.hash, ref.length]),
+      (
+        await this.store.db
+          .query<{ hash: string; length: number }, [string]>(
+            "SELECT encode(hash,'hex') AS hash,length FROM pending_pins WHERE upload_id=?",
+          )
+          .all(id)
+      ).map((ref) => [ref.hash, ref.length]),
     );
     if (upload.state === 'complete') {
-      const root = this.store.db
-        .query<{ payload: Uint8Array }, [number]>('SELECT payload FROM requests WHERE id=?')
+      const root = await this.store.db
+        .query<{ payload: Uint8Array }, [number]>(
+          'SELECT payload FROM request_payloads WHERE request_id=?',
+        )
         .get(upload.record_id!);
       if (!root) fail(410, 'upload_record_evicted');
-      for (const part of decodeParts(root.payload))
-        if ('hash' in part) {
-          const row = this.store.db
-            .query<{ length: number }, [string]>('SELECT length FROM objects WHERE hash=?')
-            .get(part.hash);
-          if (row) expected.set(part.hash, row.length);
-        }
+      const keys = decodeParts(root.payload).flatMap((p) => ('hash' in p ? [p.hash] : []));
+      if (keys.length)
+        for (const row of await this.store.db
+          .query<{ hash: string; length: number }>(
+            `SELECT encode(hash,'hex') AS hash,length FROM objects WHERE hash IN (${keys.map(() => '?')})`,
+          )
+          .all(...keys.map(hashBytes)))
+          expected.set(row.hash, row.length);
     }
     const chunks = new Map<string, Chunk>();
     for (const entry of data.objects) {
@@ -405,58 +432,46 @@ export class Transport {
         });
     }
     if (upload.state === 'complete') return;
-    const absent = [...chunks.values()].filter(
-      (chunk) => !this.store.db.query('SELECT 1 FROM objects WHERE hash=?').get(chunk.hash),
-    );
-    const cost = absent.reduce((n, chunk) => n + chunk.compressed.length + 256, 0) + 4096;
-    await this.store.prepareAdmission(cost, this.clock());
+    const existing = await loadObjects(this.store.db, chunks.keys());
+    const absent = [...chunks.values()].filter((chunk) => !existing.has(chunk.hash));
     // Verify immutable existing objects outside the write transaction.
     for (const chunk of chunks.values()) {
-      const old = this.store.db
-        .query<Chunk, [string]>('SELECT * FROM objects WHERE hash=?')
-        .get(chunk.hash);
+      const old = existing.get(chunk.hash);
       if (old) {
         if (old.length !== chunk.length || old.codec !== 'zstd-v1')
           fail(500, 'object_integrity_error');
         verify(await Bun.zstdDecompress(old.compressed), chunk.hash, chunk.length);
       }
     }
-    this.transaction(() => {
-      if ((this.get(id)?.expires_at ?? 0) <= this.clock()) fail(410, 'upload_expired');
-      this.store.checkAdmission(cost);
-      let progress = 0;
-      for (const chunk of chunks.values()) {
-        const result = this.store.db
-          .query(
-            'INSERT OR IGNORE INTO objects(hash,length,codec,compressed,refcount) VALUES(?,?,?,?,0)',
-          )
-          .run(chunk.hash, chunk.length, chunk.codec, chunk.compressed);
-        progress += result.changes;
-      }
+    await this.transaction(async () => {
+      if (((await this.get(id))?.expires_at ?? 0) <= this.clock()) fail(410, 'upload_expired');
+      const progress = await writeObjects(this.store.db, absent, true);
       if (progress) {
         const now = this.clock();
-        this.store.db
+        await this.store.db
           .query(
-            'UPDATE uploads SET expires_at=min(created_at+3600000,?),updated_at=? WHERE upload_id=?',
+            'UPDATE uploads SET expires_at=least(created_at+3600000,?),updated_at=? WHERE upload_id=?',
           )
           .run(now + ttl, now, id);
       }
     });
   }
-  private ready(except = '', affectedUpload?: string) {
+  private async ready(except = '', affectedUpload?: string) {
     const affected = affectedUpload
       ? 'AND EXISTS(SELECT 1 FROM pending_pins affected JOIN pending_pins candidate ON candidate.hash=affected.hash WHERE affected.upload_id=? AND candidate.upload_id=u.upload_id)'
       : '';
-    return this.store.db
-      .query<{ upload_id: string }, (number | string)[]>(
-        `SELECT upload_id FROM uploads u WHERE state='partial' AND expires_at>? AND upload_id<>? ${affected} AND NOT EXISTS(SELECT 1 FROM pending_pins p LEFT JOIN objects o ON o.hash=p.hash WHERE p.upload_id=u.upload_id AND o.hash IS NULL) ORDER BY created_at LIMIT 1`,
-      )
-      .get(this.clock(), except, ...(affectedUpload ? [affectedUpload] : []))?.upload_id;
+    return (
+      await this.store.db
+        .query<{ upload_id: string }, (number | string)[]>(
+          `SELECT upload_id FROM uploads u WHERE state='partial' AND expires_at>? AND upload_id<>? ${affected} AND NOT EXISTS(SELECT 1 FROM pending_pins p LEFT JOIN objects o ON o.hash=p.hash WHERE p.upload_id=u.upload_id AND o.hash IS NULL) ORDER BY created_at LIMIT 1`,
+        )
+        .get(this.clock(), except, ...(affectedUpload ? [affectedUpload] : []))
+    )?.upload_id;
   }
   private async finalize(id: string, completedBy: string) {
-    const upload = this.get(id);
+    const upload = await this.get(id);
     if (!upload || upload.state !== 'partial' || upload.expires_at <= this.clock()) return;
-    const missing = this.store.db
+    const missing = await this.store.db
       .query(
         'SELECT 1 FROM pending_pins p LEFT JOIN objects o ON p.hash=o.hash WHERE p.upload_id=? AND o.hash IS NULL LIMIT 1',
       )
@@ -466,10 +481,13 @@ export class Transport {
       const manifest = JSON.parse(upload.manifest!) as Manifest;
       const chunks = new Map<string, Chunk>();
       const decoded = new Map<string, Buffer>();
-      for (const ref of manifestRefs(manifest.recipe, manifest.priority)) {
-        const chunk = this.store.db
-          .query<Chunk, [string]>('SELECT * FROM objects WHERE hash=?')
-          .get(ref.hash);
+      const refs = manifestRefs(manifest.recipe, manifest.priority);
+      const found = await loadObjects(
+        this.store.db,
+        refs.map((r) => r.hash),
+      );
+      for (const ref of refs) {
+        const chunk = found.get(ref.hash);
         if (!chunk) return;
         if (chunk.length !== ref.length || chunk.codec !== 'zstd-v1')
           fail(500, 'object_integrity_error');
@@ -511,24 +529,25 @@ export class Transport {
         now: this.clock,
       });
     } catch (error) {
-      if (error instanceof LedgerError && [400, 500].includes(error.status))
-        this.transaction(() => {
-          this.store.db
+      const reason = terminalFailure(error);
+      if (reason)
+        await this.transaction(async () => {
+          await this.store.db
             .query(
-              "UPDATE uploads SET state='failed',reason='assembly_integrity_failed',manifest=NULL,updated_at=? WHERE upload_id=? AND state='partial'",
+              "UPDATE uploads SET state='failed',reason=?,manifest=NULL,updated_at=? WHERE upload_id=? AND state='partial'",
             )
-            .run(this.clock(), id);
-          this.releasePins(id);
+            .run(reason, this.clock(), id);
+          await this.releasePins(id);
         });
       throw error;
     }
   }
-  state(id: string) {
-    const upload = this.get(id);
+  async state(id: string) {
+    const upload = await this.get(id);
     if (!upload) return fail(404, 'upload_not_found');
     if (upload.state === 'expired' || upload.state === 'failed') return fail(410, 'upload_expired');
     if (upload.state === 'complete') {
-      if (!this.store.db.query('SELECT 1 FROM requests WHERE id=?').get(upload.record_id))
+      if (!(await this.store.db.query('SELECT 1 FROM requests WHERE id=?').get(upload.record_id)))
         fail(410, 'upload_record_evicted');
       return {
         wire_version: WIRE_VERSION,
@@ -542,7 +561,7 @@ export class Transport {
         envelope_hash: upload.envelope_hash,
       };
     }
-    const missing = this.store.db
+    const missing = await this.store.db
       .query<{ idx: number; length: number }, [string]>(
         'SELECT p.idx,p.length FROM pending_pins p LEFT JOIN objects o ON p.hash=o.hash WHERE p.upload_id=? AND o.hash IS NULL ORDER BY p.priority DESC,p.idx',
       )
@@ -558,70 +577,73 @@ export class Transport {
       expires_at: upload.expires_at,
     };
   }
-  list(): { uploads: Record<string, unknown>[] } {
+  async list(partialOnly = false): Promise<{ uploads: Record<string, unknown>[] }> {
     return {
-      uploads: this.store.db
-        .query(
-          `SELECT u.upload_id,u.state,u.reason,u.created_at,u.expires_at,u.completed_at,u.completed_by_upload_id,u.record_id,u.envelope_bytes,u.hint,count(p.hash) object_count,coalesce(sum(CASE WHEN o.hash IS NOT NULL THEN p.length ELSE 0 END),0) received_object_bytes,coalesce(sum(CASE WHEN p.hash IS NOT NULL AND o.hash IS NULL THEN 1 ELSE 0 END),0) missing_count,coalesce(sum(CASE WHEN o.hash IS NULL THEN p.length ELSE 0 END),0) missing_bytes FROM uploads u LEFT JOIN pending_pins p ON p.upload_id=u.upload_id LEFT JOIN objects o ON o.hash=p.hash GROUP BY u.upload_id ORDER BY u.created_at DESC LIMIT 116`,
-        )
-        .all()
-        .map((value) => {
-          const row = value as Record<string, unknown>;
-          return {
-            ...row,
-            hint: JSON.parse(String(row.hint)),
-            hint_verified: false,
-            transport: `assembled-wire-v${WIRE_VERSION}`,
-          };
-        }),
+      uploads: (
+        await this.store.db
+          .query(
+            `SELECT u.upload_id,u.state,u.reason,u.created_at,u.expires_at,u.completed_at,u.completed_by_upload_id,u.record_id,u.envelope_bytes,u.hint,count(p.hash) object_count,coalesce(sum(CASE WHEN o.hash IS NOT NULL THEN p.length ELSE 0 END),0) received_object_bytes,coalesce(sum(CASE WHEN p.hash IS NOT NULL AND o.hash IS NULL THEN 1 ELSE 0 END),0) missing_count,coalesce(sum(CASE WHEN o.hash IS NULL THEN p.length ELSE 0 END),0) missing_bytes FROM uploads u LEFT JOIN pending_pins p ON p.upload_id=u.upload_id LEFT JOIN objects o ON o.hash=p.hash
+            ${partialOnly ? "WHERE u.state='partial'" : ''}
+            GROUP BY u.upload_id ORDER BY u.created_at DESC LIMIT 116`,
+          )
+          .all()
+      ).map((value) => {
+        const row = value as Record<string, unknown>;
+        return {
+          ...row,
+          hint: JSON.parse(String(row.hint)),
+          hint_verified: false,
+          transport: `assembled-wire-v${WIRE_VERSION}`,
+        };
+      }),
     };
   }
-  private releasePins(id: string) {
-    this.store.db
+  private async releasePins(id: string) {
+    await this.store.db
       .query(
         'DELETE FROM objects WHERE hash IN(SELECT hash FROM pending_pins WHERE upload_id=?) AND refcount=0 AND NOT EXISTS(SELECT 1 FROM pending_pins p WHERE p.hash=objects.hash AND p.upload_id<>?)',
       )
       .run(id, id);
-    this.store.db.query('DELETE FROM pending_pins WHERE upload_id=?').run(id);
+    await this.store.db.query('DELETE FROM pending_pins WHERE upload_id=?').run(id);
   }
-  private sweepOrphans() {
-    this.store.db
+  private async sweepOrphans() {
+    await this.store.db
       .query(
         'DELETE FROM objects WHERE refcount=0 AND NOT EXISTS(SELECT 1 FROM pending_pins p WHERE p.hash=objects.hash)',
       )
       .run();
   }
-  private trimTerminal() {
-    this.store.db
+  private async trimTerminal() {
+    await this.store.db
       .query(
         "DELETE FROM uploads WHERE state<>'partial' AND (updated_at<? OR upload_id NOT IN(SELECT upload_id FROM uploads WHERE state<>'partial' ORDER BY updated_at DESC LIMIT 100))",
       )
       .run(this.clock() - 86400000);
   }
   private async expire(sweepOrphans = false) {
-    this.transaction(() => {
+    await this.store.db.transaction(async () => {
       const now = this.clock();
-      const ids = this.store.db
+      const ids = await this.store.db
         .query<{ upload_id: string }, [number]>(
           "SELECT upload_id FROM uploads WHERE state='partial' AND expires_at<=? LIMIT 16",
         )
         .all(now);
       for (const row of ids) {
-        this.store.db
+        await this.store.db
           .query(
             "UPDATE uploads SET state='expired',reason='ttl_expired',manifest=NULL,updated_at=? WHERE upload_id=?",
           )
           .run(now, row.upload_id);
-        this.releasePins(row.upload_id);
+        await this.releasePins(row.upload_id);
       }
-      if (sweepOrphans) this.sweepOrphans();
-      this.trimTerminal();
-    });
+      if (sweepOrphans) await this.sweepOrphans();
+      await this.trimTerminal();
+    }, 'upload_maintenance');
   }
   async maintain() {
     const operation = this.queue.then(async () => {
       await this.expire(true);
-      const id = this.ready();
+      const id = await this.ready();
       if (id) await this.finalize(id, id);
     });
     this.queue = operation.catch(() => undefined);

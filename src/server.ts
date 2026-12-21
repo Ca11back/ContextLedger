@@ -1,17 +1,25 @@
 import { createStartHandler, defaultStreamHandler } from '@tanstack/react-start/server';
 import { privateHeaders, requireAdmin } from './server/auth';
 import { failure } from './server/errors';
-import { ledger, startMaintenance } from './server/runtime';
+import { healthResponse } from './server/health';
+import { ingestHttp } from './server/http';
+import { ledger, shutdown, startMaintenance, transport } from './server/runtime';
 
 const start = createStartHandler(defaultStreamHandler);
 export default {
-  initialize: startMaintenance,
+  shutdown,
+  async initialize() {
+    await ledger().db.ready();
+    startMaintenance();
+  },
   async fetch(request: Request) {
     const started = performance.now();
     const path = new URL(request.url).pathname;
     try {
-      // Defense in depth for pages and any future direct server functions. API handlers also authorize individually.
-      if (path !== '/api/ingest' && path !== '/healthz') requireAdmin(request, ledger().config);
+      if (path === '/healthz' && request.method === 'GET') return privateHeaders(healthResponse());
+      if (path === '/api/ingest' && request.method === 'POST')
+        return ingestHttp(request, ledger(), transport());
+      requireAdmin(request, ledger().config);
       startMaintenance();
       return privateHeaders(await start(request));
     } catch (error) {

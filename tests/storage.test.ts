@@ -1,22 +1,15 @@
-import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, spyOn, test } from 'bun:test';
 import { hash, prepare } from '../src/server/codec';
 import type { Config } from '../src/server/config';
 import { loadConfig } from '../src/server/config';
 import { adminHttp, ingestHttp } from '../src/server/http';
-import { Ledger } from '../src/server/storage';
 import { Transport } from '../src/server/transport';
+import { Ledger } from './support/postgres';
 import { literalManifest, objectBody, transfer } from './transfer-helpers';
 
-const temporary: string[] = [],
-  stores: Ledger[] = [];
 export function config(overrides: Partial<Config> = {}): Config {
-  const directory = mkdtempSync(join(tmpdir(), 'ledger-test-'));
-  temporary.push(directory);
   return {
-    database: join(directory, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 8 * 1024 * 1024,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 1024 * 1024,
@@ -30,7 +23,6 @@ export function config(overrides: Partial<Config> = {}): Config {
 }
 function store(overrides: Partial<Config> = {}) {
   const result = new Ledger(config(overrides));
-  stores.push(result);
   return result;
 }
 export function envelope(
@@ -59,10 +51,6 @@ export function envelope(
   };
 }
 const encoded = (value: unknown) => Buffer.from(JSON.stringify(value));
-afterEach(() => {
-  for (const s of stores.splice(0)) s.close();
-  for (const p of temporary.splice(0)) rmSync(p, { recursive: true, force: true });
-});
 test('configuration requires explicit quota and distinct credentials', () => {
   expect(() => loadConfig({})).toThrow();
   expect(() =>
@@ -82,50 +70,44 @@ test('ingest preserves protocol bytes, unknown fields, duplicate members, spelli
     '"unknown":1e+03, "unknown":-0, "escaped":"\\u4e2d",\n"messages":',
   );
   const result = await s.ingest(Buffer.from(json));
-  expect(Buffer.from(s.restore(result.id)).toString()).toBe(json);
-  expect(s.detail(result.id).meta.storage_mode).toBe('item_cas');
-  expect(s.integrity()).toEqual({ checked: 1, mismatches: 0, rebuilt: false });
-  const shared = s.db
+  expect(Buffer.from(await s.restore(result.id)).toString()).toBe(json);
+  expect((await s.detail(result.id)).meta.storage_mode).toBe('item_cas');
+  expect(await s.integrity()).toEqual({ checked: 1, mismatches: 0, rebuilt: false });
+  const shared = await s.db
     .query<{ refcount: number }, []>('SELECT refcount FROM objects WHERE length>10')
     .all();
   expect(shared.every((row) => row.refcount === 1)).toBe(true);
   const retry = await s.ingest(Buffer.from(json));
   expect(retry.duplicate).toBe(true);
-  expect(s.metrics().records).toBe(1);
+  expect((await s.metrics()).records).toBe(1);
   await expect(s.ingest(Buffer.from(json.replace('1e+03', '1e+04')))).rejects.toThrow(
     'upload_id_conflict',
   );
-  expect(s.integrity().mismatches).toBe(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('whole fallback and forced representation both restore exactly', async () => {
   const s = store(),
     body = encoded(envelope({ request: { body: { arbitrary: { future: null } } } }));
   const result = await s.ingest(body);
-  expect(s.detail(result.id).meta.storage_mode).toBe('whole_zstd');
-  expect(s.restore(result.id)).toEqual(body);
+  expect((await s.detail(result.id)).meta.storage_mode).toBe('whole_zstd');
+  expect(await s.restore(result.id)).toEqual(body);
   const cas = encoded(envelope());
   const forced = await s.ingest(cas, { forceWhole: true });
-  expect(s.detail(forced.id).meta.storage_mode).toBe('whole_zstd');
-  expect(s.restore(forced.id)).toEqual(cas);
+  expect((await s.detail(forced.id)).meta.storage_mode).toBe('whole_zstd');
+  expect(await s.restore(forced.id)).toEqual(cas);
   expect((await prepare(Buffer.from('{bad'))).mode).toBe('whole_zstd');
 });
-test('distinct-root references survive age GC, restart and backup restore', async () => {
+test('distinct-root references survive age GC, restart and connection reopen', async () => {
   const s = store({ maxAgeDays: 1 });
   const old = await s.ingest(encoded(envelope()), { receivedAt: Date.now() - 3 * 86400000 });
   const fresh = await s.ingest(encoded(envelope()));
   await s.maintain();
-  expect(() => s.restore(old.id)).toThrow('record_not_found');
-  expect(s.restore(fresh.id).length).toBeGreaterThan(0);
-  expect(s.integrity().mismatches).toBe(0);
-  const backup = join(dirname(s.config.database), 'backup.sqlite');
-  s.backup(backup);
-  const restored = new Ledger({ ...s.config, database: backup });
-  stores.push(restored);
-  expect(restored.restore(fresh.id)).toEqual(s.restore(fresh.id));
-  expect(restored.integrity().mismatches).toBe(0);
+  await expect(async () => await s.restore(old.id)).toThrow('record_not_found');
+  expect((await s.restore(fresh.id)).length).toBeGreaterThan(0);
+  expect((await s.integrity()).mismatches).toBe(0);
+  const restored = new Ledger(s.config);
+  expect((await restored.integrity()).mismatches).toBe(0);
 });
-
-import { dirname } from 'node:path';
 
 test('rebuilding keeps verified prewarm evidence, upload receipts and pending pins', async () => {
   const s = store();
@@ -171,51 +153,61 @@ test('rebuilding keeps verified prewarm evidence, upload receipts and pending pi
   const retainedReceipt = await complete(retained);
   const pendingReceipt = await receiver.receive(Buffer.from(pending.manifestBody));
   expect(pendingReceipt.state).toBe('partial');
-  const refcount = (ledger: Ledger, item: object) =>
-    ledger.db
-      .query<{ refcount: number }, [string]>('SELECT refcount FROM objects WHERE hash=?')
-      .get(hash(JSON.stringify(item)))?.refcount;
-  expect(refcount(s, shared)).toBe(2);
-  expect(refcount(s, exclusive)).toBe(1);
-  expect(refcount(s, pinned)).toBe(1);
-  s.rebuildConversations();
+  const refcount = async (ledger: Ledger, item: object) =>
+    (
+      await ledger.db
+        .query<{ refcount: number }, [string]>(
+          "SELECT refcount FROM objects WHERE encode(hash,'hex')=?",
+        )
+        .get(hash(JSON.stringify(item)))
+    )?.refcount;
+  expect(await refcount(s, shared)).toBe(2);
+  expect(await refcount(s, exclusive)).toBe(1);
+  expect(await refcount(s, pinned)).toBe(1);
+  await s.rebuildConversations();
   expect(
-    s.db
+    await s.db
       .query('SELECT request_kind,conversation_id FROM requests WHERE id=?')
       .get(warmReceipt.record_id!),
   ).toEqual({ request_kind: 'prewarm', conversation_id: null });
-  expect(s.restore(warmReceipt.record_id!)).toEqual(Buffer.from(warmup.serialized));
-  expect(receiver.state(warmReceipt.upload_id)).toEqual(warmReceipt);
+  expect(await s.restore(warmReceipt.record_id!)).toEqual(Buffer.from(warmup.serialized));
+  expect(await receiver.state(warmReceipt.upload_id)).toEqual(warmReceipt);
   expect(await receiver.receive(Buffer.from(retained.manifestBody))).toEqual(retainedReceipt);
-  expect(receiver.state(pendingReceipt.upload_id)).toEqual(pendingReceipt);
-  expect(s.restore(retainedReceipt.record_id!)).toEqual(Buffer.from(retained.serialized));
-  expect(refcount(s, shared)).toBe(2);
-  expect(refcount(s, exclusive)).toBe(1);
-  expect(refcount(s, pinned)).toBe(1);
-  expect(s.integrity()).toEqual({ checked: 2, mismatches: 0, rebuilt: false });
+  expect(await receiver.state(pendingReceipt.upload_id)).toEqual(pendingReceipt);
+  expect(await s.restore(retainedReceipt.record_id!)).toEqual(Buffer.from(retained.serialized));
+  expect(await refcount(s, shared)).toBe(2);
+  expect(await refcount(s, exclusive)).toBe(1);
+  expect(await refcount(s, pinned)).toBe(1);
+  expect(await s.integrity()).toEqual({ checked: 2, mismatches: 0, rebuilt: false });
 });
 
 test('corrupt/missing object fails loudly and transaction refcounts roll back', async () => {
   const s = store();
   const result = await s.ingest(encoded(envelope()));
-  const item = s.db.query<{ hash: string }, []>('SELECT hash FROM objects LIMIT 1').get()!;
-  s.db.query('UPDATE objects SET compressed=? WHERE hash=?').run(Buffer.from('broken'), item.hash);
-  expect(() => s.restore(result.id)).toThrow();
+  const item = (await s.db
+    .query<{ hash: string }, []>("SELECT encode(hash,'hex') hash FROM objects LIMIT 1")
+    .get())!;
+  await s.db
+    .query("UPDATE objects SET compressed=? WHERE encode(hash,'hex')=?")
+    .run(Buffer.from('broken'), item.hash);
+  await expect(async () => await s.restore(result.id)).toThrow();
   await expect(s.ingest(encoded(envelope()))).rejects.toThrow();
-  expect(s.metrics().records).toBe(1);
+  expect((await s.metrics()).records).toBe(1);
 });
 test('ambiguous corrupt manifest cannot mutate root reference counts during retention', async () => {
   const s = store({ maxAgeDays: 1 });
   const old = await s.ingest(encoded(envelope()), { receivedAt: Date.now() - 3 * 86400000 });
-  const ref = s.db.query<{ hash: string }, []>('SELECT hash FROM objects LIMIT 1').get()!.hash;
-  s.db
-    .query('UPDATE requests SET payload=? WHERE id=?')
+  const ref = (await s.db
+    .query<{ hash: string }, []>("SELECT encode(hash,'hex') hash FROM objects LIMIT 1")
+    .get())!.hash;
+  await s.db
+    .query('UPDATE request_payloads SET payload=? WHERE request_id=?')
     .run(Bun.zstdCompressSync(JSON.stringify([{ literal: 'changed', hash: ref }])), old.id);
-  const before = s.db.query('SELECT hash,refcount FROM objects ORDER BY hash').all();
-  expect(() => s.restore(old.id)).toThrow('manifest_integrity_error');
+  const before = await s.db.query('SELECT hash,refcount FROM objects ORDER BY hash').all();
+  await expect(async () => await s.restore(old.id)).toThrow('manifest_integrity_error');
   await expect(s.maintain()).rejects.toThrow('manifest_integrity_error');
-  expect(s.metrics().records).toBe(1);
-  expect(s.db.query('SELECT hash,refcount FROM objects ORDER BY hash').all()).toEqual(before);
+  expect((await s.metrics()).records).toBe(1);
+  expect(await s.db.query('SELECT hash,refcount FROM objects ORDER BY hash').all()).toEqual(before);
 });
 test('space rotation is bounded, retains shared history and validates refcounts', async () => {
   const s = store({ maxStorageBytes: 1024 * 1024, reserveBytes: 128 * 1024 });
@@ -238,38 +230,42 @@ test('space rotation is bounded, retains shared history and validates refcounts'
     };
     await s.ingest(encoded(envelope(report)));
   }
-  const m = s.metrics();
+  const m = await s.metrics();
   expect(m.allocated).toBeLessThanOrEqual(s.config.maxStorageBytes);
   expect(m.records).toBeGreaterThan(0);
   expect(m.records).toBeLessThan(320);
-  expect(s.integrity().mismatches).toBe(0);
-  for (const row of s.list(new URLSearchParams()).rows)
-    expect(hash(s.restore(row.id))).toBe(row.body_hash);
+  expect((await s.integrity()).mismatches).toBe(0);
+  for (const row of (await s.list(new URLSearchParams())).rows)
+    expect(hash(await s.restore(row.id))).toBe(row.body_hash);
 });
 test('storage summary reports quota and request count without scanning stored objects', async () => {
   const s = store();
   await s.ingest(encoded(envelope()));
-  const { allocated, records, max, pressure, logical, objects } = s.metrics();
+  const { allocated, records, max, pressure, logical, objects } = await s.metrics();
   expect(logical).toBeGreaterThan(0);
   expect(objects).toBeGreaterThan(0);
   expect(records).toBe(1);
   const queries = spyOn(s.db, 'query');
   try {
-    expect(s.storageSummary()).toEqual({ allocated, records, max, pressure });
+    expect(await s.storageSummary()).toEqual({ allocated, records, max, pressure });
     expect(queries.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/\b(objects|sum)\b/i);
   } finally {
     queries.mockRestore();
   }
 });
 test('large inadmissible write does not erase old history', async () => {
-  const s = store({ maxStorageBytes: 1024 * 1024, reserveBytes: 128 * 1024 });
+  const s = store({
+    maxBodyBytes: 2000000,
+    maxStorageBytes: 1024 * 1024,
+    reserveBytes: 128 * 1024,
+  });
   const first = await s.ingest(encoded(envelope()));
   // Use independently random blocks to avoid accidental compression savings.
   const random = encoded(
     envelope({
       request: {
         body: {
-          random: Array.from({ length: 8 }, () =>
+          random: Array.from({ length: 18 }, () =>
             Buffer.from(crypto.getRandomValues(new Uint8Array(65536))).toString('base64'),
           ),
         },
@@ -277,7 +273,7 @@ test('large inadmissible write does not erase old history', async () => {
     }),
   );
   await expect(s.ingest(random)).rejects.toThrow('record_exceeds_storage_budget');
-  expect(s.restore(first.id).length).toBeGreaterThan(0);
+  expect((await s.restore(first.id)).length).toBeGreaterThan(0);
 });
 test('shared large history is admitted using only incremental object cost', async () => {
   const s = store({ maxStorageBytes: 1024 * 1024, reserveBytes: 128 * 1024 });
@@ -287,62 +283,13 @@ test('shared large history is admitted using only incremental object cost', asyn
   }));
   for (const message of messages)
     await s.ingest(encoded(envelope({ request: { body: { messages: [message] } } })));
-  const count = s.metrics().objects;
+  const count = (await s.metrics()).objects;
   const body = encoded(envelope({ request: { body: { messages } } }));
   const result = await s.ingest(body);
-  expect(s.restore(result.id)).toEqual(body);
-  expect(s.metrics().objects).toBe(count);
-  expect(s.metrics().allocated).toBeLessThanOrEqual(s.config.maxStorageBytes);
-  expect(s.integrity().mismatches).toBe(0);
-});
-test('blocked small WAL stops retention before deleting roots', async () => {
-  const s = store({ maxStorageBytes: 4 * 1024 * 1024, reserveBytes: 256 * 1024 });
-  await s.ingest(encoded(envelope()));
-  await s.ingest(encoded(envelope()));
-  await s.maintain();
-  s.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  const reader = new Database(s.config.database, { readonly: true });
-  reader.exec('BEGIN');
-  reader.query('SELECT count(*) FROM requests').get();
-  try {
-    s.db.exec('UPDATE maintenance_lease SET epoch=epoch+1');
-    expect(s.metrics().wal).toBeGreaterThan(0);
-    expect(s.metrics().wal).toBeLessThan(s.config.reserveBytes);
-    const count = s.metrics().records;
-    await s.maintain(s.config.maxStorageBytes);
-    expect(s.metrics().records).toBe(count);
-    expect(s.metrics().pressure).toBe('wal_checkpoint_blocked');
-  } finally {
-    reader.exec('ROLLBACK');
-    reader.close();
-  }
-});
-test('shared scattered roots stop after three batches with no reclaimed pages', async () => {
-  const s = store({ maxStorageBytes: 4 * 1024 * 1024, reserveBytes: 128 * 1024 });
-  const report = {
-    request: {
-      body: {
-        messages: [
-          {
-            role: 'user',
-            content: Buffer.from(crypto.getRandomValues(new Uint8Array(16384))).toString('base64'),
-          },
-        ],
-      },
-    },
-  };
-  const now = Date.now();
-  for (let i = 0; i < 256; i++)
-    await s.ingest(encoded(envelope(report)), {
-      receivedAt: now - (i % 4 === 0 ? 3 * 86400000 : 0),
-    });
-  const before = s.metrics();
-  await s.maintain(s.config.maxStorageBytes);
-  const after = s.metrics();
-  expect(after.pressure).toBe('maintenance_no_progress');
-  expect(before.records - after.records).toBeLessThan(64);
-  expect(after.records).toBeGreaterThan(0);
-  expect(s.integrity().mismatches).toBe(0);
+  expect(await s.restore(result.id)).toEqual(body);
+  expect((await s.metrics()).objects).toBe(count);
+  expect((await s.metrics()).allocated).toBeLessThanOrEqual(s.config.maxStorageBytes);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('shared object verification runs outside the ingestion write transaction', async () => {
   const s = store();
@@ -376,24 +323,31 @@ test('all HTTP data boundaries authenticate, cap streaming body and separate tok
   ).toBe(401);
   expect((await ingestHttp(request('Bearer ' + s.config.ingestToken), s)).status).toBe(200);
   expect(
-    adminHttp(new Request('http://local/api/records'), s, 'requests', () =>
-      s.list(new URLSearchParams()),
+    (
+      await adminHttp(
+        new Request('http://local/api/records'),
+        s,
+        'requests',
+        async () => await s.list(new URLSearchParams()),
+      )
     ).status,
   ).toBe(401);
   expect(
-    adminHttp(
-      new Request('http://local/api/records', {
-        headers: { Authorization: 'Bearer ' + s.config.ingestToken },
-      }),
-      s,
-      'request',
-      () => s.detail(1),
+    (
+      await adminHttp(
+        new Request('http://local/api/records', {
+          headers: { Authorization: 'Bearer ' + s.config.ingestToken },
+        }),
+        s,
+        'request',
+        async () => await s.detail(1),
+      )
     ).status,
   ).toBe(401);
   const auth = new Request('http://local/api/records', {
     headers: { Authorization: 'Basic ' + btoa('admin:' + s.config.adminPassword) },
   });
-  expect(adminHttp(auth, s, 'request', () => s.detail(1)).status).toBe(200);
+  expect((await adminHttp(auth, s, 'request', async () => await s.detail(1))).status).toBe(200);
   expect(
     (
       await ingestHttp(
@@ -406,9 +360,9 @@ test('all HTTP data boundaries authenticate, cap streaming body and separate tok
 test('filters and cursor pages return metadata without decompressing bodies', async () => {
   const s = store();
   for (let i = 0; i < 4; i++) await s.ingest(encoded(envelope()));
-  const first = s.list(new URLSearchParams('model=synthetic-model&limit=2'));
+  const first = await s.list(new URLSearchParams('model=synthetic-model&limit=2'));
   expect(first.rows.length).toBe(2);
-  const second = s.list(new URLSearchParams('cursor=' + first.cursor));
+  const second = await s.list(new URLSearchParams('cursor=' + first.cursor));
   expect(second.rows.length).toBe(2);
   expect(first.rows[1]!.id).toBeGreaterThan(second.rows[0]!.id);
 });
@@ -416,76 +370,14 @@ test('filters and cursor pages return metadata without decompressing bodies', as
 test('offline integrity rebuild repairs derived zero counts after verifying evidence', async () => {
   const s = store();
   const result = await s.ingest(encoded(envelope()));
-  s.db.exec('UPDATE objects SET refcount=0');
-  expect(() => s.restore(result.id)).toThrow('missing_object');
-  expect(s.integrity().mismatches).toBeGreaterThan(0);
-  expect(s.integrity(true).rebuilt).toBe(true);
-  expect(s.restore(result.id).length).toBeGreaterThan(0);
-  expect(s.integrity().mismatches).toBe(0);
-});
-test('maintenance respects another owner lease then recovers after expiry', async () => {
-  const s = store({ maxAgeDays: 1 });
-  const result = await s.ingest(encoded(envelope()), { receivedAt: Date.now() - 3 * 86400000 });
-  s.db
-    .query('INSERT INTO maintenance_lease VALUES(1,?,1,?)')
-    .run('other-process', Date.now() + 60_000);
-  await s.maintain();
-  expect(s.restore(result.id).length).toBeGreaterThan(0);
-  s.db.exec('UPDATE maintenance_lease SET expires=0');
-  await s.maintain();
-  expect(() => s.restore(result.id)).toThrow('record_not_found');
+  await s.db.exec('UPDATE objects SET refcount=0');
+  await expect(async () => await s.restore(result.id)).toThrow('missing_object');
+  expect((await s.integrity()).mismatches).toBeGreaterThan(0);
+  expect((await s.integrity(true)).rebuilt).toBe(true);
+  expect((await s.restore(result.id)).length).toBeGreaterThan(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 
-import { Database } from 'bun:sqlite';
-
-test('pinned WAL stops admission and maintenance without erasing shared roots', async () => {
-  const s = store({ maxStorageBytes: 4 * 1024 * 1024, reserveBytes: 64 * 1024 });
-  const first = await s.ingest(encoded(envelope()));
-  const reader = new Database(s.config.database, { readonly: true });
-  reader.exec('BEGIN');
-  reader.query('SELECT count(*) FROM requests').get();
-  let refused = false;
-  try {
-    for (let i = 0; i < 20; i++) {
-      try {
-        await s.ingest(
-          encoded(
-            envelope({
-              request: {
-                body: {
-                  messages: [
-                    {
-                      role: 'user',
-                      content: Buffer.from(crypto.getRandomValues(new Uint8Array(8192))).toString(
-                        'base64',
-                      ),
-                    },
-                  ],
-                },
-              },
-            }),
-          ),
-        );
-      } catch (error) {
-        expect((error as Error).message).toBe('storage_pressure');
-        refused = true;
-        break;
-      }
-    }
-    expect(refused).toBe(true);
-    const count = s.metrics().records;
-    await s.maintain();
-    expect(s.metrics().records).toBe(count);
-    expect(s.restore(first.id).length).toBeGreaterThan(0);
-    expect(s.metrics().pressure).toBe('wal_checkpoint_blocked');
-  } finally {
-    reader.exec('ROLLBACK');
-    reader.close();
-  }
-  await s.maintain();
-  expect(s.metrics().pressure).toBe(null);
-  expect(s.integrity().mismatches).toBe(0);
-});
 test('GC during async preparation cannot leave dangling CAS references', async () => {
   const s = store({ maxAgeDays: 1 });
   const report = {
@@ -502,8 +394,8 @@ test('GC during async preparation cannot leave dangling CAS references', async (
   const fresh = s.ingest(encoded(envelope(report)));
   await s.maintain();
   const result = await fresh;
-  expect(s.restore(result.id).length).toBeGreaterThan(0);
-  expect(s.integrity().mismatches).toBe(0);
+  expect((await s.restore(result.id)).length).toBeGreaterThan(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('unbounded metadata cannot bypass quota while received fields remain intact', async () => {
   const s = store();
@@ -517,20 +409,20 @@ test('unbounded metadata cannot bypass quota while received fields remain intact
   };
   const body = encoded(envelope(report));
   const result = await s.ingest(body);
-  const detail = s.detail(result.id);
+  const detail = await s.detail(result.id);
   expect(detail.meta.host_request_id.length).toBe(512);
   expect(detail.meta.user_label.length).toBe(256);
   expect(detail.meta).not.toHaveProperty('usage_json');
   expect(
-    s.db.query('SELECT input_tokens,charge_usd FROM requests WHERE id=?').get(result.id),
+    await s.db.query('SELECT input_tokens,charge_usd FROM requests WHERE id=?').get(result.id),
   ).toEqual({ input_tokens: 5, charge_usd: 0.01 });
   expect(detail.received_json).toBe(body.toString());
 });
 
 test('rebuild projects billing from archived usage while retaining invalid, zero and missing values', async () => {
   const s = store();
-  const projections = () =>
-    s.db
+  const projections = async () =>
+    await s.db
       .query(
         'SELECT input_tokens,cache_read_tokens,cache_write_tokens,charge_quota,charge_usd FROM requests ORDER BY id',
       )
@@ -550,9 +442,9 @@ test('rebuild projects billing from archived usage while retaining invalid, zero
     };
     const bytes = encoded(record);
     const result = await s.ingest(bytes);
-    expect(s.restore(result.id)).toEqual(bytes);
+    expect(await s.restore(result.id)).toEqual(bytes);
   }
-  const projected = projections();
+  const projected = await projections();
   expect(projected).toEqual([
     {
       input_tokens: 0,
@@ -584,15 +476,15 @@ test('rebuild projects billing from archived usage while retaining invalid, zero
     },
   ]);
   expect(
-    s.db
+    await s.db
       .query(
-        "SELECT name FROM pragma_table_xinfo('requests') WHERE name IN ('usage_json','cost_json')",
+        "SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='requests' AND column_name IN ('usage_json','cost_json')",
       )
       .all(),
   ).toEqual([]);
-  s.db.exec('UPDATE requests SET cache_write_tokens=-1,charge_quota=-1,charge_usd=-1');
-  s.rebuildConversations();
-  expect(projections()).toEqual(projected);
+  await s.db.exec('UPDATE requests SET cache_write_tokens=-1,charge_quota=-1,charge_usd=-1');
+  await s.rebuildConversations();
+  expect(await projections()).toEqual(projected);
 });
 
 test('audit timestamps accept every protocol and retention still uses receipt timestamps', async () => {
@@ -604,7 +496,7 @@ test('audit timestamps accept every protocol and retention still uses receipt ti
       encoded({ ...envelope({ startedAt: old }), context: { format } }),
       { receivedAt: recent },
     );
-    expect(s.detail(retained.id).meta).toMatchObject({
+    expect((await s.detail(retained.id)).meta).toMatchObject({
       audit_at: old,
       report_started_at: old,
       received_at: recent,
@@ -612,11 +504,124 @@ test('audit timestamps accept every protocol and retention still uses receipt ti
     const fallback = await s.ingest(
       encoded({ ...envelope({ startedAt: 'invalid' }), context: { format } }),
     );
-    expect(s.detail(fallback.id).meta.audit_at).toBe(s.detail(fallback.id).meta.received_at);
-    expect(s.detail(fallback.id).meta.report_started_at).toBeNull();
+    expect((await s.detail(fallback.id)).meta.audit_at).toBe(
+      (await s.detail(fallback.id)).meta.received_at,
+    );
+    expect((await s.detail(fallback.id)).meta.report_started_at).toBeNull();
   }
   const expired = await s.ingest(encoded(envelope({ startedAt: recent })), { receivedAt: old });
   await s.maintain();
-  expect(() => s.restore(expired.id)).toThrow('record_not_found');
-  expect(s.storageSummary().records).toBe(8);
+  await expect(async () => await s.restore(expired.id)).toThrow('record_not_found');
+  expect((await s.storageSummary()).records).toBe(8);
+});
+
+test('a restore keeps a consistent snapshot when another writer evicts the root between reads', async () => {
+  const s = store({ maxAgeDays: 1 });
+  const other = new Ledger(s.config);
+  const bytes = encoded(envelope());
+  const { id } = await s.ingest(bytes, { receivedAt: 1 });
+  expect((await s.metrics()).objects).toBeGreaterThan(0);
+  const execute = s.db.execute.bind(s.db);
+  let removed = false;
+  const spy = spyOn(s.db, 'execute').mockImplementation(async (sql, args) => {
+    const rows = await execute(sql, args);
+    if (!removed && sql.includes('JOIN request_payloads')) {
+      removed = true;
+      await other.maintain();
+      expect((await other.metrics()).records).toBe(0);
+    }
+    return rows;
+  });
+  try {
+    expect(await s.restore(id)).toEqual(bytes);
+    expect(removed).toBe(true);
+    await expect(s.restore(id)).rejects.toMatchObject({ status: 404 });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test('a failure after eviction rolls back quota eviction and shared object claims', async () => {
+  const s = store();
+  const bytes = encoded(envelope());
+  const first = await s.ingest(bytes);
+  s.config.maxStorageBytes = (await s.metrics()).allocated + 500;
+  const before = await s.metrics();
+  const cleanup = spyOn(s.conversations, 'cleanupThreads').mockImplementation(async () => {
+    expect(await s.db.query('SELECT id FROM requests WHERE id=?').get(first.id)).toBeNull();
+    throw new Error('synthetic indexing failure');
+  });
+  try {
+    await expect(s.ingest(encoded(envelope()))).rejects.toThrow('synthetic indexing failure');
+  } finally {
+    cleanup.mockRestore();
+  }
+  expect(await s.metrics()).toEqual(before);
+  expect(await s.restore(first.id)).toEqual(bytes);
+  expect((await s.integrity()).mismatches).toBe(0);
+});
+
+test('storage details sample PG only on demand and cache across callers for ten minutes', async () => {
+  const s = store();
+  const spy = spyOn(s.db, 'execute');
+  const samples = () => spy.mock.calls.filter(([sql]) => sql.includes('pg_database_size')).length;
+  try {
+    await s.storageSummary();
+    expect(samples()).toBe(0);
+    const empty = await s.storageDetails();
+    expect(empty.databaseBytes).toBeGreaterThan(0);
+    expect(empty.oldest).toBeNull();
+    await s.ingest(encoded(envelope()), { receivedAt: 123 });
+    expect(await s.storageDetails()).toMatchObject({
+      oldest: 123,
+      databaseBytes: empty.databaseBytes,
+    });
+    expect(samples()).toBe(1);
+    const clock = spyOn(Date, 'now').mockReturnValue(Date.now() + 600001);
+    try {
+      await s.storageDetails();
+      expect(samples()).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test('rotation starts at 98%, yields between 64-row batches and stops at 95%', async () => {
+  const s = store();
+  await s.db.exec(`INSERT INTO requests(received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,
+ truncated,media,body_hash,body_length,storage_mode,archive_bytes)
+ SELECT i,'synthetic',i::text,'','','','','','ok',0,0,'x',1,'whole_zstd',1000 FROM generate_series(1,2500) i;
+ INSERT INTO request_payloads SELECT id,'x'::bytea FROM requests;`);
+  s.config.maxStorageBytes = 2_560_000;
+  await s.maintain();
+  expect((await s.metrics()).records).toBe(2500);
+  s.config.maxStorageBytes = 2_550_000;
+  const tx = spyOn(s.db, 'transaction');
+  try {
+    await Promise.all([s.maintain(), s.maintain()]);
+    expect(tx).toHaveBeenCalledTimes(2);
+    expect((await s.metrics()).records).toBe(2422);
+    expect(await s.db.query('SELECT min(id) AS id FROM requests').get()).toEqual({ id: 79 });
+  } finally {
+    tx.mockRestore();
+  }
+});
+test('a committed write wakes cleanup, and no single retained root is rotated away for crossing 95%', async () => {
+  const s = store();
+  const bytes = encoded(envelope());
+  await s.ingest(bytes);
+  const next = encoded(envelope());
+  await s.ingest(next);
+  const used = (await s.metrics()).allocated;
+  s.config.maxStorageBytes = Math.ceil(used * 1.01);
+  const last = await s.ingest(encoded(envelope()));
+  await s.maintain();
+  expect((await s.metrics()).records).toBe(1);
+  expect((await s.restore(last.id)).byteLength).toBeGreaterThan(0);
+  s.config.maxStorageBytes = (await s.metrics()).allocated;
+  await s.maintain();
+  expect((await s.metrics()).records).toBe(1);
 });

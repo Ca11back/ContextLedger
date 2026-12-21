@@ -1,6 +1,7 @@
 import { type QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRootRouteWithContext, HeadContent, Outlet, Scripts } from '@tanstack/react-router';
 import brandMark from '../assets/brand/contextledger-mark-128.png';
+import { ActivityReturnProvider } from '../components/ActivityReturn';
 import { SearchProvider } from '../components/BodySearch';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-600.css';
@@ -29,7 +30,9 @@ function Root() {
       <body>
         <QueryClientProvider client={queryClient}>
           <SearchProvider>
-            <Outlet />
+            <ActivityReturnProvider>
+              <Outlet />
+            </ActivityReturnProvider>
           </SearchProvider>
         </QueryClientProvider>
         <Scripts />

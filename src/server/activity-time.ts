@@ -34,7 +34,10 @@ function activityClock(zone: string | null) {
 
 export function activityBucket(clock: Intl.DateTimeFormat, auditAt: number) {
   const parts = Object.fromEntries(clock.formatToParts(auditAt).map((p) => [p.type, p.value]));
-  return { date: `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, hour: +parts.hour };
+  return {
+    date: `${parts.year!.padStart(4, '0')}-${parts.month}-${parts.day}`,
+    hour: +parts.hour!,
+  };
 }
 
 export function auditTimeSource(startedAt: number | null): AuditTimeSource {
@@ -45,7 +48,9 @@ export interface ActivityDb {
   audit_at: number;
   report_started_at: number | null;
   amount: number | null;
-  missing: number;
+  missing: number | boolean;
+  requests?: number;
+  fallback?: number;
 }
 
 export function activityMetric(params: URLSearchParams): ActivityMetric {
@@ -56,13 +61,13 @@ export function activityMetric(params: URLSearchParams): ActivityMetric {
 
 export function safeTokenSql(column: string) {
   return `CASE WHEN ${column} BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
-    AND ${column}=CAST(${column} AS INTEGER) THEN ${column} END`;
+    AND ${column}=trunc(${column}) THEN ${column} END`;
 }
 
-export function activityMetricColumns(metric: ActivityMetric, tokenEligible = '1') {
+export function activityMetricColumns(metric: ActivityMetric, tokenEligible = 'TRUE') {
   switch (metric) {
     case 'requests':
-      return 'NULL AS amount,0 AS missing';
+      return 'NULL::double precision AS amount,false AS missing';
     case 'tokens': {
       const input = safeTokenSql('r.input_total_tokens');
       const output = safeTokenSql('r.output_tokens');
@@ -72,7 +77,7 @@ export function activityMetricColumns(metric: ActivityMetric, tokenEligible = '1
     case 'usd':
     case 'quota': {
       const amount = safeAmountSql(metric === 'usd' ? 'r.charge_usd' : 'r.charge_quota');
-      return `${amount} AS amount,(${amount}) IS NULL AS missing`;
+      return `(${amount}) AS amount,(${amount}) IS NULL AS missing`;
     }
   }
 }
@@ -94,14 +99,14 @@ export function activityDays(
       };
       counts.set(date, day);
     }
-    day.hours[hour]++;
-    if (row.report_started_at === null) {
+    day.hours[hour]! += row.requests ?? 1;
+    if (row.fallback ?? row.report_started_at === null) {
       day.fallbackHours ??= Array<number>(24).fill(0);
-      day.fallbackHours[hour]++;
+      day.fallbackHours[hour]! += row.fallback ?? 1;
     }
     if (row.missing) {
       day.missingHours ??= Array<number>(24).fill(0);
-      day.missingHours[hour]++;
+      day.missingHours[hour]! += Number(row.missing);
     }
     if (row.amount !== null && day.metricHours) {
       day.metricHours[hour] = (day.metricHours[hour] ?? 0) + row.amount;
@@ -125,7 +130,19 @@ export function activityDays(
   return result;
 }
 
-export function activityRange(params: URLSearchParams) {
+export function activityRange(params: URLSearchParams, overview = false) {
+  if (overview && params.has('span')) {
+    if (params.get('span') !== 'all' || params.has('from') || params.has('to')) bad();
+    const zone = params.get('zone');
+    const before = integer(
+      params.get('before'),
+      MAX_ACTIVITY_TIMESTAMP + 1,
+      1,
+      MAX_ACTIVITY_TIMESTAMP + 1,
+    );
+    return { from: 0, to: before - 1, zone, clock: activityClock(zone) };
+  }
+  if (params.has('before') || params.has('span')) bad();
   const from = integer(params.get('from'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
   const to = integer(params.get('to'), -1, 0, MAX_ACTIVITY_TIMESTAMP);
   if (from < 0 || to < from || to - from >= MAX_ACTIVITY_WINDOW) bad();

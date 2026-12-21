@@ -1,5 +1,3 @@
-import { SQLiteError } from 'bun:sqlite';
-
 // Only fixed codes and bounded numbers cross the diagnostic logging boundary.
 const endpointNames = [
   'server',
@@ -48,24 +46,16 @@ export interface FailureContext {
   started: number;
 }
 
+export function queryTimedOut(error: unknown) {
+  return error instanceof Error && 'errno' in error && error.errno === '57014';
+}
 function errorCategory(error: unknown) {
-  if (error instanceof SQLiteError) {
-    // SQLite's extended result codes retain the primary code in the low byte.
-    switch (error.errno & 0xff) {
-      case 5:
-      case 6:
-        return 'sqlite_busy';
-      case 10:
-      case 13:
-        return 'sqlite_io';
-      case 11:
-      case 26:
-        return 'sqlite_integrity';
-      case 19:
-        return 'sqlite_constraint';
-      default:
-        return 'sqlite_other';
-    }
+  if (error instanceof Error && 'errno' in error) {
+    const code = String(error.errno);
+    if (code === '57014') return 'postgres_timeout';
+    if (code.startsWith('23')) return 'postgres_constraint';
+    if (code.startsWith('40')) return 'postgres_transaction';
+    return 'postgres_error';
   }
   if (error instanceof RangeError) return 'range_error';
   if (error instanceof SyntaxError) return 'syntax_error';
@@ -84,6 +74,7 @@ const statuses: Record<string, number | number[]> = {
   body_too_large: 413,
   upload_id_conflict: 409,
   ingestion_busy: 503,
+  query_timeout: 503,
   object_changed_during_preparation: 503,
   maintenance_lease_lost: 503,
   record_exceeds_storage_budget: 507,
@@ -126,7 +117,7 @@ export function failureDiagnostic(error: unknown, context?: FailureContext, ledg
   console.error(
     JSON.stringify({
       event: context?.phase === 'maintenance' ? 'maintenance_failed' : 'ledger_error',
-      code: ledger ? 'ledger_failure' : 'internal_error',
+      code: ledger ? 'ledger_failure' : queryTimedOut(error) ? 'query_timeout' : 'internal_error',
       endpoint: context && endpointNames.includes(context.endpoint) ? context.endpoint : 'server',
       phase: context && phases.includes(context.phase) ? context.phase : 'response',
       category: ledger ? 'ledger' : errorCategory(error),

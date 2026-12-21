@@ -1,7 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import {
   API_RESPONSE_MAX_BYTES,
@@ -9,13 +6,11 @@ import {
   type ConversationActivityTurns,
 } from '../src/conversation-contracts';
 import { conversationDetail, conversationHttp } from '../src/server/conversation-api';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
-const fixtures: { store: Ledger; directory: string }[] = [];
 function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), 'ledger-activity-'));
   const store = new Ledger({
-    database: join(directory, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 128 * 1024 * 1024,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 32 * 1024 * 1024,
@@ -25,16 +20,8 @@ function fixture() {
     source: 'synthetic',
     maintenanceMs: 30000,
   });
-  fixtures.push({ store, directory });
   return store;
 }
-
-afterEach(() => {
-  for (const { store, directory } of fixtures.splice(0)) {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 const user = (content: string) => ({ role: 'user', content });
 async function insert(
@@ -80,11 +67,11 @@ async function insert(
     },
   };
   const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt });
-  const row = store.db
+  const row = (await store.db
     .query<{ conversation_id: number; turn_index: number }, [number]>(
       'SELECT conversation_id,turn_index FROM requests WHERE id=?',
     )
-    .get(id)!;
+    .get(id))!;
   return { id, conversationId: row.conversation_id, turnIndex: row.turn_index, receivedAt };
 }
 
@@ -93,7 +80,7 @@ const range = {
   to: String(Date.parse('2026-11-02T04:59:59.999Z')),
   zone: 'America/New_York',
 };
-function activity(
+async function activity(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams | Record<string, string> = range,
@@ -103,7 +90,12 @@ function activity(
     ? { authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}` }
     : undefined;
   const url = `http://local/api/conversations/${conversationId}/activity?${new URLSearchParams(params)}`;
-  return conversationHttp(new Request(url, { headers }), store, 'activity', String(conversationId));
+  return await conversationHttp(
+    new Request(url, { headers }),
+    store,
+    'activity',
+    String(conversationId),
+  );
 }
 
 async function boundedResponse<T>(response: Response): Promise<T> {
@@ -131,13 +123,19 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
   expect(
     [midnight, first, tie, second, edge].every((row) => row.conversationId === conversationId),
   ).toBe(true);
-  expect(conversationDetail(store, branch.conversationId).conversation.inheritedTurns).toBe(1);
-  expect(conversationDetail(store, child.conversationId).subagentOf?.id).toBe(conversationId);
+  expect((await conversationDetail(store, branch.conversationId)).conversation.inheritedTurns).toBe(
+    1,
+  );
+  expect((await conversationDetail(store, child.conversationId)).subagentOf?.id).toBe(
+    conversationId,
+  );
   store.restore = () => {
     throw new Error('activity must not restore request bodies');
   };
 
-  const summary = await boundedResponse<ConversationActivity>(activity(store, conversationId));
+  const summary = await boundedResponse<ConversationActivity>(
+    await activity(store, conversationId),
+  );
   const previousDay = Array<number>(24).fill(0);
   previousDay[23] = 1;
   const changeDay = Array<number>(24).fill(0);
@@ -154,7 +152,7 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
   let cursor: string | null = null;
   for (const [index, { turnIndex, receivedAt }] of options.entries()) {
     const page: ConversationActivityTurns = await boundedResponse<ConversationActivityTurns>(
-      activity(store, conversationId, { ...params, ...(cursor ? { cursor } : {}) }),
+      await activity(store, conversationId, { ...params, ...(cursor ? { cursor } : {}) }),
     );
     expect(page.turns).toEqual([
       {
@@ -175,17 +173,17 @@ test('activity buckets inclusive UTC bounds into local days and counts only reta
         { from: String(first.receivedAt) },
       ])
         expect(
-          activity(store, conversationId, { ...params, ...filter, cursor: cursor! }).status,
+          (await activity(store, conversationId, { ...params, ...filter, cursor: cursor! })).status,
         ).toBe(400);
-      expect(activity(store, branch.conversationId, { ...params, cursor: cursor! }).status).toBe(
-        400,
-      );
+      expect(
+        (await activity(store, branch.conversationId, { ...params, cursor: cursor! })).status,
+      ).toBe(400);
     }
   }
   expect(cursor).toBeNull();
 
   const branchSummary = await boundedResponse<ConversationActivity>(
-    activity(store, branch.conversationId),
+    await activity(store, branch.conversationId),
   );
   expect(
     branchSummary.days.flatMap(({ hours }) => hours).reduce((sum, count) => sum + count, 0),
@@ -196,10 +194,10 @@ test('activity authenticates and rejects malformed calendar, range and cursor in
   const store = fixture();
   const root = await insert(store, '2026-11-01T06:15:00.000Z', [user('root')]);
   const { conversationId, receivedAt } = root;
-  const unauthorized = activity(store, conversationId, {}, false);
+  const unauthorized = await activity(store, conversationId, {}, false);
   expect(unauthorized.status).toBe(401);
   expect(unauthorized.headers.get('cache-control')).toBe('no-store');
-  expect(activity(store, conversationId + 100).status).toBe(404);
+  expect((await activity(store, conversationId + 100)).status).toBe(404);
 
   for (const changes of [
     { from: '' },
@@ -217,19 +215,19 @@ test('activity authenticates and rejects malformed calendar, range and cursor in
   ]) {
     const params = new URLSearchParams(range);
     for (const [key, value] of Object.entries(changes)) params.set(key, value);
-    const response = activity(store, conversationId, params);
+    const response = await activity(store, conversationId, params);
     expect(response.status).toBe(400);
     expect(response.headers.get('cache-control')).toBe('no-store');
   }
 
   const timezone = { from: String(receivedAt), to: String(receivedAt), zone: 'Asia/Kathmandu' };
   const summary = await boundedResponse<ConversationActivity>(
-    activity(store, conversationId, timezone),
+    await activity(store, conversationId, timezone),
   );
   expect(summary.days.map(({ date }) => date)).toEqual(['2026-11-01']);
   expect(summary.days[0]?.hours[12]).toBe(1);
   const empty = await boundedResponse<ConversationActivityTurns>(
-    activity(store, conversationId, { ...timezone, date: '2026-11-01', hour: '13' }),
+    await activity(store, conversationId, { ...timezone, date: '2026-11-01', hour: '13' }),
   );
   expect(empty).toEqual({ turns: [], cursor: null });
 });
@@ -254,9 +252,9 @@ test('selected conversation metrics use request starts and retain incomplete hou
     },
   );
   expect(fallback.conversationId).toBe(root.conversationId);
-  const hour = (metric: string) =>
+  const hour = async (metric: string) =>
     boundedResponse<ConversationActivity>(
-      activity(store, root.conversationId, { ...range, metric }),
+      await activity(store, root.conversationId, { ...range, metric }),
     );
   const tokens = (await hour('tokens')).days[0]!;
   expect(tokens.hours[1]).toBe(2);
@@ -270,7 +268,7 @@ test('selected conversation metrics use request starts and retain incomplete hou
   expect(usd.metricHours?.[1]).toBe(0.25);
   expect(usd.missingHours).toBeUndefined();
   const located = await boundedResponse<ConversationActivityTurns>(
-    activity(store, root.conversationId, { ...range, date: '2026-11-01', hour: '1' }),
+    await activity(store, root.conversationId, { ...range, date: '2026-11-01', hour: '1' }),
   );
   expect(located.turns).toMatchObject([
     {

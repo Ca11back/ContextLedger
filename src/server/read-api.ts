@@ -78,18 +78,18 @@ export function numbers(value: unknown, count: number): asserts value is number[
     bad('invalid_cursor');
 }
 
-export function page<T, R>(
+export async function page<T, R>(
   store: Ledger,
   rows: T[],
   limit: number,
   scope: string,
-  project: (item: T) => R,
+  project: (item: T) => R | Promise<R>,
   position: (item: T) => unknown,
 ) {
   const accepted: R[] = [];
   let cursor: string | null = null;
   for (const row of rows.slice(0, limit)) {
-    const next = project(row);
+    const next = await project(row);
     accepted.push(next);
     if (bytes(accepted) > CONTENT_BUDGET) {
       accepted.pop();

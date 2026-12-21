@@ -15,7 +15,7 @@ export default defineConfig({
   resolve: { alias: { '@': './src' } },
   tools: {
     rspack: (config, { environment }) => {
-      config.externals = { 'bun:sqlite': 'module bun:sqlite' };
+      config.externals = { bun: 'module bun' };
       if (environment.name === 'client') config.plugins?.push(new ClientBoundaryPlugin());
     },
   },

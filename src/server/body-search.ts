@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import * as z from 'zod/mini';
 import type { BodySearchHit, BodySearchInput, BodySearchPage } from '../body-search-contracts';
+import { bodySearchSchema as inputSchema } from '../body-search-contracts';
 import { privateHeaders, requireAdmin } from './auth';
 import { backgroundSql } from './background';
 import { foldSearchText, mayContainSearchGrams, searchGrams } from './body-search-index';
@@ -30,23 +30,6 @@ const restoreBudget = 2 * MAX_DOCUMENT_BYTES;
 const timeBudgetMs = 250;
 const excerptRadius = 96;
 const MAX = Number.MAX_SAFE_INTEGER;
-
-const filterText = z.string().check(z.minLength(1), z.maxLength(256));
-const timestamp = z.int().check(z.gte(0));
-const inputSchema = z.strictObject({
-  query: z.string().check(
-    z.maxLength(512),
-    z.refine((term) => !!term.trim() && !/[\uD800-\uDFFF]/u.test(term)),
-  ),
-  cursor: z.optional(z.string().check(z.minLength(1), z.maxLength(2048))),
-  limit: z.optional(z.int().check(z.gte(1), z.lte(30))),
-  from: z.optional(timestamp),
-  to: z.optional(timestamp),
-  user: z.optional(filterText),
-  token: z.optional(filterText),
-  model: z.optional(filterText),
-  kind: z.optional(z.enum(['main', 'subagent', 'background'])),
-});
 
 type Side = 'input' | 'output';
 type Position = [number, number, Side, number];
@@ -91,20 +74,20 @@ function positionOf(row: Candidate): Position {
   return [row.audit_at, row.request_id, row.side, row.message_index];
 }
 
-function candidates(store: Ledger, input: BodySearchInput, scope: string) {
+async function candidates(store: Ledger, input: BodySearchInput, scope: string) {
   const position: Position = input.cursor
     ? decode<Position>(store, input.cursor, scope)
     : [input.to ?? MAX, MAX, 'output', MAX];
   // The tuple must be the index seek. Adding an audit_at range inside the batch lets
-  // SQLite scan from the newest row with that timestamp again on every page.
-  return store.db
+  // PostgreSQL scan from the newest row with that timestamp again on every page.
+  return await store.db
     .query<Candidate, [...Position, number]>(`
     WITH batch AS MATERIALIZED (
       SELECT * FROM body_search_candidates
       WHERE (audit_at,request_id,side,message_index)<(?,?,?,?)
       ORDER BY audit_at DESC,request_id DESC,side DESC,message_index DESC LIMIT ${scanLimit + 1}
     )
-    SELECT b.*,m.kind,json_extract(m.preview_json,'$.partial')=1 AS partial,
+    SELECT b.*,m.kind,(m.preview_json::json->>'partial')::boolean::int=1 AS partial,
       s.group_id,s.conversation_id,s.turn_index,
       r.user_label,r.token_label,r.model,r.report_started_at IS NOT NULL AS started,
       ${backgroundSql('c.id')} AS background, t.subagent_of IS NOT NULL AS subagent
@@ -132,7 +115,7 @@ function inScope(row: Candidate, input: BodySearchInput): boolean {
   );
 }
 
-export function bodySearch(store: Ledger, raw: unknown): BodySearchPage {
+export async function bodySearch(store: Ledger, raw: unknown): Promise<BodySearchPage> {
   const parsed = inputSchema.safeParse(raw);
   if (!parsed.success) bad('invalid_search');
   const input: BodySearchInput = parsed.data;
@@ -141,7 +124,7 @@ export function bodySearch(store: Ledger, raw: unknown): BodySearchPage {
   const grams = searchGrams(query);
   const scope = searchScope(store, input, query);
   const started = performance.now();
-  const batch = candidates(store, input, scope);
+  const batch = await candidates(store, input, scope);
   const rows: BodySearchHit[] = [];
   let responseBytes = 0;
   let restoreBytes = 0;
@@ -149,13 +132,13 @@ export function bodySearch(store: Ledger, raw: unknown): BodySearchPage {
   const length = store.db.query<{ body_length: number }, [number]>(
     'SELECT body_length FROM requests WHERE id=?',
   );
-  const restore = (recordId: number) => {
+  const restore = async (recordId: number) => {
     const cached = documents.get(recordId);
     if (cached) return cached;
-    const size = length.get(recordId)?.body_length;
+    const size = (await length.get(recordId))?.body_length;
     if (size === undefined) throw new LedgerError(500, 'body_search_integrity_error');
     if (documents.size >= documentLimit || restoreBytes + size > restoreBudget) return null;
-    const normalized = normalizeRecord(store, recordId);
+    const normalized = await normalizeRecord(store, recordId);
     documents.set(recordId, normalized);
     restoreBytes += size;
     return normalized;
@@ -168,15 +151,15 @@ export function bodySearch(store: Ledger, raw: unknown): BodySearchPage {
       continue;
     }
     const { request_id: id, side, message_index: index } = row;
-    const replay = row.partial ? replyReplaySource(store.db, id, index) : null;
-    const normalized = restore(replay?.request_id ?? id);
+    const replay = row.partial ? await replyReplaySource(store.db, id, index) : null;
+    const normalized = await restore(replay?.request_id ?? id);
     if (!normalized) break;
     const message = replay ? normalized.input[replay.message_index] : normalized[side][index];
     if (!message) throw new LedgerError(500, 'body_search_integrity_error');
     const text = interactionText(message);
     const matchStart = foldSearchText(text).indexOf(query);
     if (matchStart >= 0) {
-      const location = locateInteractionMessage(store, row.group_id, id, side, index);
+      const location = await locateInteractionMessage(store, row.group_id, id, side, index);
       if (location) {
         const matchEnd = matchStart + query.length;
         const start = safeEnd(text, Math.max(0, matchStart - excerptRadius));
@@ -233,8 +216,16 @@ export async function bodySearchHttp(request: Request, store: Ledger) {
     } catch {
       bad('invalid_search');
     }
-    return privateHeaders(Response.json(boundedJson(bodySearch(store, input))));
+    return privateHeaders(
+      Response.json(
+        boundedJson(
+          await store.db.read(request.signal, () => bodySearch(store, input), 'body_search'),
+        ),
+      ),
+    );
   } catch (error) {
-    return privateHeaders(failure(error, { endpoint: 'body_search', phase: 'read', started }));
+    return privateHeaders(
+      failure(error, { endpoint: 'body_search', phase: 'read', started }, request.signal),
+    );
   }
 }

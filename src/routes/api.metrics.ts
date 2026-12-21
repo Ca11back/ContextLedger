@@ -1,15 +1,23 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { boundedJson } from '../server/conversation-api';
 import { adminHttp } from '../server/http';
-import { ledger } from '../server/runtime';
+import { ledger, transport } from '../server/runtime';
 export const Route = createFileRoute('/api/metrics')({
   server: {
     handlers: {
-      GET: ({ request }) => {
+      GET: async ({ request }) => {
         const store = ledger();
-        return adminHttp(request, store, 'metrics', () => {
+        return await adminHttp(request, store, 'metrics', async () => {
           const view = new URL(request.url).searchParams.get('view');
-          return boundedJson(view === 'summary' ? store.storageSummary() : store.metrics());
+          if (view === 'storage') return boundedJson(await store.storageDetails());
+          return boundedJson(
+            view === 'summary'
+              ? {
+                  ...(await store.storageSummary()),
+                  partialUploads: await transport().partialCount(),
+                }
+              : await store.metrics(),
+          );
         });
       },
     },

@@ -11,7 +11,7 @@ import {
   turns,
 } from '../src/server/conversation-api';
 import { interactions } from '../src/server/interaction-api';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
 const stores: Ledger[] = [];
 const params = new URLSearchParams();
@@ -41,7 +41,7 @@ const session = 'test-session';
 
 function fixture() {
   const store = new Ledger({
-    database: ':memory:',
+    database: 'isolated',
     source: 'synthetic',
     maxStorageBytes: 32_000_000,
     reserveBytes: 256_000,
@@ -54,8 +54,8 @@ function fixture() {
   stores.push(store);
   return store;
 }
-afterEach(() => {
-  for (const store of stores.splice(0)) store.close();
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close();
 });
 
 function response(
@@ -140,16 +140,17 @@ function directResult(output: unknown) {
 function ingest(store: Ledger, envelope: Envelope, receivedAt?: number) {
   return store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt });
 }
-function row(store: Ledger, recordId: number) {
-  return requests(store, params).rows.find((entry) => entry.recordId === recordId)!;
+async function row(store: Ledger, recordId: number) {
+  return (await requests(store, params)).rows.find((entry) => entry.recordId === recordId)!;
 }
-function conversation(store: Ledger, consumerId: number) {
-  return conversationDetail(store, row(store, consumerId).conversationId!).conversation;
+async function conversation(store: Ledger, consumerId: number) {
+  return (await conversationDetail(store, (await row(store, consumerId)).conversationId!))
+    .conversation;
 }
-function remove(store: Ledger, recordId: number) {
-  store.db
-    .transaction(() => (store as unknown as { deleteRoot(id: number): void }).deleteRoot(recordId))
-    .immediate();
+async function remove(store: Ledger, recordId: number) {
+  await store.db.transaction(() =>
+    (store as unknown as { deleteRoot(id: number): Promise<void> }).deleteRoot(recordId),
+  );
 }
 
 test('Code Mode links two exact text parts on one result, including either arrival direction', async () => {
@@ -166,9 +167,9 @@ test('Code Mode links two exact text parts on one result, including either arriv
   const second = await ingest(store, search(secondText));
   expect(await ingest(store, firstSearch)).toEqual({ ...first, duplicate: true });
 
-  const target = row(store, consumer.id);
+  const target = await row(store, consumer.id);
   const linked = { conversationId: target.conversationId, turnIndex: target.turnIndex };
-  for (const searchRow of [row(store, first.id), row(store, second.id)]) {
+  for (const searchRow of [await row(store, first.id), await row(store, second.id)]) {
     expect(searchRow).toMatchObject({
       failed: false,
       truncated: false,
@@ -183,7 +184,7 @@ test('Code Mode links two exact text parts on one result, including either arriv
       },
     });
   }
-  expect(conversation(store, consumer.id)).toMatchObject({
+  expect(await conversation(store, consumer.id)).toMatchObject({
     ownTurns: 2,
     searchCount: 2,
     charge: 12_000,
@@ -191,8 +192,8 @@ test('Code Mode links two exact text parts on one result, including either arriv
     inputTokens: 10,
     cacheReadTokens: 2,
   });
-  expect(conversation(store, consumer.id).chargeUsd).toBeCloseTo(0.024);
-  const page = fragments(
+  expect((await conversation(store, consumer.id)).chargeUsd).toBeCloseTo(0.024);
+  const page = await fragments(
     store,
     target.conversationId!,
     new URLSearchParams({ startTurn: String(target.turnIndex) }),
@@ -222,7 +223,9 @@ test('rankings charge a verified search once in its own audit window and drill i
   const found = await ingest(store, firstSearch, receipt);
   const consumer = await ingest(store, followup, receipt);
   await ingest(store, unrelatedSearch, receipt);
-  expect(row(store, found.id).search?.linked?.turnIndex).toBe(row(store, consumer.id).turnIndex!);
+  expect((await row(store, found.id)).search?.linked?.turnIndex).toBe(
+    (await row(store, consumer.id)).turnIndex!,
+  );
 
   async function rank(from: number, to: number, sort = 'cost') {
     const query = new URLSearchParams({
@@ -251,7 +254,7 @@ test('rankings charge a verified search once in its own audit window and drill i
   expect(day.cost).toMatchObject({ requestCount: 2, quota: { total: 10_000 } });
   expect(day.items).toHaveLength(1);
   expect(day.items[0]).toMatchObject({
-    conversationId: row(store, consumer.id).conversationId,
+    conversationId: (await row(store, consumer.id)).conversationId,
     searchRecordId: found.id,
     lastAt: midnight - 1,
     requestCount: 0,
@@ -266,7 +269,7 @@ test('rankings charge a verified search once in its own audit window and drill i
   }
   const complete = await rank(midnight - 2, midnight);
   expect(complete.cost).toMatchObject({ requestCount: 4, quota: { total: 12_000 } });
-  expect(complete.items[0]?.cost).toMatchObject({ requestCount: 3, quota: { total: 7_000 } });
+  expect(complete.items[0]!.cost).toMatchObject({ requestCount: 3, quota: { total: 7_000 } });
   expect(complete.items[0]).toMatchObject({
     requestCount: 2,
     missingUsageRequests: 0,
@@ -274,12 +277,12 @@ test('rankings charge a verified search once in its own audit window and drill i
     lastAt: midnight,
   });
   expect(complete.items[0]?.searchRecordId).toBeUndefined();
-  expect(conversation(store, consumer.id).archivedCost).toEqual(complete.items[0]?.cost);
+  expect((await conversation(store, consumer.id)).archivedCost).toEqual(complete.items[0]!.cost);
 
-  const conversationId = row(store, consumer.id).conversationId!;
-  const turnIndex = row(store, consumer.id).turnIndex!;
+  const conversationId = (await row(store, consumer.id)).conversationId!;
+  const turnIndex = (await row(store, consumer.id)).turnIndex!;
   const scope = { from: String(midnight - 1), to: String(midnight - 1) };
-  const match = conversations(store, new URLSearchParams(scope)).rows[0]?.match;
+  const match = (await conversations(store, new URLSearchParams(scope))).rows[0]?.match;
   expect(match).toMatchObject({
     at: midnight - 1,
     timeSource: 'started',
@@ -288,19 +291,19 @@ test('rankings charge a verified search once in its own audit window and drill i
     preview: null,
     cost: { requestCount: 1, usd: { total: 0.01 } },
   });
-  const heatmap = conversationActivity(
+  const heatmap = await conversationActivity(
     store,
     conversationId,
     new URLSearchParams({ ...scope, zone: 'UTC', metric: 'usd' }),
   );
   expect('days' in heatmap && heatmap.days[0]?.metricHours?.[23]).toBe(0.01);
-  const options = conversationActivity(
+  const options = await conversationActivity(
     store,
     conversationId,
     new URLSearchParams({ ...scope, zone: 'UTC', date: '2026-11-01', hour: '23' }),
   );
   expect(options).toMatchObject({ turns: [{ turnIndex, searchRecordId: found.id }] });
-  const cards = interactions(store, conversationId, params).interactions;
+  const cards = (await interactions(store, conversationId, params)).interactions;
   expect(cards.reduce((sum, card) => sum + (card.archivedCost?.requestCount ?? 0), 0)).toBe(3);
   expect(cards.reduce((sum, card) => sum + (card.archivedCost?.usd.total ?? 0), 0)).toBeCloseTo(
     0.014,
@@ -313,7 +316,7 @@ test('whole-conversation cost verification keeps safe own fees and the safe unit
   await ingest(store, search(resultText, session, { quota: 1e20, usd: 0.01 }));
   const consumer = await ingest(store, response([prompt, execCall, execResult()]));
 
-  const cost = conversation(store, consumer.id).archivedCost;
+  const cost = (await conversation(store, consumer.id)).archivedCost;
   expect(cost).toMatchObject({
     requestCount: 3,
     quota: { total: 2000, knownCount: 2, missingCount: 1 },
@@ -327,14 +330,14 @@ test('late ambiguity removes a link and its cost, and retention does not relink 
   await ingest(store, response([prompt], [execCall]));
   const first = await ingest(store, search());
   const consumer = await ingest(store, response([prompt, execCall, execResult()]));
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
   const competitor = await ingest(store, search());
-  expect(row(store, first.id).search?.linked).toBeNull();
-  expect(row(store, competitor.id).search?.linked).toBeNull();
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
-  remove(store, competitor.id);
-  expect(row(store, first.id).search?.linked).toBeNull();
-  expect(conversation(store, consumer.id).chargeUsd).toBeCloseTo(0.004);
+  expect((await row(store, first.id)).search?.linked).toBeNull();
+  expect((await row(store, competitor.id)).search?.linked).toBeNull();
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
+  await remove(store, competitor.id);
+  expect((await row(store, first.id)).search?.linked).toBeNull();
+  expect((await conversation(store, consumer.id)).chargeUsd).toBeCloseTo(0.004);
 });
 
 test('another new consumer on the same call can make identical search evidence ambiguous', async () => {
@@ -342,7 +345,9 @@ test('another new consumer on the same call can make identical search evidence a
   await ingest(store, response([prompt], [execCall]));
   const found = await ingest(store, search());
   const first = await ingest(store, response([prompt, execCall, execResult()]));
-  expect(row(store, found.id).search?.linked?.turnIndex).toBe(row(store, first.id).turnIndex!);
+  expect((await row(store, found.id)).search?.linked?.turnIndex).toBe(
+    (await row(store, first.id)).turnIndex!,
+  );
   const repeat = await ingest(
     store,
     response([
@@ -352,10 +357,12 @@ test('another new consumer on the same call can make identical search evidence a
       { role: 'user', content: 'Different input after the same output.' },
     ]),
   );
-  expect(row(store, repeat.id).conversationId).not.toBe(row(store, first.id).conversationId!);
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(conversation(store, first.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
-  expect(conversation(store, repeat.id)).toMatchObject({ searchCount: 0, charge: 1_000 });
+  expect((await row(store, repeat.id)).conversationId).not.toBe(
+    (await row(store, first.id)).conversationId!,
+  );
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await conversation(store, first.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
+  expect(await conversation(store, repeat.id)).toMatchObject({ searchCount: 0, charge: 1_000 });
 });
 
 for (const endpoint of ['search', 'consumer'] as const) {
@@ -364,20 +371,20 @@ for (const endpoint of ['search', 'consumer'] as const) {
     const origin = await ingest(store, response([prompt], [execCall]));
     const found = await ingest(store, search(resultText, session, null));
     const consumer = await ingest(store, response([prompt, execCall, execResult()]));
-    expect(conversation(store, consumer.id)).toMatchObject({
+    expect(await conversation(store, consumer.id)).toMatchObject({
       searchCount: 1,
       charge: null,
       chargeUsd: null,
       chargePartial: true,
     });
-    remove(store, endpoint === 'search' ? found.id : consumer.id);
-    const retained = conversation(store, origin.id);
+    await remove(store, endpoint === 'search' ? found.id : consumer.id);
+    const retained = await conversation(store, origin.id);
     expect(retained).toMatchObject({
       searchCount: 0,
       charge: endpoint === 'search' ? 2_000 : 1_000,
       chargePartial: false,
     });
-    if (endpoint === 'consumer') expect(row(store, found.id).search?.linked).toBeNull();
+    if (endpoint === 'consumer') expect((await row(store, found.id)).search?.linked).toBeNull();
   });
 }
 
@@ -405,20 +412,20 @@ test('source proof and reliable new input exclude unrelated jobs and old echoes'
       session: 'other-session',
     }),
   );
-  expect(row(store, found.id).search?.linked).toBeNull();
+  expect((await row(store, found.id)).search?.linked).toBeNull();
 
   await ingest(store, response([prompt], [execCall]));
   await ingest(store, response([prompt, execCall, execResult([resultText.replace('\n', ' ')])]));
-  expect(row(store, found.id).search?.linked).toBeNull();
+  expect((await row(store, found.id)).search?.linked).toBeNull();
   const nextInput = [prompt, execCall, execResult()];
   const owner = await ingest(store, response(nextInput));
   await ingest(
     store,
     response([...nextInput, answer, { role: 'user', content: 'A new turn echoing history.' }]),
   );
-  expect(row(store, found.id).search?.linked).toMatchObject({
-    conversationId: row(store, owner.id).conversationId!,
-    turnIndex: row(store, owner.id).turnIndex!,
+  expect((await row(store, found.id)).search?.linked).toMatchObject({
+    conversationId: (await row(store, owner.id)).conversationId!,
+    turnIndex: (await row(store, owner.id)).turnIndex!,
   });
 });
 
@@ -433,13 +440,14 @@ for (const wire of ['string', 'input_text'] as const) {
       store,
       response([directResult(result)], [answer], { previous: responseId }),
     );
-    expect(row(store, found.id).search?.linked).toMatchObject({
-      conversationId: row(store, used.id).conversationId!,
-      turnIndex: row(store, used.id).turnIndex!,
+    expect((await row(store, found.id)).search?.linked).toMatchObject({
+      conversationId: (await row(store, used.id)).conversationId!,
+      turnIndex: (await row(store, used.id)).turnIndex!,
     });
-    expect(turns(store, row(store, used.id).conversationId!, params).turns.at(-1)?.linkRule).toBe(
-      'prev_id',
-    );
+    expect(
+      (await turns(store, (await row(store, used.id)).conversationId!, params)).turns.at(-1)
+        ?.linkRule,
+    ).toBe('prev_id');
   });
 }
 
@@ -453,14 +461,14 @@ test('late conflicting source evidence revokes an incremental result and its att
     response([execResult()], [answer], { previous: 'source-response' }),
     since + 30,
   );
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
 
   // Arrival is late, but the recorded source precedes the consumer. A different
   // tool with the same call id makes the source proof ambiguous.
   await putAt(response([prompt], [{ ...execCall, name: 'apply_patch' }]), since + 20);
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 3_000 });
-  expect(conversation(store, consumer.id).chargeUsd).toBeCloseTo(0.006);
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 3_000 });
+  expect((await conversation(store, consumer.id)).chargeUsd).toBeCloseTo(0.006);
 });
 
 test('source proof cannot cross declared threads even within one session', async () => {
@@ -469,8 +477,10 @@ test('source proof cannot cross declared threads even within one session', async
   await ingest(store, response([prompt], [answer], { responseId: 'consumer-parent' }));
   const found = await ingest(store, search());
   await ingest(store, response([execResult()], [answer], { previous: 'consumer-parent' }));
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(store.db.query('SELECT count(*) AS n FROM tool_output_parts').get()).toEqual({ n: 0 });
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await store.db.query('SELECT count(*) AS n FROM tool_output_parts').get()).toEqual({
+    n: 0,
+  });
 });
 
 test('an incremental result without a captured tool call remains unproven', async () => {
@@ -481,9 +491,11 @@ test('an incremental result without a captured tool call remains unproven', asyn
     store,
     response([execResult()], [answer], { previous: 'missing-source-parent' }),
   );
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(store.db.query('SELECT count(*) AS n FROM tool_output_parts').get()).toEqual({ n: 0 });
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await store.db.query('SELECT count(*) AS n FROM tool_output_parts').get()).toEqual({
+    n: 0,
+  });
 });
 
 test('a thread context reset cannot treat its captured history as a new search result', async () => {
@@ -494,10 +506,10 @@ test('a thread context reset cannot treat its captured history as a new search r
     store,
     response([{ role: 'user', content: 'Replaced context.' }, execCall, execResult()]),
   );
-  const conversationId = row(store, consumer.id).conversationId!;
-  expect(turns(store, conversationId, params).turns.at(-1)?.contextReset).toBe('no_prefix');
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
+  const conversationId = (await row(store, consumer.id)).conversationId!;
+  expect((await turns(store, conversationId, params)).turns.at(-1)?.contextReset).toBe('no_prefix');
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
 });
 
 test('equal-input retries retain both consuming parts and make a search ambiguous', async () => {
@@ -505,14 +517,18 @@ test('equal-input retries retain both consuming parts and make a search ambiguou
   await ingest(store, response([prompt], [execCall]));
   const found = await ingest(store, search());
   const first = await ingest(store, response([prompt, execCall, execResult()]));
-  expect(conversation(store, first.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
+  expect(await conversation(store, first.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
   const retry = await ingest(store, response([prompt, execCall, execResult()]));
-  expect(row(store, retry.id).conversationId).toBe(row(store, first.id).conversationId!);
-  expect(turns(store, row(store, retry.id).conversationId!, params).turns.at(-1)).toMatchObject({
-    retryOf: row(store, first.id).turnIndex!,
+  expect((await row(store, retry.id)).conversationId).toBe(
+    (await row(store, first.id)).conversationId!,
+  );
+  expect(
+    (await turns(store, (await row(store, retry.id)).conversationId!, params)).turns.at(-1),
+  ).toMatchObject({
+    retryOf: (await row(store, first.id)).turnIndex!,
   });
-  expect(row(store, found.id).search?.linked).toBeNull();
-  expect(conversation(store, retry.id)).toMatchObject({ searchCount: 0, charge: 3_000 });
+  expect((await row(store, found.id)).search?.linked).toBeNull();
+  expect(await conversation(store, retry.id)).toMatchObject({ searchCount: 0, charge: 3_000 });
 });
 
 test('searches never link across gateway users or tokens', async () => {
@@ -523,9 +539,9 @@ test('searches never link across gateway users or tokens', async () => {
     const isolated = search();
     isolated.report[field] = { id: 999 };
     const found = await ingest(store, isolated);
-    expect(row(store, found.id).search?.linked).toBeNull();
+    expect((await row(store, found.id)).search?.linked).toBeNull();
   }
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 0, charge: 2_000 });
 });
 
 test('concurrent retries of one upload attach its search charge exactly once', async () => {
@@ -536,7 +552,7 @@ test('concurrent retries of one upload attach its search charge exactly once', a
   const uploaded = await Promise.all([ingest(store, value), ingest(store, value)]);
   expect(uploaded[0].id).toBe(uploaded[1].id);
   expect(uploaded.filter((entry) => entry.duplicate)).toHaveLength(1);
-  expect(conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
+  expect(await conversation(store, consumer.id)).toMatchObject({ searchCount: 1, charge: 7_000 });
 });
 
 test('D13 item-id continuation can attach a new result beyond its partial parent', async () => {
@@ -552,12 +568,12 @@ test('D13 item-id continuation can attach a new result beyond its partial parent
   const parent = await ingest(store, source);
   const found = await ingest(store, search());
   const consumer = await ingest(store, response([prompt, call, execResult()]));
-  const target = row(store, consumer.id);
-  expect(target.conversationId).toBe(row(store, parent.id).conversationId!);
-  expect(turns(store, target.conversationId!, params).turns.at(-1)?.linkRule).toBe(
+  const target = await row(store, consumer.id);
+  expect(target.conversationId).toBe((await row(store, parent.id)).conversationId!);
+  expect((await turns(store, target.conversationId!, params)).turns.at(-1)?.linkRule).toBe(
     'prefix_partial',
   );
-  expect(row(store, found.id).search?.linked).toMatchObject({
+  expect((await row(store, found.id)).search?.linked).toMatchObject({
     conversationId: target.conversationId!,
     turnIndex: target.turnIndex!,
   });
@@ -605,14 +621,16 @@ test('distinguish capture truncation, missing stream terminal, and explicit mode
     body: { error: { message: 'synthetic error' } },
   };
   const failed = await ingest(store, error);
-  expect(row(store, complete.id)).toMatchObject({ failed: false, truncated: false });
-  expect(row(store, clipped.id)).toMatchObject({ failed: false, truncated: true });
-  expect(row(store, interrupted.id)).toMatchObject({ failed: false, truncated: false });
-  expect(row(store, ended.id)).toMatchObject({ failed: false, truncated: false });
-  expect(turns(store, row(store, ended.id).conversationId!, params).turns.at(-1)).toMatchObject({
+  expect(await row(store, complete.id)).toMatchObject({ failed: false, truncated: false });
+  expect(await row(store, clipped.id)).toMatchObject({ failed: false, truncated: true });
+  expect(await row(store, interrupted.id)).toMatchObject({ failed: false, truncated: false });
+  expect(await row(store, ended.id)).toMatchObject({ failed: false, truncated: false });
+  expect(
+    (await turns(store, (await row(store, ended.id)).conversationId!, params)).turns.at(-1),
+  ).toMatchObject({
     stopReason: 'max_output_tokens',
   });
-  expect(row(store, failed.id)).toMatchObject({ failed: true, truncated: false });
+  expect(await row(store, failed.id)).toMatchObject({ failed: true, truncated: false });
 });
 
 test('conversation calendar reaches a linked search received after the last direct step', async () => {
@@ -623,10 +641,10 @@ test('conversation calendar reaches a linked search received after the last dire
   delete late.report.startedAt;
   const receipt = since + 86_400_000;
   await ingest(store, late, receipt);
-  const detail = conversation(store, consumer.id);
+  const detail = await conversation(store, consumer.id);
   expect(detail.searchCount).toBe(1);
   expect(detail.lastAt).toBe(receipt);
-  const days = conversationActivity(
+  const days = await conversationActivity(
     store,
     detail.id,
     new URLSearchParams({

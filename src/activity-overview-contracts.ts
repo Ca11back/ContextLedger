@@ -25,7 +25,7 @@ export interface ActivityOverviewKeys {
   selected?: ActivityOverviewKey;
 }
 
-export type ActivityOverviewHeatmap = ConversationActivity;
+export type ActivityOverviewHeatmap = ConversationActivity & { before?: number };
 
 export type ActivityOverviewSort = 'recent' | 'tokens' | 'cost';
 

@@ -1,25 +1,8 @@
-import type { Database } from 'bun:sqlite';
+import type { Database } from './database';
 import type { NormalizedMessage } from './normalize/types';
 
 const maxSignatureBytes = 512;
 const maxSignatureText = 32 * 1024;
-
-export function installBodySearchSchema(db: Database) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS body_search_candidates (
-      request_id INTEGER NOT NULL,
-      side TEXT NOT NULL,
-      message_index INTEGER NOT NULL,
-      audit_at INTEGER NOT NULL,
-      signature BLOB,
-      PRIMARY KEY(request_id,side,message_index),
-      FOREIGN KEY(request_id,side,message_index)
-        REFERENCES interaction_messages(request_id,side,message_index) ON DELETE CASCADE
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS body_search_order
-      ON body_search_candidates(audit_at DESC,request_id DESC,side DESC,message_index DESC);
-  `);
-}
 
 function bodySearchLength(message: NormalizedMessage): number {
   if (message.kind === 'media') return 0;
@@ -27,11 +10,6 @@ function bodySearchLength(message: NormalizedMessage): number {
     message.readerText.reduce((sum, text) => sum + text.length, 0) +
     Math.max(0, message.readerText.length - 1)
   );
-}
-
-export function bodySearchProjectionCost(message: NormalizedMessage): number {
-  const length = bodySearchLength(message);
-  return length ? 192 + signatureSize(length) : 0;
 }
 
 function signatureSize(length: number): number {
@@ -101,7 +79,7 @@ export function mayContainSearchGrams(
 }
 
 /** Full messages can be verified from CAS. A partial answer can later gain a replay witness. */
-export function indexBodySearchCandidate(
+export async function indexBodySearchCandidate(
   db: Database,
   id: number,
   message: NormalizedMessage,
@@ -110,11 +88,13 @@ export function indexBodySearchCandidate(
   const length = bodySearchLength(message);
   if (!length) return;
   const size = partial ? 0 : signatureSize(length);
-  db.query(`INSERT INTO body_search_candidates
-    SELECT id,?,?,audit_at,? FROM requests WHERE id=?`).run(
-    message.side,
-    message.index,
-    size ? signature(message.readerText.join('\n'), size) : null,
-    id,
-  );
+  await db
+    .query(`INSERT INTO body_search_candidates
+    SELECT id,?,?,audit_at,? FROM requests WHERE id=?`)
+    .run(
+      message.side,
+      message.index,
+      size ? signature(message.readerText.join('\n'), size) : null,
+      id,
+    );
 }

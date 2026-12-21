@@ -540,8 +540,14 @@ fieldset {
 
 /* ---------- reader ---------- */
 .reader {
+  position: relative;
   overflow: auto;
   min-width: 0;
+}
+.reader-close {
+  position: absolute;
+  inset: 8px 8px auto auto;
+  z-index: 2;
 }
 .reader-empty {
   height: 100%;
@@ -554,6 +560,9 @@ fieldset {
   border-bottom: 1px solid var(--rule);
   display: grid;
   gap: 8px;
+}
+.reader .reader-head {
+  padding-inline-end: 48px;
 }
 .reader-head h1 {
   font-size: 20px;
@@ -1905,5 +1914,71 @@ dialog.drawer::backdrop {
   .overview-activity + .overview-card {
     grid-area: 4 / 1;
     align-self: start;
+  }
+}
+
+.activity-return {
+  grid-column: 1;
+  justify-self: start;
+  color: var(--lineage);
+  font-weight: 600;
+  text-decoration: none;
+}
+.activity-return:hover {
+  text-decoration: underline;
+}
+button.quota {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 4px;
+  flex-wrap: wrap;
+  justify-content: end;
+}
+button.quota:hover {
+  background: var(--lineage-soft);
+  color: var(--lineage);
+}
+.storage-details {
+  position: fixed;
+  inset: 54px 14px auto auto;
+  margin: 0;
+  width: min(352px, calc(100vw - 28px));
+  padding: 16px;
+  border: 1px solid var(--rule);
+  background: var(--sheet);
+  color: var(--ink);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  box-shadow: 0 6px 24px #0002;
+}
+.storage-details dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--rule);
+}
+.storage-details dt {
+  color: var(--muted);
+}
+.storage-details dd {
+  text-align: right;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.storage-details p {
+  margin: 8px 0 0;
+}
+.overview-returned {
+  outline: 2px solid var(--lineage);
+  outline-offset: -2px;
+  background: var(--lineage-soft);
+}
+@media (max-width: 1150px) {
+  .quota meter {
+    display: none;
   }
 }

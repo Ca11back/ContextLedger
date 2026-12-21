@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { useId, useState } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type {
   ActivityOverviewSort,
   ActivityOverviewKey as Key,
@@ -14,8 +14,14 @@ import {
   metricLabel,
   metricNames,
 } from '../client/activity';
-import { overviewDates, overviewDayRange, overviewMaxDays } from '../client/activity-overview';
-import { dateRangeLabel, recentDays } from '../client/dates';
+import {
+  type OverviewSearch,
+  overviewDates,
+  overviewDayRange,
+  overviewMaxDays,
+  overviewRange,
+} from '../client/activity-overview';
+import { calendarDate, dateRangeLabel, recentDays } from '../client/dates';
 import { archivedCostLabel, count } from '../client/format';
 import {
   type ActivityRange,
@@ -34,12 +40,13 @@ import {
   WeekdayActivity,
 } from './ActivityCharts';
 import { ActivityConversationRanking } from './ActivityConversationRanking';
+import { ActivityReturn, type ActivityVisit } from './ActivityReturn';
 import { DateRangePicker } from './DateRangePicker';
-import { ErrorState, Loading } from './Feedback';
+import { EmptyState, ErrorState, Loading } from './Feedback';
 import { GatewayAuditPanel } from './GatewayAuditPanel';
 
 const userValue = ({ source, userId }: User) => JSON.stringify([source, userId]);
-const keyValue = ({ tokenId }: Key) => JSON.stringify(tokenId);
+const keyValue = ({ tokenId }: Pick<Key, 'tokenId'>) => JSON.stringify(tokenId);
 
 function userLabel({ label, source, userId }: User) {
   const name = label || (userId === null ? '未知用户' : '未命名用户');
@@ -133,7 +140,7 @@ function HourlyRequests({
           <tbody>
             <tr>
               {hours.map((hour) => {
-                const value = day.hours[hour];
+                const value = day.hours[hour]!;
                 return (
                   <td title={metricLabel(metric, value)} key={hour}>
                     <span className="activity-hour-plot">
@@ -190,11 +197,14 @@ function ActivityCost({
 }
 
 function ScopedActivity({
+  filters,
+  update,
+  restore,
+  onOpen,
   range,
   user,
   selectedKey,
   costDate,
-  setCostDate,
   rankingRange,
   sort,
   setSort,
@@ -203,17 +213,51 @@ function ScopedActivity({
   user: User;
   selectedKey: Key | undefined;
   costDate: string | undefined;
-  setCostDate: (date: string | undefined) => void;
+  filters: OverviewSearch;
+  update: (filters: OverviewSearch) => void;
+  restore?: ActivityVisit;
+  onOpen: (id: number) => void;
   rankingRange: ActivityRange;
   sort: ActivityOverviewSort;
   setSort: (sort: ActivityOverviewSort) => void;
 }) {
-  const [metric, setMetric] = useState<ActivityMetric>('requests');
-  const [previewDate, selectPreviewDate] = useState<string>();
+  const metric = filters.metric ?? 'requests';
+  const previewDate = filters.preview;
+  const restored = useRef(false);
+  const container = useRef<HTMLDivElement>(null);
   const scope = { source: user.source, userId: user.userId, tokenId: selectedKey?.tokenId };
   const query = useQuery(activityOverviewHeatmapQuery(range, scope, metric));
   const ranking = useQuery(activityOverviewConversationsQuery(rankingRange, scope, sort));
-  const calendar = query.data && activityCalendar(range.from, range.to, query.data, metric);
+  useLayoutEffect(() => {
+    if (!restore || restored.current || query.isPending || ranking.isPending) return;
+    const main = container.current?.closest('main');
+    if (!main) return;
+    let timer: number | undefined;
+    const row = main.querySelector<HTMLElement>(
+      `[data-ranked-conversation="${restore.conversation}"]`,
+    );
+    const table = main.querySelector<HTMLElement>('.overview-ranking-scroll');
+    const frame = requestAnimationFrame(() => {
+      restored.current = true;
+      main.scrollTop = restore.top;
+      if (table) table.scrollLeft = restore.left;
+      if (!row) return;
+      row.querySelector('a')?.focus({ preventScroll: true });
+      const bounds = row.getBoundingClientRect(),
+        viewport = main.getBoundingClientRect();
+      if (bounds.bottom > viewport.bottom || bounds.top < viewport.top)
+        row.scrollIntoView({ block: 'nearest' });
+      row.classList.add('overview-returned');
+      timer = window.setTimeout(() => row.classList.remove('overview-returned'), 2000);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      row?.classList.remove('overview-returned');
+    };
+  }, [restore, query.isPending, ranking.isPending]);
+  const calendar =
+    query.data && activityCalendar(range.from, range.to, query.data, metric, range.span === 'all');
   const selected =
     calendar &&
     (calendar.days.find((day) => day.date === (costDate ?? previewDate)) ??
@@ -223,9 +267,9 @@ function ScopedActivity({
     <>
       <ActivityCost cost={ranking.data?.cost} date={costDate} pending={ranking.isPending} />
       <section className="overview-card overview-activity" data-metric={metric}>
-        <div className="overview-card-heading">
+        <div className="overview-card-heading" ref={container}>
           <h2>活动日历</h2>
-          <MetricSelector metric={metric} change={setMetric} />
+          <MetricSelector metric={metric} change={(metric) => update({ ...filters, metric })} />
           {calendar ? <strong>{metricLabel(metric, calendar.total)}</strong> : null}
         </div>
         <p className="overview-scope muted small">
@@ -235,6 +279,7 @@ function ScopedActivity({
         {query.isError && !calendar ? (
           <ErrorState error={query.error} retry={() => void query.refetch()} />
         ) : null}
+        {calendar && !selected && <p className="muted">没有保留的请求。</p>}
         {calendar && selected ? (
           <>
             <ActivityMonths
@@ -242,8 +287,7 @@ function ScopedActivity({
               selectedDate={selected.date}
               reselect
               select={(day) => {
-                selectPreviewDate(day);
-                setCostDate(day);
+                update({ ...filters, day, preview: undefined });
               }}
             />
             <div className="overview-heatmap-footer">
@@ -264,21 +308,46 @@ function ScopedActivity({
         date={costDate}
         sort={sort}
         setSort={setSort}
-        clearDate={() => setCostDate(undefined)}
+        onOpen={onOpen}
+        clearDate={() => update({ ...filters, day: undefined, preview: costDate })}
       />
     </>
   );
 }
 
-export function ActivityOverview() {
-  const [range, setRange] = useState<ActivityRange>(() => ({
-    ...recentDays(30),
-    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-  }));
-  const [chosenUser, setUser] = useState<User>();
-  const [chosenKey, setKey] = useState<Key>();
-  const [costDate, setCostDate] = useState<string>();
-  const [sort, setSort] = useState<ActivityOverviewSort>('recent');
+export function ActivityOverview({
+  filters = {},
+  update = () => {},
+}: {
+  filters?: OverviewSearch;
+  update?: (filters: OverviewSearch) => void;
+}) {
+  const { visit, remember } = useContext(ActivityReturn);
+  const [restore] = useState(visit);
+  const main = useRef<HTMLElement>(null);
+  const range = overviewRange(filters);
+  const chosenUser =
+    filters.source && filters.userId !== undefined
+      ? { source: filters.source, userId: filters.userId || null, label: '' }
+      : undefined;
+  const chosenKey =
+    filters.tokenId !== undefined
+      ? { tokenId: filters.tokenId || null, label: '', cost: undefined }
+      : undefined;
+  const costDate = filters.day;
+  const sort = filters.sort ?? 'recent';
+  const changeRange = (bounds?: { from: number; to: number }) =>
+    update({
+      ...filters,
+      span: bounds ? undefined : 'all',
+      start: bounds ? calendarDate(bounds.from) : undefined,
+      end: bounds ? calendarDate(bounds.to) : undefined,
+      day: undefined,
+      preview: undefined,
+    });
+  useEffect(() => {
+    remember(undefined);
+  }, [remember]);
   const usersQuery = useInfiniteQuery(activityOverviewUsersQuery(range));
   const users = keepSelected(
     usersQuery.data?.pages.flatMap((page) => page.items) ?? [],
@@ -287,25 +356,50 @@ export function ActivityOverview() {
   );
   const user = chosenUser
     ? users.find((item) => userValue(item) === userValue(chosenUser))
-    : users[0];
+    : users.length === 1 && !usersQuery.hasNextPage
+      ? users[0]
+      : undefined;
+  // A single candidate is unambiguous. Pin it and the exact dates for return visits.
+  useEffect(() => {
+    if (!user || (chosenUser && (filters.span || filters.start))) return;
+    update({
+      ...filters,
+      source: user.source,
+      userId: user.userId ?? '',
+      ...(!range.span && { start: calendarDate(range.from), end: calendarDate(range.to) }),
+    });
+  }, [user, chosenUser, filters, range.span, range.from, range.to, update]);
   const costRange = costDate ? (overviewDayRange(range, costDate) ?? undefined) : undefined;
   const keysQuery = useInfiniteQuery(
     activityOverviewKeysQuery(range, user, chosenKey?.tokenId, costRange),
   );
   const loadedKeys = keysQuery.data?.pages.flatMap((page) => page.items) ?? [];
   const selected = keysQuery.data?.pages[0]?.selected;
-  const keys = keepSelected(loadedKeys, selected ?? chosenKey, keyValue);
+  const keys = keepSelected<Key>(
+    loadedKeys,
+    selected ??
+      (chosenKey && {
+        ...chosenKey,
+        cost: {
+          requestCount: 0,
+          usd: { total: null, knownCount: 0, missingCount: 0 },
+          quota: { total: null, knownCount: 0, missingCount: 0 },
+        },
+      }),
+    keyValue,
+  );
   const key = chosenKey ? keys.find((item) => keyValue(item) === keyValue(chosenKey)) : undefined;
   const keyText = (item: Key) =>
     keysQuery.isPending || keysQuery.isError
       ? keyLabel(item)
-      : keyOptionLabel(item, item === chosenKey && item !== selected && !loadedKeys.includes(item));
+      : keyOptionLabel(item, item !== selected && !loadedKeys.includes(item));
   return (
-    <main className="activity-overview">
+    <main ref={main} className="activity-overview" data-scroll-restoration-id="activity-overview">
       <header className="overview-title">
         <h1>活动总览</h1>
         <p className="muted small" role="status">
-          {dateRangeLabel(range)} · 本地时间 ({range.zone}) · 仅统计已收录请求
+          {range.span ? '全部时间' : dateRangeLabel(range)} · 本地时间 ({range.zone}) ·
+          仅统计已收录请求
         </p>
       </header>
       <section className="overview-card overview-filters" aria-label="活动筛选">
@@ -319,11 +413,23 @@ export function ActivityOverview() {
               disabled={!users.length}
               onChange={(event) => {
                 const value = event.currentTarget.value;
-                setUser(users.find((item) => userValue(item) === value));
-                setKey(undefined);
-                setCostDate(undefined);
+                const next = users.find((item) => userValue(item) === value);
+                if (next)
+                  update({
+                    ...filters,
+                    source: next.source,
+                    userId: next.userId ?? '',
+                    tokenId: undefined,
+                    day: undefined,
+                    preview: undefined,
+                  });
               }}
             >
+              {!user && users.length > 0 && (
+                <option value="" disabled>
+                  请选择用户
+                </option>
+              )}
               {users.length ? (
                 users.map((item) => (
                   <option key={userValue(item)} value={userValue(item)}>
@@ -331,7 +437,13 @@ export function ActivityOverview() {
                   </option>
                 ))
               ) : (
-                <option value="">{usersQuery.isPending ? '正在载入…' : '没有用户'}</option>
+                <option value="">
+                  {usersQuery.isPending
+                    ? '正在载入…'
+                    : usersQuery.isError
+                      ? '用户载入失败'
+                      : '没有用户'}
+                </option>
               )}
             </select>
           </label>
@@ -347,7 +459,12 @@ export function ActivityOverview() {
               disabled={!user || !keys.length}
               onChange={(event) => {
                 const value = event.currentTarget.value;
-                setKey(keys.find((item) => keyValue(item) === value));
+                update({
+                  ...filters,
+                  tokenId: value
+                    ? (keys.find((item) => keyValue(item) === value)?.tokenId ?? '')
+                    : undefined,
+                });
               }}
             >
               <option value="">全部 Key</option>
@@ -366,14 +483,12 @@ export function ActivityOverview() {
           ) : null}
         </div>
         <DateRangePicker
-          range={{ from: range.from, to: range.to }}
+          range={range.span ? recentDays(30) : { from: range.from, to: range.to }}
+          allSelected={range.span === 'all'}
+          selectAll={() => changeRange()}
           validateCustom={overviewDates}
           maxDays={overviewMaxDays}
-          apply={(bounds) => {
-            setUser(user);
-            setRange({ ...bounds, zone: range.zone });
-            setCostDate(undefined);
-          }}
+          apply={changeRange}
         />
       </section>
       {usersQuery.isPending && !user ? <Loading label="正在载入用户…" /> : null}
@@ -387,11 +502,33 @@ export function ActivityOverview() {
           user={user}
           selectedKey={key}
           costDate={costDate}
-          setCostDate={setCostDate}
+          filters={filters}
+          update={update}
+          restore={
+            restore &&
+            restore.search.source === filters.source &&
+            restore.search.userId === filters.userId &&
+            restore.search.start === filters.start &&
+            restore.search.end === filters.end
+              ? restore
+              : undefined
+          }
+          onOpen={(conversation) =>
+            remember({
+              conversation,
+              search: filters,
+              top: main.current?.scrollTop ?? 0,
+              left: main.current?.querySelector('.overview-ranking-scroll')?.scrollLeft ?? 0,
+            })
+          }
           rankingRange={costRange ?? range}
           sort={sort}
-          setSort={setSort}
+          setSort={(sort) => update({ ...filters, sort })}
         />
+      ) : usersQuery.isSuccess && users.length ? (
+        <EmptyState title="请选择用户">
+          选定用户后，可查看各 Key 的费用、活动分布和会话排行。
+        </EmptyState>
       ) : usersQuery.isSuccess ? (
         <ActivityCost empty />
       ) : null}

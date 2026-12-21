@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link } from '@tanstack/react-router';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { metadataFilterFields } from '../client/conversation-filters';
 import { calendarDate, customDates } from '../client/dates';
@@ -35,16 +35,6 @@ const listDate = new Intl.DateTimeFormat('zh-CN', {
   month: 'long',
   day: 'numeric',
 });
-
-function canOpenLatest(search: AppSearch) {
-  return (
-    search.tab === undefined &&
-    search.c === undefined &&
-    search.r === undefined &&
-    search.sort === undefined &&
-    !hasFilters(search)
-  );
-}
 
 function Chip({ on, label, onClick }: { on: boolean; label: string; onClick: () => void }) {
   return (
@@ -199,7 +189,6 @@ export function ConversationList({
 }) {
   const page = useListPage(resetKey);
   const query = useQuery(conversationsQuery(search, page.cursor));
-  const navigate = useNavigate({ from: '/' });
   const rows = query.data?.rows ?? [];
   const filtered = hasFilters(search);
   const scoped =
@@ -216,17 +205,6 @@ export function ConversationList({
     };
   };
   const open = (id: number) => go(target(id));
-  const latest = page.cursor === undefined && query.isSuccess ? rows[0]?.id : undefined;
-  const openLatest = canOpenLatest(search);
-  useEffect(() => {
-    if (!openLatest || latest === undefined) return;
-    void navigate({
-      to: '/',
-      replace: true,
-      resetScroll: false,
-      search: (current) => (canOpenLatest(current) ? openAt(current, latest) : current),
-    });
-  }, [latest, navigate, openLatest]);
   useRowKeys(
     rows.map((row) => row.id),
     search.c,
@@ -405,6 +383,7 @@ export function RequestList({
                 activeOptions={{ exact: true }}
                 search={target(row)}
                 className="row request-row"
+                resetScroll={false}
                 aria-current={search.r === row.recordId ? 'true' : undefined}
               >
                 {row.search ? (

@@ -2,14 +2,14 @@ import { afterEach, expect, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import { API_RESPONSE_MAX_BYTES } from '../src/conversation-contracts';
 import { modelUsage } from '../src/server/model-usage';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
 const stores: Ledger[] = [];
 const noParams = new URLSearchParams();
 
 function fixture() {
   const store = new Ledger({
-    database: ':memory:',
+    database: 'isolated',
     source: 'synthetic',
     maxStorageBytes: 32_000_000,
     reserveBytes: 256_000,
@@ -23,8 +23,8 @@ function fixture() {
   return store;
 }
 
-afterEach(() => {
-  for (const store of stores.splice(0)) store.close();
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close();
 });
 
 const user = (content: string) => ({ role: 'user', content });
@@ -63,11 +63,11 @@ function envelope(model: string, input: unknown[], usage?: unknown, cost?: unkno
 
 async function insert(store: Ledger, value: Envelope) {
   const { id } = await store.ingest(Buffer.from(JSON.stringify(value)));
-  const row = store.db
+  const row = (await store.db
     .query<{ conversation_id: number | null }, [number]>(
       'SELECT conversation_id FROM requests WHERE id=?',
     )
-    .get(id)!;
+    .get(id))!;
   return { id, conversation: row.conversation_id! };
 }
 
@@ -130,13 +130,15 @@ test('model usage counts retained own attempts, keeps unknowns and excludes inhe
   );
   expect(fork.conversation).not.toBe(root.conversation);
   expect(
-    store.db
+    await store.db
       .query('SELECT forked_from_conversation, inherited_turns FROM conversations WHERE id=?')
       .get(fork.conversation),
   ).toEqual({ forked_from_conversation: root.conversation, inherited_turns: 1 });
-  expect(store.db.query('SELECT superseded FROM requests WHERE id=?').get(failed.id)).toEqual({
-    superseded: 1,
-  });
+  expect(await store.db.query('SELECT superseded FROM requests WHERE id=?').get(failed.id)).toEqual(
+    {
+      superseded: 1,
+    },
+  );
 
   const search = async (recordCost: unknown, consumer: number | null) => {
     const value = envelope(
@@ -149,7 +151,7 @@ test('model usage counts retained own attempts, keeps unknowns and excludes inhe
     const record = await insert(store, value);
     expect(record.conversation).toBeNull();
     if (consumer !== null)
-      store.db
+      await store.db
         .query('INSERT INTO search_links VALUES(?,?,0,0,?)')
         .run(record.id, consumer, 'synthetic-call');
   };
@@ -158,8 +160,8 @@ test('model usage counts retained own attempts, keeps unknowns and excludes inhe
   await search({ quota: 99, usd: 9 }, null);
 
   // These aggregates remain available when the archived payload cannot be restored.
-  store.db.exec("UPDATE requests SET payload=x'00'");
-  expect(modelUsage(store, root.conversation, noParams)).toEqual({
+  await store.db.exec("UPDATE request_payloads SET payload=decode('00','hex')");
+  expect(await modelUsage(store, root.conversation, noParams)).toEqual({
     rows: [
       {
         model: '',
@@ -183,7 +185,7 @@ test('model usage counts retained own attempts, keeps unknowns and excludes inhe
     searches: cost(2, [10, 2], [0.125, 1]),
     cursor: null,
   });
-  expect(modelUsage(store, fork.conversation, noParams)).toEqual({
+  expect(await modelUsage(store, fork.conversation, noParams)).toEqual({
     rows: [
       {
         model: 'fork-model',
@@ -214,7 +216,7 @@ test('model usage keeps an unsafe, negative or fractional token subtotal unknown
       completionTokens: 2.5,
     }),
   );
-  expect(modelUsage(store, root.conversation, noParams).rows).toEqual([
+  expect((await modelUsage(store, root.conversation, noParams)).rows).toEqual([
     {
       model: 'same-model',
       inputTotalTokens: null,
@@ -245,24 +247,28 @@ test('model usage pages escaped model names within the byte budget and scopes si
   }
   const other = await insert(store, envelope('unrelated', [user('other')]));
   const params = new URLSearchParams({ limit: '50' });
-  const first = modelUsage(store, conversationId, params);
+  const first = await modelUsage(store, conversationId, params);
   expect(first.cursor).toEqual(expect.any(String));
   expect(first.rows.length).toBeLessThan(50);
   expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(API_RESPONSE_MAX_BYTES);
   params.set('cursor', first.cursor!);
-  const second = modelUsage(store, conversationId, params);
+  const second = await modelUsage(store, conversationId, params);
   expect(Buffer.byteLength(JSON.stringify(second))).toBeLessThanOrEqual(API_RESPONSE_MAX_BYTES);
   expect([...first.rows, ...second.rows].map((row) => row.model)).toEqual(models);
   expect(second.cursor).toBeNull();
 
-  expect(() => modelUsage(store, other.conversation, params)).toThrow('invalid_cursor');
+  await expect(async () => await modelUsage(store, other.conversation, params)).toThrow(
+    'invalid_cursor',
+  );
   params.set('cursor', `${first.cursor}x`);
-  expect(() => modelUsage(store, conversationId, params)).toThrow('invalid_cursor');
+  await expect(async () => await modelUsage(store, conversationId, params)).toThrow(
+    'invalid_cursor',
+  );
   for (const query of ['limit=0', 'limit=51', 'limit=01', 'limit=2&limit=3', 'from=0'])
-    expect(() => modelUsage(store, conversationId, new URLSearchParams(query))).toThrow(
-      'invalid_filter',
-    );
-  expect(() => modelUsage(store, other.conversation + 1, noParams)).toThrow(
+    await expect(
+      async () => await modelUsage(store, conversationId, new URLSearchParams(query)),
+    ).toThrow('invalid_filter');
+  await expect(async () => await modelUsage(store, other.conversation + 1, noParams)).toThrow(
     'conversation_not_found',
   );
 });
@@ -281,14 +287,18 @@ test('model ordering survives additional requests and eviction of the cursor mod
   };
   const first = await add('alpha', 'first');
   await add('beta', 'second');
-  const { cursor } = modelUsage(store, first.conversation, new URLSearchParams({ limit: '1' }));
+  const { cursor } = await modelUsage(
+    store,
+    first.conversation,
+    new URLSearchParams({ limit: '1' }),
+  );
   expect(cursor).toBeString();
   await add('beta', 'third');
-  const next = () =>
-    modelUsage(store, first.conversation, new URLSearchParams({ cursor: cursor! })).rows;
-  expect(next()).toMatchObject([{ model: 'beta', archivedCost: { requestCount: 2 } }]);
-  store.db.transaction(() =>
-    (store as unknown as { deleteRoot(id: number): void }).deleteRoot(first.id),
-  )();
-  expect(next()).toMatchObject([{ model: 'beta', archivedCost: { requestCount: 2 } }]);
+  const next = async () =>
+    (await modelUsage(store, first.conversation, new URLSearchParams({ cursor: cursor! }))).rows;
+  expect(await next()).toMatchObject([{ model: 'beta', archivedCost: { requestCount: 2 } }]);
+  await store.db.transaction(() =>
+    (store as unknown as { deleteRoot(id: number): Promise<void> }).deleteRoot(first.id),
+  );
+  expect(await next()).toMatchObject([{ model: 'beta', archivedCost: { requestCount: 2 } }]);
 });

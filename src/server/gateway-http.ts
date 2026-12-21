@@ -19,7 +19,9 @@ export async function gatewayLogHttp(
     const result = await detail.lookup(integer(id, 0, 1), request.signal);
     return privateHeaders(Response.json(boundedJson(result)));
   } catch (error) {
-    return privateHeaders(failure(error, { endpoint: 'gateway_log', phase: 'response', started }));
+    return privateHeaders(
+      failure(error, { endpoint: 'gateway_log', phase: 'response', started }, request.signal),
+    );
   }
 }
 
@@ -53,11 +55,11 @@ export async function gatewayAuditHttp(request: Request, store: Ledger, audit: G
     const result =
       request.method === 'POST'
         ? await audit.compare(await comparisonWindow(request), request.signal)
-        : audit.view();
+        : await audit.view();
     return privateHeaders(Response.json(boundedJson(result)));
   } catch (error) {
     return privateHeaders(
-      failure(error, { endpoint: 'gateway_audit', phase: 'response', started }),
+      failure(error, { endpoint: 'gateway_audit', phase: 'response', started }, request.signal),
     );
   }
 }

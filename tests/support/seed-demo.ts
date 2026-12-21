@@ -1,13 +1,8 @@
-/** Synthetic local-only browser data: bun run <this-file> /tmp/contextledger-demo/ledger.sqlite */
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { Envelope } from '../../src/contracts';
 import { Ledger } from '../../src/server/storage';
 
-const database = resolve(process.argv[2] ?? '/tmp/contextledger-conversation-demo/ledger.sqlite');
-if (existsSync(database))
-  throw new Error('Refusing to overwrite an existing database; choose a fresh temporary path');
-mkdirSync(dirname(database), { recursive: true });
+const database = process.env.LEDGER_TEST_DATABASE_URL;
+if (!database) throw new Error('A fresh LEDGER_TEST_DATABASE_URL is required');
 const store = new Ledger({
   database,
   maxStorageBytes: 128 * 1024 * 1024,
@@ -19,6 +14,7 @@ const store = new Ledger({
   source: 'synthetic-demo',
   maintenanceMs: 30000,
 });
+if ((await store.storageSummary()).records) throw new Error('Expected a fresh archive');
 let sequence = 0;
 function env(
   input: unknown[],
@@ -332,33 +328,35 @@ const scenarios = {
   searchConsumer,
 };
 const scenarioRows = Object.fromEntries(
-  Object.entries(scenarios).map(([name, recordId]) => {
-    const row = store.db
-      .query<
+  await Promise.all(
+    Object.entries(scenarios).map(async ([name, recordId]) => {
+      const row = (await store.db
+        .query<
+          {
+            conversation_id: number;
+            turn_index: number;
+            retry_of_turn: number | null;
+            superseded: number;
+            completeness: string;
+          },
+          [number]
+        >(
+          'SELECT conversation_id,turn_index,retry_of_turn,superseded,completeness FROM requests WHERE id=?',
+        )
+        .get(recordId))!;
+      return [
+        name,
         {
-          conversation_id: number;
-          turn_index: number;
-          retry_of_turn: number | null;
-          superseded: number;
-          completeness: string;
+          recordId,
+          conversationId: row.conversation_id,
+          turnIndex: row.turn_index,
+          retryOf: row.retry_of_turn,
+          superseded: !!row.superseded,
+          completeness: row.completeness,
         },
-        [number]
-      >(
-        'SELECT conversation_id,turn_index,retry_of_turn,superseded,completeness FROM requests WHERE id=?',
-      )
-      .get(recordId)!;
-    return [
-      name,
-      {
-        recordId,
-        conversationId: row.conversation_id,
-        turnIndex: row.turn_index,
-        retryOf: row.retry_of_turn,
-        superseded: !!row.superseded,
-        completeness: row.completeness,
-      },
-    ];
-  }),
+      ];
+    }),
+  ),
 );
 // A 40-turn conversation: opens at its latest turns; scrolling up loads earlier ranges.
 let longHistory: unknown[] = [user('长会话第 1 轮：列出四十个合成检查项。')];
@@ -370,12 +368,12 @@ for (let turn = 1; turn <= 40; turn++) {
   if (turn === 1) longRecord = id;
   longHistory = [...longHistory, { role: 'assistant', content: answer }];
 }
-const longConversation = store.db
+const longConversation = (await store.db
   .query<{ conversation_id: number }, [number]>('SELECT conversation_id FROM requests WHERE id=?')
-  .get(longRecord)!.conversation_id;
-const first = store.db
+  .get(longRecord))!.conversation_id;
+const first = (await store.db
   .query<{ conversation_id: number }, [number]>('SELECT conversation_id FROM requests WHERE id=?')
-  .get(main)!;
+  .get(main))!;
 // One desktop conversation with two user interactions and many gateway calls.
 const deliveryThread = 'delivery-review';
 let previousResponseId: string | undefined;
@@ -439,14 +437,13 @@ await deliveryStep(
     },
   ],
 );
-const deliveryReview = store.db
+const deliveryReview = (await store.db
   .query<{ conversation_id: number; host_request_id: string }, [number]>(
     'SELECT conversation_id,host_request_id FROM requests WHERE id=?',
   )
-  .get(firstDeliveryStep)!;
+  .get(firstDeliveryStep))!;
 console.log(
   JSON.stringify({
-    database,
     source: 'synthetic-demo',
     deliveryReview,
     mainConversationId: first.conversation_id,
@@ -460,4 +457,4 @@ console.log(
     ingestToken: 'synthetic-demo-ingest-token',
   }),
 );
-store.close();
+await store.close();

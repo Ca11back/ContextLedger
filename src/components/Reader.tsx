@@ -21,7 +21,7 @@ import type { ConversationDetail, RequestRow } from '../conversation-contracts';
 import { ErrorState, Loading } from './Feedback';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { Icon } from './Icon';
-import { InteractionTranscript } from './InteractionReader';
+import { InteractionTranscript, useInteractionWindow } from './InteractionReader';
 import { ModelUsage } from './ModelUsage';
 import { RawBrowser } from './RawDrawer';
 import { RequestBadges } from './RequestBadges';
@@ -345,10 +345,11 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
   if (view.routeTurn !== search.t || view.routeFocus !== search.focus)
     restart(initialStart(search.t));
 
+  const windowKey = `${instance}:${view.revision}`;
+  const interactions = useInteractionWindow(id, view.start, windowKey);
   if (detail.isPending) return <Loading label="正在打开会话…" />;
   if (detail.isError)
     return <ErrorState error={detail.error} retry={() => void detail.refetch()} />;
-  const windowKey = `${instance}:${view.revision}`;
   return (
     <div className="conversation-reader">
       <ConversationHeader
@@ -364,7 +365,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
       />
       <InteractionTranscript
         key={windowKey}
-        windowKey={windowKey}
+        query={interactions}
         detail={detail.data}
         start={view.start}
         search={search}

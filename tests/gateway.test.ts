@@ -1,7 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import type { GatewayAuditResult, GatewayLogResult, GatewayWindow } from '../src/gateway-contracts';
 import { type Config, loadConfig } from '../src/server/config';
@@ -12,8 +9,8 @@ import { GatewayDetail } from '../src/server/gateway-detail';
 import { gatewayAuditHttp, gatewayLogHttp } from '../src/server/gateway-http';
 import { ingestHttp } from '../src/server/http';
 import { SCHEMA_VERSION } from '../src/server/linking';
-import { Ledger } from '../src/server/storage';
 import { Transport } from '../src/server/transport';
+import { Ledger } from './support/postgres';
 import { literalManifest, transfer } from './transfer-helpers';
 
 const gateway: GatewayConfig = {
@@ -22,7 +19,7 @@ const gateway: GatewayConfig = {
   auditEnabled: false,
 };
 const config: Config = {
-  database: ':memory:',
+  database: 'isolated',
   maxStorageBytes: 64 * 1024 * 1024,
   reserveBytes: 1024 * 1024,
   maxBodyBytes: 1024 * 1024,
@@ -33,22 +30,13 @@ const config: Config = {
   maintenanceMs: 30_000,
   gateway,
 };
-const stores = new Set<Ledger>();
-const directories = new Set<string>();
 function open(options: Partial<Config> = {}) {
   const store = new Ledger({ ...config, ...options });
-  stores.add(store);
   return store;
 }
-function close(store: Ledger) {
-  stores.delete(store);
-  store.db.close();
+async function close(store: Ledger) {
+  await store.db.close();
 }
-afterEach(() => {
-  for (const store of stores) close(store);
-  for (const dir of directories) rmSync(dir, { recursive: true, force: true });
-  directories.clear();
-});
 
 const second = Math.floor(Date.now() / 1000) - 900;
 const admin = `Basic ${Buffer.from(`${config.adminUser}:${config.adminPassword}`).toString('base64')}`;
@@ -224,7 +212,7 @@ test('New API permits HTTP for local and private origins and requires HTTPS exte
 
 test('an optional gateway misconfiguration keeps wire ingestion and local diagnostics available', async () => {
   const env = {
-    LEDGER_DATABASE: ':memory:',
+    LEDGER_DATABASE_URL: 'postgres://localhost/test',
     LEDGER_MAX_STORAGE_MB: '64',
     LEDGER_INGEST_TOKEN: config.ingestToken,
     LEDGER_ADMIN_PASSWORD: config.adminPassword,
@@ -257,7 +245,7 @@ test('an optional gateway misconfiguration keeps wire ingestion and local diagno
       'Use distinct strong administrator and ingestion credentials',
     );
     const store = new Ledger(loaded);
-    stores.add(store);
+
     const value = envelope('optional-gateway-offline');
     value.capture = {
       request_plugins: {
@@ -287,7 +275,7 @@ test('an optional gateway misconfiguration keeps wire ingestion and local diagno
     );
     expect(received.status).toBe(200);
     const { record_id: id } = await received.json();
-    expect(Buffer.from(store.restore(id)).toString('utf8')).toBe(body);
+    expect(Buffer.from(await store.restore(id)).toString('utf8')).toBe(body);
     const response = await gatewayLogHttp(
       new Request(`http://ledger.invalid/api/requests/${id}/gateway-log`, {
         headers: { authorization: admin },
@@ -318,7 +306,7 @@ test('an optional gateway misconfiguration keeps wire ingestion and local diagno
     expect(snapshot.connectionIssue).toBe(reason);
     expect(snapshot.scheduleEnabled).toBe(false);
     expect(snapshot.coverage).toEqual([]);
-    close(store);
+    await close(store);
   }
 });
 
@@ -328,7 +316,7 @@ test('gateway detail requires independent CL auth and projects verified retries 
   const missing = await insert(store, envelope(''));
   const unknown = await insert(store, envelope('unknown', 'openai_responses', null));
   const otherSource = await insert(store, envelope('another-source'));
-  store.db.query("UPDATE requests SET source='other' WHERE id=?").run(otherSource);
+  await store.db.query("UPDATE requests SET source='other' WHERE id=?").run(otherSource);
   let calls = 0;
   const client = new GatewayClient(gateway, async (url, init) => {
     calls++;
@@ -515,11 +503,13 @@ test('cancelling the last detail caller cancels upstream; a second waiter can co
   const store = open();
   const id = await insert(store, envelope('detail'));
   const signals: AbortSignal[] = [];
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const responses: ((value: Response) => void)[] = [];
   const detail = new GatewayDetail(
     store,
     new GatewayClient(gateway, (url, init) => {
       const signal = init.signal!;
+      started[signals.length]!.resolve();
       signals.push(signal);
       return new Promise((resolve, reject) => {
         responses.push(() => resolve(page(url, [row('detail')])));
@@ -528,8 +518,9 @@ test('cancelling the last detail caller cancels upstream; a second waiter can co
     }),
   );
   const first = new AbortController();
-  const cancelled = detail.lookup(id, first.signal);
   const waits = detail.lookup(id, liveSignal());
+  await started[0]!.promise;
+  const cancelled = detail.lookup(id, first.signal);
   first.abort();
   expect((await cancelled).status).toBe('timeout');
   expect(signals).toHaveLength(1);
@@ -539,6 +530,7 @@ test('cancelling the last detail caller cancels upstream; a second waiter can co
   const other = await insert(store, envelope('cancel'));
   const last = new AbortController();
   const result = detail.lookup(other, last.signal);
+  await started[1]!.promise;
   last.abort();
   expect((await result).status).toBe('timeout');
   expect(signals[1]?.aborted).toBe(true);
@@ -652,7 +644,9 @@ test('audit uses half-open timestamps and both types; repeats replace events and
   expect(result.candidates).toHaveLength(3);
   expect((await audit.compare(window, liveSignal())).candidates).toEqual(result.candidates);
   await insert(store, envelope('待核实'));
-  expect(audit.view().candidates.find((item) => item.requestId === '待核实')).toBeUndefined();
+  expect(
+    (await audit.view()).candidates.find((item) => item.requestId === '待核实'),
+  ).toBeUndefined();
   expect(calls).toHaveLength(4);
 });
 
@@ -712,9 +706,7 @@ test('manual and scheduled scans share one slot, and caller cancellation keeps t
 });
 
 test('saturation splits persist across restart and a saturated second leaves an independent gap', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gateway-audit-'));
-  directories.add(dir);
-  const database = join(dir, 'db.sqlite');
+  const database = crypto.randomUUID();
   let now = Date.now();
   let store = open({ database });
   const calls: GatewayWindow[] = [];
@@ -731,7 +723,7 @@ test('saturation splits persist across restart and a saturated second leaves an 
   let audit = new GatewayAudit(store, client, () => now, limits);
   expect((await audit.compare(window, liveSignal())).status).toBe('partial');
   expect(calls).toEqual([window]);
-  close(store);
+  await close(store);
   store = open({ database });
   audit = new GatewayAudit(store, client, () => now, limits);
   const result = await audit.compare(window, liveSignal());
@@ -743,13 +735,13 @@ test('saturation splits persist across restart and a saturated second leaves an 
   expect(remaining.status).toBe('partial');
   expect(remaining.coverage).toEqual([{ from: second + 1, to: second + 2, types: [2, 5] }]);
   expect(remaining.continuousThrough).toBeNull();
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect(
+    await store.db.query('SELECT max(version) AS user_version FROM ledger_migrations').get(),
+  ).toEqual({ user_version: SCHEMA_VERSION });
 });
 
 test('ordinary maintenance physically expires audit state with gateway access disabled', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gateway-expiry-'));
-  directories.add(dir);
-  const database = join(dir, 'db.sqlite');
+  const database = crypto.randomUUID();
   let store = open({ database });
   const id = await insert(store, envelope('archive-retained'));
   const now = Date.now();
@@ -764,26 +756,31 @@ test('ordinary maintenance physically expires audit state with gateway access di
     () => now,
   );
   await failure.compare({ from: second + 1, to: second + 2 }, liveSignal());
-  const counts = () =>
-    ['gateway_audit_candidates', 'gateway_audit_coverage', 'gateway_audit_deletions'].map(
-      (table) =>
-        store.db.query<{ count: number }, []>(`SELECT count(*) AS count FROM ${table}`).get()
-          ?.count,
+  const counts = async () =>
+    await Promise.all(
+      ['gateway_audit_candidates', 'gateway_audit_coverage', 'gateway_audit_deletions'].map(
+        async (table) =>
+          (
+            await store.db
+              .query<{ count: number }, []>(`SELECT count(*) AS count FROM ${table}`)
+              .get()
+          )?.count,
+      ),
     );
-  store.db
+  await store.db
     .query('INSERT INTO gateway_audit_deletions VALUES(?,?,?,?,?,?)')
     .run(config.source, 'tomb', 11, 22, now, 'age');
-  expect(counts()).toEqual([1, 1, 1]);
-  close(store);
+  expect(await counts()).toEqual([1, 1, 1]);
+  await close(store);
   store = open({ database, gateway: undefined });
-  await store.maintain(0, now + 7 * 86_400_000 + 1);
-  expect(counts()).toEqual([0, 0, 0]);
+  await store.maintain(now + 7 * 86_400_000 + 1);
+  expect(await counts()).toEqual([0, 0, 0]);
   expect(
-    store.db
-      .query("SELECT json_array_length(state,'$.gaps') AS gaps FROM gateway_audit_state")
+    await store.db
+      .query("SELECT json_array_length(state::json->'gaps') AS gaps FROM gateway_audit_state")
       .get(),
   ).toEqual({ gaps: 0 });
-  expect(Buffer.from(store.restore(id)).toString()).toContain('archive-retained');
+  expect(Buffer.from(await store.restore(id)).toString()).toContain('archive-retained');
 });
 
 test('scheduled scan is opt-in, respects active hours and uses overlap after restart', async () => {
@@ -820,9 +817,7 @@ test('scheduled scan is opt-in, respects active hours and uses overlap after res
 });
 
 test('a long outage persists the historical break and starts a new proof only after export', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'gateway-catch-up-'));
-  directories.add(dir);
-  const database = join(dir, 'db.sqlite');
+  const database = crypto.randomUUID();
   const scheduled = { ...gateway, auditEnabled: true };
   let store = open({ database, gateway: scheduled });
   let now = Date.parse('2026-07-04T23:00:00Z');
@@ -843,8 +838,8 @@ test('a long outage persists the historical break and starts a new proof only af
   expect(first?.expiredGap).toBeNull();
 
   now += 8 * 86_400_000;
-  await store.maintain(0, now);
-  close(store);
+  await store.maintain(now);
+  await close(store);
   store = open({ database, gateway: scheduled });
   const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 5000, exports: 2 };
   let audit = new GatewayAudit(store, client, () => now, limits);
@@ -859,10 +854,10 @@ test('a long outage persists the historical break and starts a new proof only af
 
   reject = false;
   now += auditIntervalMs;
-  close(store);
+  await close(store);
   store = open({ database, gateway: scheduled });
   audit = new GatewayAudit(store, client, () => now, limits);
-  expect(audit.view().expiredGap).toEqual(failed?.expiredGap);
+  expect((await audit.view()).expiredGap).toEqual(failed?.expiredGap);
   const recovered = await audit.tick();
   expect(calls.slice(-2)).toEqual([
     [2, floor(), floor() + 299],
@@ -877,7 +872,9 @@ test('a long outage persists the historical break and starts a new proof only af
   });
   expect(recovered?.gaps[0]).toMatchObject({ from: floor() + 300, reason: 'pending' });
   expect(recovered?.gaps.at(-1)).toMatchObject({ to: now / 1000 - 300, reason: 'pending' });
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect(
+    await store.db.query('SELECT max(version) AS user_version FROM ledger_migrations').get(),
+  ).toEqual({ user_version: SCHEMA_VERSION });
 });
 
 test('an old stalled frontier can resume from the newer coverage already in the database', async () => {
@@ -891,17 +888,17 @@ test('an old stalled frontier can resume from the newer coverage already in the 
   });
   const first = await new GatewayAudit(store, client, () => now).tick();
   now += 8 * 86_400_000;
-  await store.maintain(0, now);
+  await store.maintain(now);
   const to = now / 1000 - 300;
   const floor = to - 7 * 86_400;
   // The previous release proved newer slices without updating the old frontier.
-  store.db
+  await store.db
     .query(`
       UPDATE gateway_audit_state
-      SET state=json_set(json_remove(state,'$.scheduledThrough'),'$.scheduledTo',?)
+      SET state=jsonb_set(state::jsonb - 'scheduledThrough','{scheduledTo}',to_jsonb(?::bigint))::text
     `)
     .run(to - 300);
-  store.db
+  await store.db
     .query('INSERT INTO gateway_audit_coverage VALUES(?,?,?,?,?)')
     .run(config.source, floor, to - 300, now, 3);
 
@@ -933,11 +930,11 @@ test('verified error-only scheduling stays continuous across the retention floor
   const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 5000, exports: 300 };
   let priorThrough = 0;
   for (let day = 0; day <= 8; day++) {
-    await store.maintain(0, now);
+    await store.maintain(now);
     calls.length = 0;
     if (day === 8) {
-      store.db
-        .query("UPDATE gateway_audit_state SET state=json_remove(state,'$.scheduledThrough')")
+      await store.db
+        .query("UPDATE gateway_audit_state SET state=(state::jsonb - 'scheduledThrough')::text")
         .run();
     }
     const result = await new GatewayAudit(store, client, () => now, limits).tick();
@@ -955,7 +952,7 @@ test('verified error-only scheduling stays continuous across the retention floor
   }
 
   now += 7 * dayMs;
-  await store.maintain(0, now);
+  await store.maintain(now);
   const floor = now / 1000 - 300 - 7 * 86_400;
   calls.length = 0;
   const result = await new GatewayAudit(store, client, () => now, { ...limits, exports: 1 }).tick();
@@ -966,7 +963,7 @@ test('verified error-only scheduling stays continuous across the retention floor
     coverage: [{ from: floor, to: floor + 300, types: [5] }],
   });
   expect(calls).toEqual([floor]);
-});
+}, 30000);
 
 test('repeated scheduled timeouts persist backoff and a successful retry clears it', async () => {
   const scheduled = { ...gateway, auditEnabled: true };
@@ -981,7 +978,7 @@ test('repeated scheduled timeouts persist backoff and a successful retry clears 
       signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
     });
   });
-  const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 25, exports: 48 };
+  const limits = { rows: 10, bytes: 1024 * 1024, timeoutMs: 300, exports: 48 };
   let audit = new GatewayAudit(store, client, () => now, limits);
   expect(await audit.tick()).toMatchObject({
     status: 'timeout',
@@ -1006,7 +1003,7 @@ test('age eviction records a bounded clue; disabled consumption is distinct from
   const now = Date.now();
   const archived = envelope('age-evicted');
   await insert(store, archived, now - 2 * 86_400_000);
-  await store.maintain(0, now);
+  await store.maintain(now);
   const client = new GatewayClient(gateway, async (url) =>
     exported(url.searchParams.get('type') === '2' ? [row('age-evicted')] : []),
   );
@@ -1048,7 +1045,7 @@ test('error-only refresh keeps earlier positive consumption evidence until its o
   ]);
   expect(result.coverage).toEqual([{ ...window, types: [5] }]);
   now = original + 7 * 86_400_000;
-  expect(audit.view().candidates).toMatchObject([
+  expect((await audit.view()).candidates).toMatchObject([
     { requestId: 'both-types', types: [5], eventCount: 1 },
   ]);
 });
@@ -1089,8 +1086,8 @@ test('consumption coverage survives setting changes and its continuous frontier 
   expect(compare.candidates).toMatchObject([{ requestId: 'error-only', types: [5] }]);
   expect(compare.continuousThrough).toBe(second + 1);
   const reenabled = new GatewayAudit(store, makeClient(gateway), () => now + 1000);
-  expect(reenabled.view().coverage).toEqual(compare.coverage);
-  expect(reenabled.view().continuousThrough).toBe(second + 1);
+  expect((await reenabled.view()).coverage).toEqual(compare.coverage);
+  expect((await reenabled.view()).continuousThrough).toBe(second + 1);
   const filled = await reenabled.compare({ from: second + 1, to: second + 3 }, liveSignal());
   expect(filled.coverage).toEqual([{ ...window, types: [2, 5] }]);
   expect(filled.continuousThrough).toBe(second + 3);

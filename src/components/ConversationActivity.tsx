@@ -45,13 +45,13 @@ function HourTurns({
   return (
     <div className="activity-turns">
       <h3>
-        {hourLabel(hour)}:00–{hourLabel(hour + 1)}:00 · {count(day.hours[hour].requests)} 条请求
+        {hourLabel(hour)}:00–{hourLabel(hour + 1)}:00 · {count(day.hours[hour]!.requests)} 条请求
       </h3>
       {query.isPending ? (
         <Loading label="正在载入这个小时的请求…" />
       ) : query.isError && !query.data ? (
         <ErrorState error={query.error} retry={() => void query.refetch()} />
-      ) : query.data?.pages[0].turns.length ? (
+      ) : query.data?.pages[0]?.turns.length ? (
         <ul>
           {query.data.pages
             .flatMap((page) => page.turns)
@@ -141,7 +141,7 @@ function HourlyActivity({
       <fieldset className="activity-hours">
         <legend className="sr-only">按小时选择请求，本地时间</legend>
         {hours.map((index) => {
-          const value = day.hours[index];
+          const value = day.hours[index]!;
           return value.requests ? (
             <label key={index} className="activity-hour" title={metricLabel(metric, value)}>
               <input

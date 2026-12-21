@@ -74,7 +74,7 @@ function CalendarMonth({
   reselect?: boolean;
 }) {
   const [year, monthNumber] = month.split('-').map(Number);
-  const first = days[0];
+  const first = days[0]!;
   const slots = first.weekday + days.length;
   const weeks = Array.from({ length: Math.ceil(slots / 7) }, (_, week) => week * 7);
   return (
@@ -170,10 +170,10 @@ export function WeekdayActivity({ calendar }: { calendar: Calendar }) {
                 {hours.map((hour) => (
                   <td
                     key={hour}
-                    title={metricLabel(metric, row[hour])}
-                    data-heat={intensity(metric, row[hour], maxWeekday)}
+                    title={metricLabel(metric, row[hour]!)}
+                    data-heat={intensity(metric, row[hour]!, maxWeekday)}
                   >
-                    {metricShort(metric, row[hour])}
+                    {metricShort(metric, row[hour]!)}
                   </td>
                 ))}
                 <td title={metricLabel(metric, combine(row))}>

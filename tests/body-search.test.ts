@@ -1,19 +1,14 @@
-import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, test } from 'bun:test';
 import type { BodySearchInput } from '../src/body-search-contracts';
 import type { Envelope } from '../src/contracts';
 import { bodySearch, bodySearchHttp } from '../src/server/body-search';
 import { textContinuation } from '../src/server/conversation-api';
 import { interactionMessages, interactions } from '../src/server/interaction-api';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
-const fixtures: { store: Ledger; dir: string }[] = [];
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'ledger-body-search-'));
   const store = new Ledger({
-    database: join(dir, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     source: 'synthetic',
     maxStorageBytes: 128 * 1024 * 1024,
     reserveBytes: 256 * 1024,
@@ -23,16 +18,8 @@ function fixture() {
     ingestToken: 'synthetic-ingest-token-12345678',
     maintenanceMs: 30000,
   });
-  fixtures.push({ store, dir });
   return store;
 }
-
-afterEach(() => {
-  for (const { store, dir } of fixtures.splice(0)) {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 function responseItem(text: string, extra: Record<string, unknown> = {}) {
   return {
@@ -61,10 +48,10 @@ function envelope(input: unknown[], output: unknown[] = [responseItem('finished'
 }
 const user = (content: string) => ({ role: 'user', content });
 const insert = (store: Ledger, env: Envelope) => store.ingest(Buffer.from(JSON.stringify(env)));
-function remove(store: Ledger, id: number) {
-  store.db.transaction(() =>
-    (store as unknown as { deleteRoot(id: number): void }).deleteRoot(id),
-  )();
+async function remove(store: Ledger, id: number) {
+  await store.db.transaction(() =>
+    (store as unknown as { deleteRoot(id: number): Promise<void> }).deleteRoot(id),
+  );
 }
 
 test('search selects literal multilingual and code text, with deep source anchors', async () => {
@@ -84,7 +71,7 @@ test('search selects literal multilingual and code text, with deep source anchor
   );
   env.report.startedAt = 1720000000000;
   const { id } = await insert(store, env);
-  const long = bodySearch(store, { query: needle.toUpperCase() }).rows[0]!;
+  const long = (await bodySearch(store, { query: needle.toUpperCase() })).rows[0]!;
   expect(long).toMatchObject({
     recordId: id,
     at: env.report.startedAt,
@@ -94,14 +81,14 @@ test('search selects literal multilingual and code text, with deep source anchor
   expect(long.excerpt.matchStart).toBe(leading.length);
   const { text, start, matchStart, matchEnd } = long.excerpt;
   expect(text.slice(matchStart - start, matchEnd - start)).toBe(needle);
-  expect(textContinuation(store, long.textContinuation)).toMatchObject({
+  expect(await textContinuation(store, long.textContinuation)).toMatchObject({
     messageId: long.messageId,
     offset: start,
     text,
   });
-  const first = interactions(store, long.conversationId, new URLSearchParams());
+  const first = await interactions(store, long.conversationId, new URLSearchParams());
   expect(first.interactions[0]!.messages.every((msg) => msg.id !== long.messageId)).toBe(true);
-  const anchor = interactionMessages(
+  const anchor = await interactionMessages(
     store,
     long.conversationId,
     new URLSearchParams({
@@ -110,18 +97,18 @@ test('search selects literal multilingual and code text, with deep source anchor
     }),
   );
   expect(anchor.messages[0]!.id).toBe(long.messageId);
-  expect(bodySearch(store, { query: '单' }).rows[0]!.role).toBe('assistant');
-  expect(bodySearch(store, { query: '词组' }).rows.map((hit) => hit.role)).toEqual([
+  expect((await bodySearch(store, { query: '单' })).rows[0]!.role).toBe('assistant');
+  expect((await bodySearch(store, { query: '词组' })).rows.map((hit) => hit.role)).toEqual([
     'assistant',
     'user',
   ]);
-  expect(bodySearch(store, { query: 'excluded' }).rows).toEqual([]);
-  expect(bodySearch(store, { query: '词', from: 1720000000001 }).rows).toEqual([]);
-  expect(bodySearch(store, { query: '词', to: 1719999999999 }).rows).toEqual([]);
+  expect((await bodySearch(store, { query: 'excluded' })).rows).toEqual([]);
+  expect((await bodySearch(store, { query: '词', from: 1720000000001 })).rows).toEqual([]);
+  expect((await bodySearch(store, { query: '词', to: 1719999999999 })).rows).toEqual([]);
   expect(
-    bodySearch(store, { query: '词', from: 1720000000000, to: 1720000000000 }).rows,
+    (await bodySearch(store, { query: '词', from: 1720000000000, to: 1720000000000 })).rows,
   ).toHaveLength(2);
-  expect(bodySearch(store, { query: '词', model: 'anything-else' }).rows).toEqual([]);
+  expect((await bodySearch(store, { query: '词', model: 'anything-else' })).rows).toEqual([]);
 });
 
 test('independent equal prompts paginate, authenticate, rebuild and follow deletion', async () => {
@@ -130,23 +117,23 @@ test('independent equal prompts paginate, authenticate, rebuild and follow delet
   const { id: first } = await insert(store, envelope([user(query)]));
   const { id: second } = await insert(store, envelope([user(query)]));
   const input: BodySearchInput = { query, limit: 1, user: 'user', token: 'token', kind: 'main' };
-  const before = bodySearch(store, input);
+  const before = await bodySearch(store, input);
   expect(before.rows.map((hit) => hit.recordId)).toEqual([second]);
   expect(before.rows[0]!.timeSource).toBe('received');
   expect(before.cursor).toBeString();
   expect(Buffer.from(before.cursor!.split('.')[0]!, 'base64url').toString()).not.toContain(query);
-  expect(() => bodySearch(store, { ...input, query: 'another', cursor: before.cursor })).toThrow(
-    'invalid_cursor',
-  );
+  await expect(
+    async () => await bodySearch(store, { ...input, query: 'another', cursor: before.cursor }),
+  ).toThrow('invalid_cursor');
   const remaining = { ...input, cursor: before.cursor! };
-  expect(bodySearch(store, remaining).rows.map((hit) => hit.recordId)).toEqual([first]);
-  store.rebuildConversations();
-  expect(bodySearch(store, input)).toEqual(before);
-  expect(store.integrity().mismatches).toBe(0);
-  remove(store, second);
-  expect(bodySearch(store, remaining).rows.map((hit) => hit.recordId)).toEqual([first]);
+  expect((await bodySearch(store, remaining)).rows.map((hit) => hit.recordId)).toEqual([first]);
+  await store.rebuildConversations();
+  expect(await bodySearch(store, input)).toEqual(before);
+  expect((await store.integrity()).mismatches).toBe(0);
+  await remove(store, second);
+  expect((await bodySearch(store, remaining)).rows.map((hit) => hit.recordId)).toEqual([first]);
   expect(
-    store.db.query('SELECT 1 FROM body_search_candidates WHERE request_id=?').get(second),
+    await store.db.query('SELECT 1 FROM body_search_candidates WHERE request_id=?').get(second),
   ).toBeNull();
 
   const url = 'http://localhost/api/body-search';
@@ -181,7 +168,7 @@ test('independent equal prompts paginate, authenticate, rebuild and follow delet
   );
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toContain('no-store');
-  expect(await response.json()).toEqual(bodySearch(store, input));
+  expect(await response.json()).toEqual(await bodySearch(store, input));
   const secureOrigin = { authorization: auth, origin: 'https://localhost' };
   const browserPost = (site: string) =>
     bodySearchHttp(post(JSON.stringify(input), { ...secureOrigin, 'sec-fetch-site': site }), store);
@@ -226,7 +213,7 @@ test('only a valid current witness extends a captured output hit at its original
   };
   const { id } = await insert(store, original);
   const query = 'verified-tail';
-  expect(bodySearch(store, { query }).rows).toEqual([]);
+  expect((await bodySearch(store, { query })).rows).toEqual([]);
   const witness = declare(
     envelope([
       responseItem(`Captured ${'😀'.repeat(2200)}${query}`, {
@@ -239,12 +226,14 @@ test('only a valid current witness extends a captured output hit at its original
     1000,
   );
   const { id: witnessId } = await insert(store, witness);
-  const [hit] = bodySearch(store, { query }).rows;
+  const [hit] = (await bodySearch(store, { query })).rows;
   expect(hit).toMatchObject({ messageId: `${id}:output:0`, at: 500, messageCursor: null });
-  expect(textContinuation(store, hit!.textContinuation).text).toContain(query);
-  remove(store, witnessId);
-  expect(bodySearch(store, { query }).rows).toEqual([]);
-  expect(() => textContinuation(store, hit!.textContinuation)).toThrow('message_not_found');
+  expect((await textContinuation(store, hit!.textContinuation)).text).toContain(query);
+  await remove(store, witnessId);
+  expect((await bodySearch(store, { query })).rows).toEqual([]);
+  await expect(async () => await textContinuation(store, hit!.textContinuation)).toThrow(
+    'message_not_found',
+  );
 });
 
 test('bounded scans resume past an empty candidate page', async () => {
@@ -256,10 +245,10 @@ test('bounded scans resume past an empty candidate page', async () => {
     env.context.model = 'excluded-model';
     await insert(store, env);
   }
-  const first = bodySearch(store, { query, model: 'gpt-test' });
+  const first = await bodySearch(store, { query, model: 'gpt-test' });
   expect(first.rows).toEqual([]);
   expect(first.cursor).toBeString();
-  const second = bodySearch(store, { query, model: 'gpt-test', cursor: first.cursor! });
+  const second = await bodySearch(store, { query, model: 'gpt-test', cursor: first.cursor! });
   expect(second.rows.map((hit) => hit.recordId)).toEqual([id]);
   expect(second.cursor).toBeNull();
 });
@@ -313,7 +302,7 @@ test('the four adapters supply searchable user and assistant text without specia
     env.report.response = { status: 200, body: response };
     ids.push((await insert(store, env)).id);
   }
-  const hits = bodySearch(store, { query }).rows;
+  const hits = (await bodySearch(store, { query })).rows;
   for (const id of ids)
     expect(hits.filter((hit) => hit.recordId === id).map((hit) => hit.role)).toEqual([
       'assistant',

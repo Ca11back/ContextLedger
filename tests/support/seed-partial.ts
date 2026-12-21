@@ -1,14 +1,10 @@
-/** Synthetic browser fixture only. bun run <this-file> /tmp/<fresh>/ledger.sqlite */
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { Envelope } from '../../src/contracts';
 import { fragments } from '../../src/server/conversation-api';
 import { Ledger } from '../../src/server/storage';
 import { partialLoopFixtures } from './partial-fixtures';
 
-const database = resolve(process.argv[2] ?? '/tmp/contextledger-partial-demo/ledger.sqlite');
-if (existsSync(database)) throw new Error('fresh_demo_database_required');
-mkdirSync(dirname(database), { recursive: true });
+const database = process.env.LEDGER_TEST_DATABASE_URL;
+if (!database) throw new Error('A fresh LEDGER_TEST_DATABASE_URL is required');
 const store = new Ledger({
   database,
   maxStorageBytes: 128 * 1024 * 1024,
@@ -20,8 +16,9 @@ const store = new Ledger({
   source: 'synthetic',
   maintenanceMs: 30000,
 });
+if ((await store.storageSummary()).records) throw new Error('Expected a fresh archive');
 try {
-  store.db.query('INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)').run('requests', 40);
+  await store.db.exec('ALTER TABLE requests ALTER COLUMN id RESTART WITH 41');
   for (const env of partialLoopFixtures()) await store.ingest(Buffer.from(JSON.stringify(env)));
   const scroll: Envelope = {
     version: 2,
@@ -84,14 +81,14 @@ ${'测试\u0001😀'.repeat(1330)}`,
     },
   };
   const scrollRecord = await store.ingest(Buffer.from(JSON.stringify(scroll)));
-  const scrollConversation = store.db
+  const scrollConversation = (await store.db
     .query<{ conversation_id: number }, [number]>('SELECT conversation_id FROM requests WHERE id=?')
-    .get(scrollRecord.id)!.conversation_id;
+    .get(scrollRecord.id))!.conversation_id;
   const pageBytes: number[] = [];
   let cursor: string | null = null;
   const seen = new Set<string>();
   do {
-    const page = fragments(
+    const page = await fragments(
       store,
       scrollConversation,
       new URLSearchParams(cursor ? { cursor } : {}),
@@ -107,14 +104,13 @@ ${'测试\u0001😀'.repeat(1330)}`,
     if (pageBytes.length > 100) throw new Error('synthetic_page_count');
   } while (cursor);
   if (pageBytes.length < 2) throw new Error('synthetic_second_page_required');
-  const rows = store.db
+  const rows = await store.db
     .query(
       'SELECT id,conversation_id,turn_index,parent_id,link_rule,parent_coverage,completeness FROM requests ORDER BY id',
     )
     .all();
   console.log(
     JSON.stringify({
-      database,
       source: 'synthetic',
       records: 5,
       scrolling: {
@@ -130,5 +126,5 @@ ${'测试\u0001😀'.repeat(1330)}`,
     }),
   );
 } finally {
-  store.close();
+  await store.close();
 }

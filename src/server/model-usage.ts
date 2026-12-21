@@ -19,25 +19,25 @@ interface ModelUsageDb extends CostTotalsRow {
 function tokenTotal(column: string) {
   const known = safeTokenSql(column);
   // TOTAL avoids integer overflow; the projection checks the sum's safe range.
-  return `CASE WHEN COUNT(${known})=COUNT(*) THEN TOTAL(${column}) END`;
+  return `CASE WHEN COUNT(${known})=COUNT(*) THEN SUM(${column}) END`;
 }
 
 function safeTokenTotal(total: number | null) {
   return Number.isSafeInteger(total) ? total : null;
 }
 
-export function modelUsage(
+export async function modelUsage(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
-): ModelUsagePage {
+): Promise<ModelUsagePage> {
   const seen = new Set<string>();
   for (const key of params.keys()) {
     if ((key !== 'limit' && key !== 'cursor') || seen.has(key)) bad();
     seen.add(key);
   }
   const limit = integer(params.get('limit'), 30, 1, 50);
-  if (!store.db.query('SELECT 1 FROM conversations WHERE id=?').get(conversationId))
+  if (!(await store.db.query('SELECT 1 FROM conversations WHERE id=?').get(conversationId)))
     throw new LedgerError(404, 'conversation_not_found');
 
   const scope = `model-usage:${conversationId}`;
@@ -51,18 +51,18 @@ export function modelUsage(
     after = Buffer.from(position, 'base64url').toString('utf8');
   }
 
-  const rows = store.db
+  const rows = await store.db
     .query<ModelUsageDb, [number, string | null, number]>(
       `SELECT model,
-          ${tokenTotal('input_total_tokens')} AS inputTotalTokens,
-          ${tokenTotal('output_tokens')} AS outputTokens,
+          ${tokenTotal('input_total_tokens')} AS "inputTotalTokens",
+          ${tokenTotal('output_tokens')} AS "outputTokens",
           ${archivedCostSql(safeAmountSql('charge_quota'), safeAmountSql('charge_usd'))}
-        FROM requests INDEXED BY requests_conversation
-        WHERE conversation_id=?1 AND (?2 IS NULL OR model>?2)
+        FROM requests
+        WHERE conversation_id=?1 AND (?2::text IS NULL OR model>?2)
         GROUP BY model ORDER BY model LIMIT ?3`,
     )
     .all(conversationId, after, limit + 1);
-  const result = page(
+  const result = await page(
     store,
     rows,
     limit,
@@ -77,14 +77,14 @@ export function modelUsage(
     (row) => Buffer.from(row.model).toString('base64url'),
   );
 
-  const searches = store.db
+  const searches = (await store.db
     .query<CostTotalsRow, [number]>(
       `SELECT ${archivedCostSql(safeAmountSql('search.charge_quota'), safeAmountSql('search.charge_usd'))}
-      FROM requests consumer INDEXED BY requests_conversation
-      JOIN search_links link INDEXED BY search_links_consumer ON link.consumer_record_id=consumer.id
+      FROM requests consumer
+      JOIN search_links link ON link.consumer_record_id=consumer.id
       JOIN requests search ON search.id=link.search_record_id
       WHERE consumer.conversation_id=?`,
     )
-    .get(conversationId)!;
+    .get(conversationId))!;
   return { ...result, searches: searches.costCount ? archivedCostView(searches) : null };
 }

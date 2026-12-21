@@ -1,19 +1,13 @@
-import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, spyOn, test } from 'bun:test';
 import type { Config } from '../src/server/config';
 import { LedgerError } from '../src/server/errors';
 import { recordView, recordViewHttp } from '../src/server/record-view';
-import { Ledger } from '../src/server/storage';
 import { RECORD_VIEW_MAX_BYTES, type RecordView } from '../src/view-contracts';
-
-const fixtures: { store: Ledger; directory: string }[] = [];
+import { Ledger } from './support/postgres';
 
 function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), 'ledger-view-test-'));
   const config: Config = {
-    database: join(directory, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 64 * 1024 * 1024,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 32 * 1024 * 1024,
@@ -24,7 +18,6 @@ function fixture() {
     maintenanceMs: 30000,
   };
   const store = new Ledger(config);
-  fixtures.push({ store, directory });
   return store;
 }
 
@@ -54,9 +47,9 @@ function bounded(view: RecordView) {
   expect(view.text?.length ?? 0).toBeLessThanOrEqual(8192);
 }
 
-function errorCode(action: () => unknown, status: number, code: string) {
+async function errorCode(action: () => unknown, status: number, code: string) {
   try {
-    action();
+    await action();
     throw new Error('expected view error');
   } catch (error) {
     expect(error).toBeInstanceOf(LedgerError);
@@ -64,13 +57,6 @@ function errorCode(action: () => unknown, status: number, code: string) {
     expect((error as LedgerError).code).toBe(code);
   }
 }
-
-afterEach(() => {
-  for (const { store, directory } of fixtures.splice(0)) {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 test('multi-MiB evidence is inspected as immediate children and retains exact stored bytes', async () => {
   const store = fixture();
@@ -94,7 +80,7 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
   ).replace('"messages":', '"duplicate":1e+03,"duplicate":-0,\n"messages":');
   expect(Buffer.byteLength(body)).toBeGreaterThan(4 * 1024 * 1024);
   const { id } = await store.ingest(Buffer.from(body));
-  const root = recordView(store, id, new URLSearchParams());
+  const root = await recordView(store, id, new URLSearchParams());
   bounded(root);
   expect(root.entries.find((item) => item.key === 'report')).toMatchObject({
     kind: 'object',
@@ -110,7 +96,7 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
     { id: 'raw', label: '完整结构', path: [] },
   ]);
   const messages = ['report', 'request', 'body', 'messages'];
-  const first = recordView(store, id, query(messages));
+  const first = await recordView(store, id, query(messages));
   bounded(first);
   expect(first.total).toBe(10000);
   expect(first.entries).toHaveLength(20);
@@ -122,16 +108,16 @@ test('multi-MiB evidence is inspected as immediate children and retains exact st
     count: 2,
   });
   expect(first.nextOffset).toBe(20);
-  const last = recordView(store, id, query(messages, 9995, 25));
+  const last = await recordView(store, id, query(messages, 9995, 25));
   bounded(last);
   expect(last.entries.map((item) => item.key)).toEqual(['9995', '9996', '9997', '9998', '9999']);
   expect(last.nextOffset).toBeNull();
   expect(
-    recordView(store, id, query(['report', 'request', 'body', 'unknown', 'hidden'])).text,
+    (await recordView(store, id, query(['report', 'request', 'body', 'unknown', 'hidden']))).text,
   ).toBe('must remain available');
-  expect(store.detail(id).received_json).toBe(body);
-  expect(Buffer.from(store.restore(id)).toString()).toBe(body);
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await store.detail(id)).received_json).toBe(body);
+  expect(Buffer.from(await store.restore(id)).toString()).toBe(body);
+  expect((await store.integrity()).mismatches).toBe(0);
 });
 
 test('long escaped text pages reconstruct exactly across surrogate boundaries', async () => {
@@ -144,7 +130,7 @@ test('long escaped text pages reconstruct exactly across surrogate boundaries', 
     offset = 0,
     calls = 0;
   do {
-    const view = recordView(store, id, query(['report', 'request', 'body', 'text'], offset));
+    const view = await recordView(store, id, query(['report', 'request', 'body', 'text'], offset));
     bounded(view);
     expect(view.offset).toBe(offset);
     expect(view.total).toBe(text.length);
@@ -159,13 +145,13 @@ test('long escaped text pages reconstruct exactly across surrogate boundaries', 
   } while (calls < 100);
   expect(calls).toBeGreaterThan(2);
   expect(restored).toBe(text);
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'text'], 8192)),
+  await errorCode(
+    async () => await recordView(store, id, query(['report', 'request', 'body', 'text'], 8192)),
     400,
     'invalid_view_offset',
   );
   expect(
-    recordView(store, id, query(['report', 'request', 'body', 'text'], text.length)),
+    await recordView(store, id, query(['report', 'request', 'body', 'text'], text.length)),
   ).toMatchObject({
     text: '',
     nextOffset: null,
@@ -186,7 +172,7 @@ test('large escaped paths reduce pages according to serialized UTF-8 budget', as
   let offset = 0;
   const seen: string[] = [];
   while (true) {
-    const view = recordView(store, id, query(requested, offset, 25));
+    const view = await recordView(store, id, query(requested, offset, 25));
     bounded(view);
     expect(view.entries.length).toBeLessThan(25);
     seen.push(...view.entries.map((item) => item.key));
@@ -209,7 +195,7 @@ test('text chunks also shrink when escaped text and long UTF-8 paths share the r
   let offset = 0,
     reconstructed = '';
   while (true) {
-    const view = recordView(store, id, query(['report', 'request', 'body', ...path], offset));
+    const view = await recordView(store, id, query(['report', 'request', 'body', ...path], offset));
     bounded(view);
     expect(view.text!.length).toBeLessThan(8192);
     reconstructed += view.text;
@@ -233,55 +219,59 @@ test('key and depth limits are explicit, and own prototype-named values remain i
     Buffer.from(JSON.stringify(envelope({ request: { body: report } }))),
   );
   expect(
-    recordView(store, id, query(['report', 'request', 'body', '__proto__', 'safe'])).node.preview,
+    (await recordView(store, id, query(['report', 'request', 'body', '__proto__', 'safe']))).node
+      .preview,
   ).toBe('true');
   expect(
-    recordView(store, id, query(['report', 'request', 'body', 'constructor', 'prototype'])).text,
+    (await recordView(store, id, query(['report', 'request', 'body', 'constructor', 'prototype'])))
+      .text,
   ).toBe('own data');
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'toString'])),
+  await errorCode(
+    async () => await recordView(store, id, query(['report', 'request', 'body', 'toString'])),
     404,
     'view_path_not_found',
   );
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', '__proto__', 'polluted'])),
+  await errorCode(
+    async () =>
+      await recordView(store, id, query(['report', 'request', 'body', '__proto__', 'polluted'])),
     404,
     'view_path_not_found',
   );
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'array', '00'])),
+  await errorCode(
+    async () => await recordView(store, id, query(['report', 'request', 'body', 'array', '00'])),
     400,
     'invalid_array_index',
   );
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'array', 'length'])),
+  await errorCode(
+    async () =>
+      await recordView(store, id, query(['report', 'request', 'body', 'array', 'length'])),
     400,
     'invalid_array_index',
   );
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'array', '1'])),
+  await errorCode(
+    async () => await recordView(store, id, query(['report', 'request', 'body', 'array', '1'])),
     404,
     'view_path_not_found',
   );
-  const view = recordView(store, id, query(['report', 'request', 'body']));
+  const view = await recordView(store, id, query(['report', 'request', 'body']));
   const unavailable = view.entries.find((item) => item.unavailable === 'key_limit')!;
   expect(unavailable.path).toBeNull();
   expect(unavailable.key.length).toBeLessThanOrEqual(512);
   expect(unavailable.key.endsWith('…')).toBe(true);
   const deepest = ['report', 'request', 'body', 'deep', ...Array<string>(28).fill('next')];
-  const boundary = recordView(store, id, query(deepest));
+  const boundary = await recordView(store, id, query(deepest));
   bounded(boundary);
   expect(boundary.entries[0]).toMatchObject({ path: null, unavailable: 'path_limit' });
-  expect(recordView(store, id, query(['report', 'request', 'body', 'empty']))).toMatchObject({
+  expect(await recordView(store, id, query(['report', 'request', 'body', 'empty']))).toMatchObject({
     entries: [],
     total: 0,
     nextOffset: null,
   });
-  expect(recordView(store, id, query(['report', 'request', 'body', 'nil']))).toMatchObject({
+  expect(await recordView(store, id, query(['report', 'request', 'body', 'nil']))).toMatchObject({
     node: { kind: 'null', preview: 'null', count: 0 },
     text: null,
   });
-  expect(store.detail(id).received_json).toContain(oversized);
+  expect((await store.detail(id)).received_json).toContain(oversized);
 });
 
 test('invalid ids, paths and pagination fail before restoring stored content', async () => {
@@ -303,13 +293,21 @@ test('invalid ids, paths and pagination fail before restoring stored content', a
     ['limit=2e1', 'invalid_view_limit'],
   ];
   for (const [params, code] of invalid)
-    errorCode(() => recordView(store, 1, new URLSearchParams(params)), 400, code);
+    await errorCode(async () => await recordView(store, 1, new URLSearchParams(params)), 400, code);
   for (const id of [0, -1, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-    errorCode(() => recordView(store, id, new URLSearchParams()), 400, 'invalid_id');
+    await errorCode(
+      async () => await recordView(store, id, new URLSearchParams()),
+      400,
+      'invalid_id',
+    );
   }
   expect(spy).not.toHaveBeenCalled();
   spy.mockRestore();
-  errorCode(() => recordView(store, 1, new URLSearchParams()), 404, 'record_not_found');
+  await errorCode(
+    async () => await recordView(store, 1, new URLSearchParams()),
+    404,
+    'record_not_found',
+  );
 });
 
 test('view HTTP authenticates independently and returns bounded private errors', async () => {
@@ -328,14 +326,14 @@ test('view HTTP authenticates independently and returns bounded private errors',
     `Bearer ${store.config.ingestToken}`,
     `Basic ${btoa('admin:wrong')}`,
   ]) {
-    const response = recordViewHttp(request(authorization), store, String(id));
+    const response = await recordViewHttp(request(authorization), store, String(id));
     expect(response.status).toBe(401);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.get('www-authenticate')).toContain('Basic');
   }
   expect(spy).not.toHaveBeenCalled();
   const admin = `Basic ${btoa(`admin:${store.config.adminPassword}`)}`;
-  const response = recordViewHttp(request(admin), store, String(id));
+  const response = await recordViewHttp(request(admin), store, String(id));
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('no-store');
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
@@ -343,11 +341,11 @@ test('view HTTP authenticates independently and returns bounded private errors',
   bounded(view);
   expect(view.text).toBe('<script>alert(1)</script>');
   for (const invalid of ['0', '-1', '1.2', '1e0', '9007199254740992']) {
-    expect(recordViewHttp(request(admin), store, invalid).status).toBe(400);
+    expect((await recordViewHttp(request(admin), store, invalid)).status).toBe(400);
   }
-  expect(recordViewHttp(request(admin), store, '999').status).toBe(404);
+  expect((await recordViewHttp(request(admin), store, '999')).status).toBe(404);
   spy.mockRestore();
-  const beyond = recordViewHttp(
+  const beyond = await recordViewHttp(
     new Request(`${url}&offset=999`, { headers: { Authorization: admin } }),
     store,
     String(id),
@@ -365,12 +363,12 @@ test('retained-away evidence becomes 404 after inspection without serving a cach
       receivedAt: Date.now() - 3 * 86400000,
     },
   );
-  expect(recordView(store, id, query(['report', 'request', 'body', 'text'])).text).toBe(
+  expect((await recordView(store, id, query(['report', 'request', 'body', 'text']))).text).toBe(
     'expired evidence',
   );
   await store.maintain();
-  errorCode(
-    () => recordView(store, id, query(['report', 'request', 'body', 'text'])),
+  await errorCode(
+    async () => await recordView(store, id, query(['report', 'request', 'body', 'text'])),
     404,
     'record_not_found',
   );

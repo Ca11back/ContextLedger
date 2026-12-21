@@ -1,4 +1,9 @@
-import { type FailureContext, failureDiagnostic, type StagingLimitReason } from './diagnostics';
+import {
+  type FailureContext,
+  failureDiagnostic,
+  queryTimedOut,
+  type StagingLimitReason,
+} from './diagnostics';
 
 export class LedgerError extends Error {
   constructor(
@@ -9,12 +14,14 @@ export class LedgerError extends Error {
     super(code);
   }
 }
-export function failure(error: unknown, context?: FailureContext): Response {
+export function failure(error: unknown, context?: FailureContext, signal?: AbortSignal): Response {
+  if (signal?.aborted) return new Response(null, { status: 499 });
   if (error instanceof LedgerError) {
     if (error.status >= 500 && context?.endpoint !== 'ingest')
       failureDiagnostic(error, context, true);
     return Response.json({ error: error.code }, { status: error.status });
   }
   failureDiagnostic(error, context);
+  if (queryTimedOut(error)) return Response.json({ error: 'query_timeout' }, { status: 503 });
   return Response.json({ error: 'internal_error' }, { status: 500 });
 }

@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { loadConfig } from '../src/server/config';
 
 const credentials = {
+  LEDGER_DATABASE_URL: 'postgres://localhost/test',
   LEDGER_ADMIN_PASSWORD: 'synthetic-admin-password',
   LEDGER_INGEST_TOKEN: 'synthetic-ingest-token-12345678',
   LEDGER_SOURCE: 'synthetic',

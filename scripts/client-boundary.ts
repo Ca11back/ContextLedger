@@ -14,7 +14,7 @@ export function assertClientModules(modules: ModuleNode[]): number {
     for (const identity of [module.name, module.identifier]) {
       const name = (identity ?? '').replaceAll('\\', '/');
       if (
-        /(?:^|\/)src\/server\/|\.server\.[cm]?[jt]sx?(?:\?|$)|(?:^|[\s"'])bun:sqlite|(?:^|[\s"'])node:(?:fs|child_process|sqlite)/.test(
+        /(?:^|\/)src\/server\/|\.server\.[cm]?[jt]sx?(?:\?|$)|(?:^|[\s"'])bun\b|(?:^|[\s"'])node:(?:fs|child_process|sqlite)/.test(
           name,
         )
       )

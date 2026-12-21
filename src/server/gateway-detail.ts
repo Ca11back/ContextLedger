@@ -55,7 +55,7 @@ export class GatewayDetail {
   ) {}
 
   async lookup(id: number, signal: AbortSignal): Promise<GatewayLogResult> {
-    const archive = this.store.db
+    const archive = await this.store.db
       .query<Archive, [number]>(
         'SELECT source,host_request_id,user_id,token_id,protocol,completeness,truncated,charge_quota,body_length FROM requests WHERE id=?',
       )
@@ -73,11 +73,11 @@ export class GatewayDetail {
     // The archive metadata truncates 512 UTF-16 units. Verify the original for
     // the edge value so it cannot be mistaken for a different full upstream ID.
     if (client && archive.host_request_id.length === 512) {
-      envelope = this.restoreEnvelope(id);
+      envelope = await this.restoreEnvelope(id);
       requestId = gatewayRequestId(object(object(envelope).report).requestId);
     } else if (!signal.aborted && archive.body_length <= MAX_DOCUMENT_BYTES) {
       try {
-        envelope = this.restoreEnvelope(id);
+        envelope = await this.restoreEnvelope(id);
       } catch {
         // The archived diagnostics are optional for this lookup.
       }
@@ -142,8 +142,8 @@ export class GatewayDetail {
     }
   }
 
-  private restoreEnvelope(id: number): unknown {
-    return JSON.parse(Buffer.from(this.store.restore(id)).toString('utf8'));
+  private async restoreEnvelope(id: number): Promise<unknown> {
+    return JSON.parse(Buffer.from(await this.store.restore(id)).toString('utf8'));
   }
 
   private async query(

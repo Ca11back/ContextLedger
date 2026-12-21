@@ -1,10 +1,6 @@
-import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, spyOn, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import type { ConversationList, Fragment, FragmentPage } from '../src/conversation-contracts';
-import { hash } from '../src/server/codec';
 import type { Config } from '../src/server/config';
 import {
   boundedJson,
@@ -21,20 +17,22 @@ import {
   textContinuation,
   turns,
 } from '../src/server/conversation-api';
+import { retainedPromptsSql } from '../src/server/conversation-previews';
 import { LedgerError } from '../src/server/errors';
-import { interactionMessages, interactions } from '../src/server/interaction-api';
+import {
+  interactionMessages,
+  interactionPresentation,
+  interactions,
+  timelineMessageIds,
+} from '../src/server/interaction-api';
 import { canonicalJson } from '../src/server/normalize';
 import { backfillProcess } from '../src/server/process-index';
-import { Ledger } from '../src/server/storage';
-import { estimatePartial } from './support/partial-estimate';
 import { partialLoopFixtures } from './support/partial-fixtures';
-import { estimateRetry } from './support/retry-estimate';
+import { Ledger } from './support/postgres';
 
-const fixtures: { store: Ledger; directory: string }[] = [];
 function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), 'ledger-conversations-'));
   const config: Config = {
-    database: join(directory, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 128 * 1024 * 1024,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 32 * 1024 * 1024,
@@ -45,7 +43,6 @@ function fixture() {
     maintenanceMs: 30000,
   };
   const store = new Ledger(config);
-  fixtures.push({ store, directory });
   return store;
 }
 function envelope(
@@ -74,11 +71,11 @@ function envelope(
 }
 async function insert(store: Ledger, env = envelope(), receivedAt?: number) {
   const { id } = await store.ingest(Buffer.from(JSON.stringify(env)), { receivedAt });
-  const row = store.db
+  const row = (await store.db
     .query<{ conversation_id: number | null; turn_index: number | null }, [number]>(
       'SELECT conversation_id,turn_index FROM requests WHERE id=?',
     )
-    .get(id)!;
+    .get(id))!;
   return { id, conversation: row.conversation_id!, turn: row.turn_index! };
 }
 function withUsage(env: Envelope, usage: unknown, cost: unknown) {
@@ -89,21 +86,21 @@ function withUsage(env: Envelope, usage: unknown, cost: unknown) {
 function bounded(value: unknown) {
   expect(Buffer.byteLength(JSON.stringify(value))).toBeLessThanOrEqual(65536);
 }
-function error(action: () => unknown, status: number) {
+async function error(action: () => unknown, status: number) {
   try {
-    action();
+    await action();
     throw new Error('expected API error');
   } catch (e) {
     expect(e).toBeInstanceOf(LedgerError);
     expect((e as LedgerError).status).toBe(status);
   }
 }
-function remove(store: Ledger, id: number) {
-  store.db.transaction(() =>
-    (store as unknown as { deleteRoot(id: number): void }).deleteRoot(id),
-  )();
+async function remove(store: Ledger, id: number) {
+  await store.db.transaction(() =>
+    (store as unknown as { deleteRoot(id: number): Promise<void> }).deleteRoot(id),
+  );
 }
-function collect(store: Ledger, conversation: number, startTurn?: number) {
+async function collect(store: Ledger, conversation: number, startTurn?: number) {
   const pages: FragmentPage[] = [];
   const all: Fragment[] = [];
   const cursors = new Set<string>();
@@ -112,7 +109,7 @@ function collect(store: Ledger, conversation: number, startTurn?: number) {
     const p = new URLSearchParams(
       cursor ? { cursor } : startTurn ? { startTurn: String(startTurn) } : {},
     );
-    const page = fragments(store, conversation, p);
+    const page = await fragments(store, conversation, p);
     bounded(page);
     pages.push(page);
     all.push(...page.fragments);
@@ -126,12 +123,6 @@ function collect(store: Ledger, conversation: number, startTurn?: number) {
   } while (cursor);
   return { pages, all };
 }
-afterEach(() => {
-  for (const { store, directory } of fixtures.splice(0)) {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 test('every new endpoint authenticates independently and sends no-store on errors and success', async () => {
   const store = fixture();
@@ -151,7 +142,7 @@ test('every new endpoint authenticates independently and sends no-store on error
     'request',
     'lookup',
   ] as const) {
-    const response = conversationHttp(
+    const response = await conversationHttp(
       new Request('http://local/?q=gateway-id'),
       store,
       endpoint,
@@ -161,7 +152,7 @@ test('every new endpoint authenticates independently and sends no-store on error
     expect(response.headers.get('cache-control')).toBe('no-store');
     bounded(await response.json());
   }
-  const response = conversationHttp(
+  const response = await conversationHttp(
     new Request('http://local/', {
       headers: {
         authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
@@ -178,14 +169,14 @@ test('every new endpoint authenticates independently and sends no-store on error
 test('single-request metadata is authenticated, validates ids, and never restores evidence', async () => {
   const store = fixture();
   const root = await insert(store);
-  const expected = requests(store, new URLSearchParams()).rows[0]!;
+  const expected = (await requests(store, new URLSearchParams())).rows[0]!;
   const headers = {
     authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
   };
   store.restore = () => {
     throw new Error('request metadata must not restore evidence');
   };
-  const response = conversationHttp(
+  const response = await conversationHttp(
     new Request(`http://local/api/requests/${root.id}`, { headers }),
     store,
     'request',
@@ -197,9 +188,9 @@ test('single-request metadata is authenticated, validates ids, and never restore
   expect(expected).not.toHaveProperty('incompleteReason');
   expect(expected).not.toHaveProperty('completeness');
   expect(expected.search).toBeNull();
-  expect(requestDetail(store, root.id)).toEqual(expected);
+  expect(await requestDetail(store, root.id)).toEqual(expected);
   for (const invalid of ['', '0', '-1', '01', '1.5', '9007199254740992']) {
-    const result = conversationHttp(
+    const result = await conversationHttp(
       new Request('http://local/api/requests/invalid', { headers }),
       store,
       'request',
@@ -208,7 +199,7 @@ test('single-request metadata is authenticated, validates ids, and never restore
     expect(result.status).toBe(400);
     expect(result.headers.get('cache-control')).toBe('no-store');
   }
-  const missing = conversationHttp(
+  const missing = await conversationHttp(
     new Request('http://local/api/requests/999', { headers }),
     store,
     'request',
@@ -235,27 +226,29 @@ test('search projections serialize attached coordinates and fragment summaries a
   const search = await insert(store, envelope([], [], {}, 'openai_alpha_search'));
   const summary = { operations: [{ kind: 'search' as const, text: 'test query' }], resultCount: 3 };
   // Isolate API projection from evidence matching, which has separate integration tests.
-  store.db
+  await store.db
     .query('UPDATE requests SET search_summary=? WHERE id=?')
     .run(JSON.stringify(summary), search.id);
-  store.db
+  await store.db
     .query('INSERT INTO search_links VALUES(?,?,?,?,?)')
     .run(search.id, consumer.id, 2, 0, 'call-search');
-  store.db.query('UPDATE conversations SET search_count=1 WHERE id=?').run(consumer.conversation);
+  await store.db
+    .query('UPDATE conversations SET search_count=1 WHERE id=?')
+    .run(consumer.conversation);
   const restore = store.restore;
   store.restore = () => {
     throw new Error('metadata must not restore evidence');
   };
-  expect(requestDetail(store, search.id).search).toEqual({
+  expect((await requestDetail(store, search.id)).search).toEqual({
     ...summary,
     linked: { conversationId: consumer.conversation, turnIndex: consumer.turn },
   });
-  expect(requests(store, new URLSearchParams()).rows[0]!.search).toEqual(
-    requestDetail(store, search.id).search,
+  expect((await requests(store, new URLSearchParams())).rows[0]!.search).toEqual(
+    (await requestDetail(store, search.id)).search,
   );
-  expect(conversationDetail(store, consumer.conversation).conversation.searchCount).toBe(1);
+  expect((await conversationDetail(store, consumer.conversation)).conversation.searchCount).toBe(1);
   store.restore = restore;
-  const all = collect(store, consumer.conversation).all;
+  const all = (await collect(store, consumer.conversation)).all;
   const header = all.find((f) => f.type === 'message' && f.messageId === `${consumer.id}:input:2`);
   expect(header?.type === 'message' && header.searches).toEqual([
     { recordId: search.id, ...summary },
@@ -280,14 +273,14 @@ test('maximal escaped search summaries page within the JSON byte limit without l
   for (let i = 0; i < 5; i++) {
     const row = await insert(store, envelope([], [], {}, 'openai_alpha_search'));
     ids.push(row.id);
-    store.db
+    await store.db
       .query('UPDATE requests SET search_summary=? WHERE id=?')
       .run(JSON.stringify(summary), row.id);
   }
   const found: number[] = [];
   let cursor: string | null = null;
   do {
-    const page = requests(store, new URLSearchParams(cursor ? { cursor } : {}));
+    const page = await requests(store, new URLSearchParams(cursor ? { cursor } : {}));
     bounded(page);
     expect(page.rows.length).toBeGreaterThan(0);
     expect(page.rows.length).toBeLessThan(5);
@@ -305,11 +298,14 @@ test('maximal escaped search summaries page within the JSON byte limit without l
     ]),
   );
   for (const [part, searchId] of ids.slice(0, 3).entries()) {
-    store.db
+    await store.db
       .query('INSERT INTO search_links VALUES(?,?,?,?,?)')
       .run(searchId, consumer.id, 0, part, 'many-searches');
   }
-  error(() => fragments(store, consumer.conversation, new URLSearchParams()), 413);
+  await error(
+    async () => await fragments(store, consumer.conversation, new URLSearchParams()),
+    413,
+  );
 });
 
 test('request rows and step headers expose only observed failures and capture truncation', async () => {
@@ -323,9 +319,11 @@ test('request rows and step headers expose only observed failures and capture tr
     env.report.response = { ...(env.report.response as object), status, truncated };
     const row = await insert(store, env);
     const expected = { failed: status >= 400, truncated };
-    expect(requestDetail(store, row.id)).toMatchObject(expected);
-    expect(turns(store, row.conversation, new URLSearchParams()).turns[0]).toMatchObject(expected);
-    const header = collect(store, row.conversation).all.find((f) => f.type === 'turn');
+    expect(await requestDetail(store, row.id)).toMatchObject(expected);
+    expect((await turns(store, row.conversation, new URLSearchParams())).turns[0]).toMatchObject(
+      expected,
+    );
+    const header = (await collect(store, row.conversation)).all.find((f) => f.type === 'turn');
     expect(header?.type === 'turn' && header.turn).toMatchObject(expected);
     expect(header?.type === 'turn' && header.turn).not.toHaveProperty('completeness');
     expect(header?.type === 'turn' && header.turn).not.toHaveProperty('incompleteReason');
@@ -411,13 +409,17 @@ test('gateway report statistics project across Responses, Chat, Claude and Gemin
     const inserted = await insert(store, env);
     const expected = { ...entry.expected, chargeUsd: 0.015, charge: 75 };
     expect(
-      requests(store, new URLSearchParams()).rows.find((r) => r.recordId === inserted.id),
+      (await requests(store, new URLSearchParams())).rows.find((r) => r.recordId === inserted.id),
     ).toMatchObject(expected);
-    expect(conversationDetail(store, inserted.conversation).conversation).toMatchObject(expected);
-    expect(turns(store, inserted.conversation, new URLSearchParams()).turns[0]).toMatchObject(
+    expect((await conversationDetail(store, inserted.conversation)).conversation).toMatchObject(
       expected,
     );
-    const header = collect(store, inserted.conversation).all.find((entry) => entry.type === 'turn');
+    expect(
+      (await turns(store, inserted.conversation, new URLSearchParams())).turns[0],
+    ).toMatchObject(expected);
+    const header = (await collect(store, inserted.conversation)).all.find(
+      (entry) => entry.type === 'turn',
+    );
     expect(header?.turn).toMatchObject(expected);
   }
 });
@@ -440,7 +442,9 @@ test('OpenAI and Gemini infer zero writes only from valid cache reads with every
   ];
   for (const { format, usage, write } of cases) {
     const { id } = await insert(store, withUsage(envelope([], [], {}, format), usage, null));
-    const request = requests(store, new URLSearchParams()).rows.find((row) => row.recordId === id);
+    const request = (await requests(store, new URLSearchParams())).rows.find(
+      (row) => row.recordId === id,
+    );
     expect(request?.cacheWriteTokens).toBe(write);
   }
 });
@@ -480,7 +484,7 @@ test('usage preserves explicit zero, missing values and explicit totals from con
       { usd: '0.01' },
     ),
   );
-  const rows = requests(store, new URLSearchParams()).rows;
+  const rows = (await requests(store, new URLSearchParams())).rows;
   expect(rows.find((r) => r.recordId === zero.id)).toMatchObject({
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
@@ -537,11 +541,11 @@ test('conversation usage totals count failed and superseded own turns and recove
   );
   expect(fail.conversation).toBe(root.conversation);
   expect(success.conversation).toBe(root.conversation);
-  expect(turns(store, root.conversation, new URLSearchParams()).turns[1]).toMatchObject({
+  expect((await turns(store, root.conversation, new URLSearchParams())).turns[1]).toMatchObject({
     failed: true,
     superseded: true,
   });
-  const branchRow = conversationDetail(store, branch.conversation).conversation;
+  const branchRow = (await conversationDetail(store, branch.conversation)).conversation;
   expect(branchRow).toMatchObject({
     ownTurns: 1,
     inheritedTurns: 1,
@@ -567,7 +571,7 @@ test('conversation usage totals count failed and superseded own turns and recove
     ),
   );
   expect(last.conversation).toBe(root.conversation);
-  const partial = conversationDetail(store, root.conversation).conversation;
+  const partial = (await conversationDetail(store, root.conversation)).conversation;
   expect(partial).toMatchObject({
     ownTurns: 4,
     cacheReadTokens: null,
@@ -583,8 +587,8 @@ test('conversation usage totals count failed and superseded own turns and recove
     },
   });
   expect(partial.archivedCost.usd.total).toBeCloseTo(0.6);
-  remove(store, last.id);
-  const recovered = conversationDetail(store, root.conversation).conversation;
+  await remove(store, last.id);
+  const recovered = (await conversationDetail(store, root.conversation)).conversation;
   expect(recovered).toMatchObject({
     ownTurns: 3,
     cacheReadTokens: 30,
@@ -594,8 +598,8 @@ test('conversation usage totals count failed and superseded own turns and recove
     chargePartial: false,
   });
   expect(recovered.chargeUsd).toBeCloseTo(0.6);
-  remove(store, root.id);
-  const trimmed = conversationDetail(store, root.conversation).conversation;
+  await remove(store, root.id);
+  const trimmed = (await conversationDetail(store, root.conversation)).conversation;
   expect(trimmed).toMatchObject({
     ownTurns: 2,
     cacheReadTokens: 20,
@@ -620,13 +624,13 @@ test('retention clears rounding residue after the last known USD charge is remov
   const b = await put(0.2);
   const unknown = await put(null);
   expect(unknown.conversation).toBe(a.conversation);
-  remove(store, a.id);
-  remove(store, b.id);
-  expect(conversationDetail(store, a.conversation).conversation.chargeUsd).toBeNull();
+  await remove(store, a.id);
+  await remove(store, b.id);
+  expect((await conversationDetail(store, a.conversation)).conversation.chargeUsd).toBeNull();
   const zero = await put(0);
   expect(zero.conversation).toBe(a.conversation);
-  remove(store, unknown.id);
-  expect(conversationDetail(store, a.conversation).conversation.chargeUsd).toBe(0);
+  await remove(store, unknown.id);
+  expect((await conversationDetail(store, a.conversation)).conversation.chargeUsd).toBe(0);
 });
 
 test('whole-conversation archived costs recheck unsafe historical amounts without changing legacy fields', async () => {
@@ -642,7 +646,7 @@ test('whole-conversation archived costs recheck unsafe historical amounts withou
   const unsafe = await put({ quota: 1e20, usd: 0.0625 });
   await put({ usd: -1e20 });
   expect(unsafe.conversation).toBe(root.conversation);
-  const result = conversationDetail(store, root.conversation).conversation;
+  const result = (await conversationDetail(store, root.conversation)).conversation;
   expect(result).toMatchObject({
     charge: null,
     chargeUsd: -1e20,
@@ -652,7 +656,7 @@ test('whole-conversation archived costs recheck unsafe historical amounts withou
       usd: { total: 0.0625, knownCount: 2, missingCount: 1 },
     },
   });
-  expect(conversations(store, new URLSearchParams()).rows[0]?.archivedCost).toEqual(
+  expect((await conversations(store, new URLSearchParams())).rows[0]?.archivedCost).toEqual(
     result.archivedCost,
   );
 });
@@ -675,7 +679,7 @@ test('cost pages order fractional quota ties, zero and unknown, and scope cursor
   do {
     const params = new URLSearchParams({ sort: 'cost', limit: '1' });
     if (cursor) params.set('cursor', cursor);
-    const response = conversationHttp(
+    const response = await conversationHttp(
       new Request(`http://local/api/conversations?${params}`, {
         headers: {
           authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
@@ -692,21 +696,26 @@ test('cost pages order fractional quota ties, zero and unknown, and scope cursor
     cursor = page.cursor;
   } while (cursor);
   expect(seen).toEqual([high, newerTie, olderTie, zero, newUnknown, oldUnknown]);
-  const recent = conversations(store, new URLSearchParams({ limit: '1' }));
-  const cost = conversations(store, new URLSearchParams({ sort: 'cost', limit: '1' }));
+  const recent = await conversations(store, new URLSearchParams({ limit: '1' }));
+  const cost = await conversations(store, new URLSearchParams({ sort: 'cost', limit: '1' }));
   expect(recent.rows[0]?.id).toBe(newUnknown);
-  error(() => conversations(store, new URLSearchParams({ sort: 'expense' })), 400);
-  error(
-    () => conversations(store, new URLSearchParams({ sort: 'recent', cursor: cost.cursor! })),
+  await error(
+    async () => await conversations(store, new URLSearchParams({ sort: 'expense' })),
     400,
   );
-  error(
-    () => conversations(store, new URLSearchParams({ sort: 'cost', cursor: recent.cursor! })),
+  await error(
+    async () =>
+      await conversations(store, new URLSearchParams({ sort: 'recent', cursor: cost.cursor! })),
     400,
   );
-  error(
-    () =>
-      conversations(
+  await error(
+    async () =>
+      await conversations(store, new URLSearchParams({ sort: 'cost', cursor: recent.cursor! })),
+    400,
+  );
+  await error(
+    async () =>
+      await conversations(
         store,
         new URLSearchParams({ sort: 'cost', user: 'someone', cursor: cost.cursor! }),
       ),
@@ -721,26 +730,32 @@ test('lists preserve zero versus null, filters, opaque scope and deterministic o
   other.report.cost = null;
   other.report.user = { id: 3, username: 'other' };
   const b = await insert(store, other, 1);
-  const page = conversations(store, new URLSearchParams({ limit: '1' }));
+  const page = await conversations(store, new URLSearchParams({ limit: '1' }));
   expect(page.rows[0]!.id).toBe(b.conversation);
   expect(page.rows[0]!.charge).toBeNull();
   expect(page.cursor).toBeString();
-  const next = conversations(store, new URLSearchParams({ limit: '1', cursor: page.cursor! }));
+  const next = await conversations(
+    store,
+    new URLSearchParams({ limit: '1', cursor: page.cursor! }),
+  );
   expect(next.rows[0]!.id).toBe(a.conversation);
   expect(next.rows[0]!.charge).toBe(0);
   expect(next.rows[0]!.inputTokens).toBe(0);
   expect(next.cursor).toBeNull();
   expect(
-    conversations(store, new URLSearchParams({ from: '0', to: '0' })).rows.map((r) => r.id),
+    (await conversations(store, new URLSearchParams({ from: '0', to: '0' }))).rows.map((r) => r.id),
   ).toEqual([a.conversation]);
   expect(
-    conversations(
-      store,
-      new URLSearchParams({ user: 'user', token: 'token', model: 'model' }),
+    (
+      await conversations(
+        store,
+        new URLSearchParams({ user: 'user', token: 'token', model: 'model' }),
+      )
     ).rows.map((r) => r.id),
   ).toEqual([a.conversation]);
-  error(
-    () => conversations(store, new URLSearchParams({ user: 'other', cursor: page.cursor! })),
+  await error(
+    async () =>
+      await conversations(store, new URLSearchParams({ user: 'other', cursor: page.cursor! })),
     400,
   );
   const invalidParams: Record<string, string>[] = [
@@ -756,12 +771,15 @@ test('lists preserve zero versus null, filters, opaque scope and deterministic o
     { user: '' },
   ];
   for (const params of invalidParams)
-    error(() => conversations(store, new URLSearchParams(params)), 400);
-  const requestPage = requests(store, new URLSearchParams({ limit: '1' }));
+    await error(async () => await conversations(store, new URLSearchParams(params)), 400);
+  const requestPage = await requests(store, new URLSearchParams({ limit: '1' }));
   expect(requestPage.rows.length).toBe(1);
   expect(requestPage.cursor).toBeString();
   bounded(requestPage);
-  error(() => requests(store, new URLSearchParams({ cursor: page.cursor! })), 400);
+  await error(
+    async () => await requests(store, new URLSearchParams({ cursor: page.cursor! })),
+    400,
+  );
 });
 
 test('title search matches literal metadata and binds the query to a bounded page cursor', async () => {
@@ -774,24 +792,24 @@ test('title search matches literal metadata and binds the query to a bounded pag
     throw new Error('title search must not restore evidence');
   };
   const params = new URLSearchParams({ title: ' alpha 100%_ ', limit: '1' });
-  const first = conversations(store, params);
+  const first = await conversations(store, params);
   bounded(first);
   expect(first.rows.map((row) => row.id)).toEqual([b.conversation]);
   expect(first.cursor).toBeString();
   params.set('title', 'alpha 100%_');
   params.set('cursor', first.cursor!);
-  const second = conversations(store, params);
+  const second = await conversations(store, params);
   bounded(second);
   expect(second.rows.map((row) => row.id)).toEqual([a.conversation]);
   expect(second.cursor).toBeNull();
   params.set('title', '运维');
-  error(() => conversations(store, params), 400);
+  await error(async () => await conversations(store, params), 400);
   expect(
-    conversations(store, new URLSearchParams({ title: '运维' })).rows.map((row) => row.id),
+    (await conversations(store, new URLSearchParams({ title: '运维' }))).rows.map((row) => row.id),
   ).toEqual([c.conversation, b.conversation]);
   for (const title of ['', '  ', 'x'.repeat(513)])
-    error(() => conversations(store, new URLSearchParams({ title })), 400);
-  error(() => requests(store, new URLSearchParams({ title: 'Alpha' })), 400);
+    await error(async () => await conversations(store, new URLSearchParams({ title })), 400);
+  await error(async () => await requests(store, new URLSearchParams({ title: 'Alpha' })), 400);
 });
 
 test('conversation matches use one request audit day, model, identity and cost scope', async () => {
@@ -835,10 +853,10 @@ test('conversation matches use one request audit day, model, identity and cost s
       model,
       sort: 'cost',
     });
-  expect(conversations(store, scoped(Date.UTC(2026, 11, 10), 'A')).rows).toEqual([]);
-  expect(conversations(store, scoped(eleventh, 'A')).rows).toEqual([]);
-  expect(conversations(store, scoped(receipt, 'B')).rows).toEqual([]);
-  const list = conversations(store, scoped(eleventh, 'B'));
+  expect((await conversations(store, scoped(Date.UTC(2026, 11, 10), 'A'))).rows).toEqual([]);
+  expect((await conversations(store, scoped(eleventh, 'A'))).rows).toEqual([]);
+  expect((await conversations(store, scoped(receipt, 'B'))).rows).toEqual([]);
+  const list = await conversations(store, scoped(eleventh, 'B'));
   expect(list.rows).toHaveLength(1);
   expect(list.rows[0]).toMatchObject({
     id: root.conversation,
@@ -854,11 +872,13 @@ test('conversation matches use one request audit day, model, identity and cost s
       cost: { requestCount: 1, usd: { total: 0.9 } },
     },
   });
-  expect(requests(store, scoped(eleventh, 'B')).rows).toMatchObject([
+  expect((await requests(store, scoped(eleventh, 'B'))).rows).toMatchObject([
     { recordId: recent.id, auditAt: eleventh, receivedAt: receipt + 1, timeSource: 'started' },
   ]);
   expect(
-    turns(store, root.conversation, new URLSearchParams()).turns.map(({ recordId }) => recordId),
+    (await turns(store, root.conversation, new URLSearchParams())).turns.map(
+      ({ recordId }) => recordId,
+    ),
   ).toEqual([root.id, recent.id]);
 });
 
@@ -866,13 +886,13 @@ test('lookup is exact, returns multiple candidates newest first, including non-c
   const store = fixture();
   const a = await insert(store);
   const b = await insert(store, envelope([], [], {}, 'openai_alpha_search'));
-  const result = lookup(store, new URLSearchParams({ q: 'gateway-id' }));
+  const result = await lookup(store, new URLSearchParams({ q: 'gateway-id' }));
   expect(result.candidates.map((c) => c.recordId)).toEqual([b.id, a.id]);
   expect(result.candidates[0]!.conversationId).toBeNull();
   expect(result.candidates.map((candidate) => candidate.interactionId)).toEqual([null, a.id]);
-  expect(lookup(store, new URLSearchParams({ q: 'gateway' })).candidates).toEqual([]);
+  expect((await lookup(store, new URLSearchParams({ q: 'gateway' }))).candidates).toEqual([]);
   bounded(result);
-  error(() => lookup(store, new URLSearchParams()), 400);
+  await error(async () => await lookup(store, new URLSearchParams()), 400);
 });
 
 function declaredInteraction(
@@ -962,8 +982,8 @@ function replayWitness(
   return env;
 }
 
-function selectedReply(store: Ledger, row: Awaited<ReturnType<typeof insert>>) {
-  const result = interactions(
+async function selectedReply(store: Ledger, row: Awaited<ReturnType<typeof insert>>) {
+  const result = await interactions(
     store,
     row.conversation,
     new URLSearchParams({ anchor: String(row.turn) }),
@@ -977,7 +997,7 @@ test('Responses shows captured text and verifies exact later replay with indepen
   const store = fixture();
   const originalEnv = replayOrigin('replay-identity', 'capture-1');
   const original = await insert(store, originalEnv);
-  expect(selectedReply(store, original)).toMatchObject({
+  expect(await selectedReply(store, original)).toMatchObject({
     text: 'Captured ',
     partial: true,
     truncated: true,
@@ -998,11 +1018,11 @@ test('Responses shows captured text and verifies exact later replay with indepen
   ]) {
     if (env.report.requestId === 'older') env.report.startedAt = 499;
     await insert(store, env);
-    expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
+    expect((await selectedReply(store, original))?.verifiedBy).toBeUndefined();
   }
   const replayEnv = replayWitness('replay-identity', 'verified', long);
   const replay = await insert(store, replayEnv);
-  const verified = selectedReply(store, original)!;
+  const verified = (await selectedReply(store, original))!;
   expect(verified).toMatchObject({
     id: `${original.id}:output:0`,
     verifiedBy: { recordId: replay.id, requestId: 'verified' },
@@ -1015,16 +1035,16 @@ test('Responses shows captured text and verifies exact later replay with indepen
   let chunkToken = verified.continuation;
   let total = verified.text;
   while (chunkToken) {
-    const chunk = textContinuation(store, chunkToken);
+    const chunk = await textContinuation(store, chunkToken);
     expect(chunk.offset).toBe(total.length);
     expect(chunk.messageId).toBe(verified.id);
     total += chunk.text;
     chunkToken = chunk.continuation;
   }
   expect(total).toBe(long);
-  expect(JSON.parse(store.restore(original.id).toString())).toEqual(originalEnv);
-  expect(JSON.parse(store.restore(replay.id).toString())).toEqual(replayEnv);
-  const originalSteps = interactionSteps(
+  expect(JSON.parse((await store.restore(original.id)).toString())).toEqual(originalEnv);
+  expect(JSON.parse((await store.restore(replay.id)).toString())).toEqual(replayEnv);
+  const originalSteps = await interactionSteps(
     store,
     original.conversation,
     new URLSearchParams({ interaction: String(original.id) }),
@@ -1044,16 +1064,16 @@ test('Responses shows captured text and verifies exact later replay with indepen
     store,
     replayWitness('replay-identity', 'conflict', 'Captured differently'),
   );
-  expect(selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
-  expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
-  error(() => textContinuation(store, verified.continuation!), 404);
-  remove(store, conflict.id);
-  remove(store, replay.id);
-  expect(selectedReply(store, original)?.verifiedBy?.recordId).toBe(identical.id);
-  expect(textContinuation(store, verified.continuation!).text).toStartWith('😀');
-  remove(store, identical.id);
-  expect(selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
-  expect(selectedReply(store, original)?.verifiedBy).toBeUndefined();
+  expect(await selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
+  expect((await selectedReply(store, original))?.verifiedBy).toBeUndefined();
+  await error(async () => await textContinuation(store, verified.continuation!), 404);
+  await remove(store, conflict.id);
+  await remove(store, replay.id);
+  expect((await selectedReply(store, original))?.verifiedBy?.recordId).toBe(identical.id);
+  expect((await textContinuation(store, verified.continuation!)).text).toStartWith('😀');
+  await remove(store, identical.id);
+  expect(await selectedReply(store, original)).toMatchObject({ text: 'Captured ', partial: true });
+  expect((await selectedReply(store, original))?.verifiedBy).toBeUndefined();
 });
 
 test('Responses handles a late original report and keeps request failure independent from witness proof', async () => {
@@ -1066,17 +1086,17 @@ test('Responses handles a late original report and keeps request failure indepen
     store,
     replayOrigin('late-original', 'arrives-later', { status: 502, truncated: false }),
   );
-  expect(selectedReply(store, failed)).toMatchObject({
+  expect(await selectedReply(store, failed)).toMatchObject({
     text: 'Captured exactly',
     failed: true,
     truncated: false,
     verifiedBy: { recordId: replay.id },
   });
-  expect(store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
+  expect(await store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
     count: 1,
   });
-  remove(store, failed.id);
-  expect(store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
+  await remove(store, failed.id);
+  expect(await store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get()).toEqual({
     count: 0,
   });
 });
@@ -1089,13 +1109,13 @@ test('Responses declines ambiguous origins and recovers a proof when only one or
     store,
     replayWitness('duplicate-origin', 'witness', 'Captured and verified'),
   );
-  const countProofs = () =>
-    store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get();
-  expect(countProofs()).toEqual({ count: 0 });
-  expect(selectedReply(store, primary)?.verifiedBy).toBeUndefined();
-  remove(store, duplicate.id);
-  expect(selectedReply(store, primary)?.verifiedBy?.recordId).toBe(witness.id);
-  expect(countProofs()).toEqual({ count: 1 });
+  const countProofs = async () =>
+    await store.db.query('SELECT count(*) AS count FROM reply_replay_proofs').get();
+  expect(await countProofs()).toEqual({ count: 0 });
+  expect((await selectedReply(store, primary))?.verifiedBy).toBeUndefined();
+  await remove(store, duplicate.id);
+  expect((await selectedReply(store, primary))?.verifiedBy?.recordId).toBe(witness.id);
+  expect(await countProofs()).toEqual({ count: 1 });
 
   const completeCollision = await insert(
     store,
@@ -1107,9 +1127,9 @@ test('Responses declines ambiguous origins and recovers a proof when only one or
       [{ ...answer('final_answer', 'Reused message id'), id: 'msg_captured', status: 'completed' }],
     ),
   );
-  expect(selectedReply(store, primary)?.verifiedBy).toBeUndefined();
-  remove(store, completeCollision.id);
-  expect(selectedReply(store, primary)?.verifiedBy?.recordId).toBe(witness.id);
+  expect((await selectedReply(store, primary))?.verifiedBy).toBeUndefined();
+  await remove(store, completeCollision.id);
+  expect((await selectedReply(store, primary))?.verifiedBy?.recordId).toBe(witness.id);
 });
 
 test('Codex stage, user supplement and final answer retain their observed order', async () => {
@@ -1136,7 +1156,8 @@ test('Codex stage, user supplement and final answer retain their observed order'
     ),
   );
   expect(finish.conversation).toBe(first.conversation);
-  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  const result = (await interactions(store, first.conversation, new URLSearchParams()))
+    .interactions[0]!;
   expect(result.messages.map(({ stage, text }) => [stage ?? false, text])).toEqual([
     [false, 'Question'],
     [true, 'First section'],
@@ -1172,13 +1193,13 @@ test('Codex history only suppresses a repeated prompt with the same source ID an
       [answer('final_answer', 'Done')],
     ),
   );
-  const prompts = () =>
-    interactions(store, first.conversation, new URLSearchParams())
-      .interactions[0]!.messages.filter(({ kind }) => kind === 'user')
-      .map(({ text }) => text);
-  expect(prompts()).toEqual(['Repeat', 'Repeat']);
-  remove(store, first.id);
-  expect(prompts()).toEqual(['Repeat', 'Repeat']);
+  const prompts = async () =>
+    (
+      await interactions(store, first.conversation, new URLSearchParams())
+    ).interactions[0]!.messages.filter(({ kind }) => kind === 'user').map(({ text }) => text);
+  expect(await prompts()).toEqual(['Repeat', 'Repeat']);
+  await remove(store, first.id);
+  expect(await prompts()).toEqual(['Repeat', 'Repeat']);
 });
 
 test('Codex replay belongs to the first interaction in conversation order on every message page', async () => {
@@ -1214,20 +1235,21 @@ test('Codex replay belongs to the first interaction in conversation order on eve
   const replayBody = Buffer.from(JSON.stringify(replay));
   const second = await insert(store, replay);
   expect(second.conversation).toBe(first.conversation);
-  const summaries = interactions(store, first.conversation, new URLSearchParams()).interactions;
+  const summaries = (await interactions(store, first.conversation, new URLSearchParams()))
+    .interactions;
   expect(summaries.map(({ messages }) => messages.map(({ text }) => text))).toEqual([
     ['Repeat', 'First answer'],
     ['Repeat', 'Changed content under the original ID', 'No source ID', 'Second answer'],
   ]);
   expect(summaries[1]!.messages[0]!.id).toBe(`${second.id}:input:1`);
-  const next = interactionMessages(
+  const next = await interactionMessages(
     store,
     first.conversation,
     new URLSearchParams({ interaction: String(second.id), messages: summaries[1]!.messageCursor! }),
   );
   expect(next.messages.map(({ text }) => text)).toEqual(['Fourth prompt', 'Fifth prompt']);
   expect(next.cursor).toBeNull();
-  expect(store.restore(second.id)).toEqual(replayBody);
+  expect(await store.restore(second.id)).toEqual(replayBody);
 });
 
 test('Codex ownership is scoped to the conversation and requires a source item ID', async () => {
@@ -1248,12 +1270,16 @@ test('Codex ownership is scoped to the conversation and requires a source item I
     declaredInteraction('other-thread', 'first', 'separate', [prompt, unidentified], final),
   );
   expect(separate.conversation).not.toBe(first.conversation);
-  const prompts = ({ conversation, turn }: typeof first) =>
-    interactions(store, conversation, new URLSearchParams({ anchor: String(turn), limit: '1' }))
-      .interactions[0]!.messages.filter(({ kind }) => kind === 'user')
-      .map(({ text }) => text);
-  expect(prompts(second)).toEqual(['Without ID']);
-  expect(prompts(separate)).toEqual(['Repeat', 'Without ID']);
+  const prompts = async ({ conversation, turn }: typeof first) =>
+    (
+      await interactions(
+        store,
+        conversation,
+        new URLSearchParams({ anchor: String(turn), limit: '1' }),
+      )
+    ).interactions[0]!.messages.filter(({ kind }) => kind === 'user').map(({ text }) => text);
+  expect(await prompts(second)).toEqual(['Without ID']);
+  expect(await prompts(separate)).toEqual(['Repeat', 'Without ID']);
   const plain = envelope([prompt], final);
   const undeclaredFirst = await insert(store, plain);
   const undeclaredNext = await insert(
@@ -1263,9 +1289,9 @@ test('Codex ownership is scoped to the conversation and requires a source item I
     }),
   );
   expect(undeclaredNext.conversation).toBe(undeclaredFirst.conversation);
-  expect(prompts(undeclaredNext)).toEqual(['Repeat']);
-  remove(store, first.id);
-  expect(prompts(second)).toEqual(['Repeat', 'Without ID']);
+  expect(await prompts(undeclaredNext)).toEqual(['Repeat']);
+  await remove(store, first.id);
+  expect(await prompts(second)).toEqual(['Repeat', 'Without ID']);
 });
 
 test('Codex prompt ownership within one interaction uses starts until a retained step lacks one', async () => {
@@ -1278,13 +1304,13 @@ test('Codex prompt ownership within one interaction uses starts until a retained
   };
   const first = await put('later-start', [prompt], 2000);
   const second = await put('earlier-start', [prompt], 1000);
-  const messageIds = () =>
-    interactions(store, first.conversation, new URLSearchParams()).interactions[0]!.messages.map(
-      ({ id }) => id,
-    );
-  expect(messageIds()).toEqual([`${second.id}:input:0`]);
+  const messageIds = async () =>
+    (
+      await interactions(store, first.conversation, new URLSearchParams())
+    ).interactions[0]!.messages.map(({ id }) => id);
+  expect(await messageIds()).toEqual([`${second.id}:input:0`]);
   await put('missing-start', []);
-  expect(messageIds()).toEqual([`${first.id}:input:0`]);
+  expect(await messageIds()).toEqual([`${first.id}:input:0`]);
 });
 
 test('non-Codex streaming views honor protocol-specific answers, tools and incomplete tails', async () => {
@@ -1419,7 +1445,7 @@ test('non-Codex streaming views honor protocol-specific answers, tools and incom
       const env = envelope([], [], {}, format);
       env.report.request = { body: question };
       env.report.response = { status, events, stream: true };
-      return selectedReply(store, await insert(store, env));
+      return await selectedReply(store, await insert(store, env));
     };
     const full = await observe(success);
     expect(full?.text).toBe('Seen');
@@ -1496,33 +1522,35 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
 
   const restore = store.restore.bind(store);
   let restores = 0;
-  store.restore = (record) => {
+  store.restore = async (record) => {
     restores++;
-    return restore(record);
+    return await restore(record);
   };
-  const read = (params: Record<string, string> = {}) =>
-    interactions(store, id, new URLSearchParams({ limit: '1', ...params }));
-  const tail = read();
+  const read = async (params: Record<string, string> = {}) =>
+    await interactions(store, id, new URLSearchParams({ limit: '1', ...params }));
+  const tail = await read();
   expect(tail.interactions.map((group) => group.id)).toEqual([latest.id]);
   expect(tail.interactions[0]!.messages.map((message) => message.kind)).toEqual(['user']);
   expect(tail.nextCursor).toBeNull();
-  const middle = read({ cursor: tail.cursor! });
+  const middle = await read({ cursor: tail.cursor! });
   expect(middle.interactions[0]).toMatchObject({
     id: second.id,
     firstTurn: second.turn,
     stepCount: steps.length,
   });
-  const head = read({ cursor: middle.cursor! });
+  const head = await read({ cursor: middle.cursor! });
   expect(head.interactions.map((group) => group.id)).toEqual([first.id]);
   expect(head.cursor).toBeNull();
-  expect(read({ start: 'first' })).toEqual(head);
-  expect(read({ cursor: middle.nextCursor! })).toEqual(tail);
-  expect(read({ cursor: head.nextCursor! })).toEqual(middle);
+  expect(await read({ start: 'first' })).toEqual(head);
+  expect(await read({ cursor: middle.nextCursor! })).toEqual(tail);
+  expect(await read({ cursor: head.nextCursor! })).toEqual(middle);
   const target = steps[20]!;
-  const anchored = read({ anchor: String(target.turn) });
+  const anchored = await read({ anchor: String(target.turn) });
   expect(anchored.interactions).toEqual(middle.interactions);
   expect(anchored.anchor).toEqual({ interactionId: second.id, turnIndex: target.turn });
-  expect(lookup(store, new URLSearchParams({ q: 'middle-20' })).candidates[0]).toMatchObject({
+  expect(
+    (await lookup(store, new URLSearchParams({ q: 'middle-20' }))).candidates[0],
+  ).toMatchObject({
     interactionId: second.id,
     recordId: target.id,
     conversationId: id,
@@ -1534,7 +1562,7 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
     secondText,
     secondText,
   ]);
-  const more = interactionMessages(
+  const more = await interactionMessages(
     store,
     id,
     new URLSearchParams({ interaction: String(second.id), messages: card.messageCursor! }),
@@ -1557,7 +1585,7 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
   let continuation = final.continuation;
   let chunks = 0;
   while (continuation) {
-    const chunk = textContinuation(store, continuation);
+    const chunk = await textContinuation(store, continuation);
     expect(chunk.messageId).toBe(final.id);
     expect(chunk.offset).toBe(full.length);
     full += chunk.text;
@@ -1566,24 +1594,31 @@ test('interaction pages keep prompts and a pinned finish across bounded, on-dema
   }
   expect(full).toBe(`${long}\nfinal second text part`);
   expect(chunks).toBeGreaterThanOrEqual(3);
-  const readProcess = (params: Record<string, string> = {}) =>
-    interactionSteps(store, id, new URLSearchParams({ interaction: String(second.id), ...params }));
+  const readProcess = async (params: Record<string, string> = {}) =>
+    await interactionSteps(
+      store,
+      id,
+      new URLSearchParams({ interaction: String(second.id), ...params }),
+    );
   const readTurns = (page: FragmentPage) =>
     page.fragments.flatMap((fragment) =>
       fragment.type === 'turn' ? [fragment.turn.recordId] : [],
     );
-  let page = readProcess();
+  let page = await readProcess();
   const process = [...readTurns(page)];
   bounded(page);
   expect(page.fragments).toContainEqual(expect.objectContaining({ phase: 'commentary' }));
   expect(JSON.stringify(page)).toContain('Raw tool result');
   expect(process).toHaveLength(8);
-  error(() => readProcess({ cursor: page.cursor!, interaction: String(first.id) }), 400);
-  error(() => readProcess({ anchor: String(latest.turn) }), 404);
-  const targetPage = readProcess({ anchor: String(target.turn) });
+  await error(
+    async () => await readProcess({ cursor: page.cursor!, interaction: String(first.id) }),
+    400,
+  );
+  await error(async () => await readProcess({ anchor: String(latest.turn) }), 404);
+  const targetPage = await readProcess({ anchor: String(target.turn) });
   expect(readTurns(targetPage)[0]).toBe(target.id);
   while (page.cursor) {
-    page = readProcess({ cursor: page.cursor });
+    page = await readProcess({ cursor: page.cursor });
     bounded(page);
     process.push(...readTurns(page));
     expect(process.length).toBeLessThanOrEqual(steps.length);
@@ -1628,10 +1663,10 @@ test('a scoped request list and carried input can be read without paging executi
       view,
       ...extra,
     });
-  const sections = (view: string, turn = root.turn) =>
-    interactionSteps(store, root.conversation, get(view, { turn: String(turn) }));
-  const listing = (params: URLSearchParams, authenticate = true) =>
-    conversationHttp(
+  const sections = async (view: string, turn = root.turn) =>
+    await interactionSteps(store, root.conversation, get(view, { turn: String(turn) }));
+  const listing = async (params: URLSearchParams, authenticate = true) =>
+    await conversationHttp(
       new Request(`http://local/api/conversations/1/steps?${params}`, {
         headers: authenticate
           ? {
@@ -1643,40 +1678,42 @@ test('a scoped request list and carried input can be read without paging executi
       'steps',
       String(root.conversation),
     );
-  expect(listing(get('requests'), false).status).toBe(401);
+  expect((await listing(get('requests'), false)).status).toBe(401);
   let restores = 0;
   const restore = store.restore.bind(store);
-  store.restore = (id, check) => {
+  store.restore = async (id, check) => {
     restores++;
-    return restore(id, check);
+    return await restore(id, check);
   };
-  const firstPage = await listing(get('requests', { limit: '1' })).json();
+  const firstPage = await (await listing(get('requests', { limit: '1' }))).json();
   expect(firstPage.turns.map((t: { recordId: number }) => t.recordId)).toEqual([root.id]);
-  const lastPage = await listing(get('requests', { limit: '1', cursor: firstPage.cursor })).json();
+  const lastPage = await (
+    await listing(get('requests', { limit: '1', cursor: firstPage.cursor }))
+  ).json();
   expect(lastPage.turns.map((t: { recordId: number }) => t.recordId)).toEqual([second.id]);
   expect(lastPage.cursor).toBeNull();
   expect(restores).toBe(0);
-  const current = sections('input');
+  const current = await sections('input');
   expect(current.fragments.flatMap((f) => (f.type === 'chunk' ? [f.text] : []))).toEqual([
     'current instruction',
     'follow-up one',
     'follow-up two',
   ]);
-  const history = sections('history');
+  const history = await sections('history');
   const initial = history.fragments.find((f) => f.type === 'chunk');
   if (initial?.type !== 'chunk') throw new Error('missing history');
   let full = initial.text;
   let token = initial.continuation;
   while (token) {
-    const chunk = textContinuation(store, token);
+    const chunk = await textContinuation(store, token);
     full += chunk.text;
     token = chunk.continuation;
   }
   expect(full).toBe(long);
   expect(JSON.stringify(current)).not.toContain('earlier answer');
-  expect(JSON.stringify(sections('input', second.turn))).toContain('found the result');
-  expect(JSON.stringify(sections('history', second.turn))).not.toContain('found the result');
-  error(() => sections('history', 999), 404);
+  expect(JSON.stringify(await sections('input', second.turn))).toContain('found the result');
+  expect(JSON.stringify(await sections('history', second.turn))).not.toContain('found the result');
+  await error(async () => await sections('history', 999), 404);
 });
 
 test('Codex prompt context uses current request coordinates and pages source text independently', async () => {
@@ -1732,11 +1769,15 @@ test('Codex prompt context uses current request coordinates and pages source tex
   expect(current.conversation).toBe(previous.conversation);
   const restore = store.restore.bind(store);
   const restored: number[] = [];
-  store.restore = (id) => {
+  store.restore = async (id) => {
     restored.push(id);
-    return restore(id);
+    return await restore(id);
   };
-  const result = interactions(store, current.conversation, new URLSearchParams({ limit: '1' }));
+  const result = await interactions(
+    store,
+    current.conversation,
+    new URLSearchParams({ limit: '1' }),
+  );
   const summary = result.interactions[0]!;
   expect(summary.messages.map(({ text }) => text)).toEqual(['Current question', 'Current reply']);
   const contextItems = summary.messages[0]!.inputContext!;
@@ -1759,7 +1800,7 @@ test('Codex prompt context uses current request coordinates and pages source tex
     let token: string | null = item.continuation;
     let full = '';
     while (token !== null) {
-      const chunk = textContinuation(store, token);
+      const chunk = await textContinuation(store, token);
       bounded(chunk);
       expect(chunk.messageId).toBe(item.id);
       expect(chunk.offset).toBe(full.length);
@@ -1771,7 +1812,7 @@ test('Codex prompt context uses current request coordinates and pages source tex
   expect(restored.length).toBeGreaterThan(2);
   expect(new Set(restored)).toEqual(new Set([current.id]));
 
-  const process = interactionSteps(
+  const process = await interactionSteps(
     store,
     current.conversation,
     new URLSearchParams({ interaction: String(summary.id), view: 'process' }),
@@ -1779,8 +1820,8 @@ test('Codex prompt context uses current request coordinates and pages source tex
   expect(process.fragments.flatMap((part) => (part.type === 'chunk' ? [part.text] : []))).toEqual([
     'Observed process',
   ]);
-  remove(store, current.id);
-  error(() => textContinuation(store, contextItems[0]!.continuation), 404);
+  await remove(store, current.id);
+  await error(async () => await textContinuation(store, contextItems[0]!.continuation), 404);
 });
 
 test('process presence includes a tool after a page of timeline-only steps, including historical backfill', async () => {
@@ -1806,24 +1847,25 @@ test('process presence includes a tool after a page of timeline-only steps, incl
       previous,
     ),
   );
-  const check = () => {
-    const [summary] = interactions(store, last.conversation, new URLSearchParams()).interactions;
+  const check = async () => {
+    const [summary] = (await interactions(store, last.conversation, new URLSearchParams()))
+      .interactions;
     expect(summary!.hasProcess).toBe(true);
     const params = new URLSearchParams({ interaction: String(summary!.id), view: 'process' });
-    const first = interactionSteps(store, last.conversation, params);
+    const first = await interactionSteps(store, last.conversation, params);
     expect(first.fragments.some((part) => part.type === 'message')).toBe(false);
     expect(first.cursor).toBeString();
     params.set('cursor', first.cursor!);
     expect(
-      interactionSteps(store, last.conversation, params).fragments.some(
+      (await interactionSteps(store, last.conversation, params)).fragments.some(
         (part) => part.type === 'message' && part.kind === 'tool_call',
       ),
     ).toBe(true);
   };
-  check();
-  store.db.exec('DROP TABLE interaction_process');
-  backfillProcess(store.db, (id) => store.restore(id));
-  check();
+  await check();
+  await store.db.exec('DELETE FROM interaction_process');
+  await backfillProcess(store.db, async (id) => await store.restore(id));
+  await check();
 });
 
 test('process preserves earlier unseen partials and tool results when it removes timeline duplicates', async () => {
@@ -1865,9 +1907,10 @@ test('process preserves earlier unseen partials and tool results when it removes
       'first',
     ),
   );
-  const timeline = interactions(store, source.conversation, new URLSearchParams()).interactions[0]!;
+  const timeline = (await interactions(store, source.conversation, new URLSearchParams()))
+    .interactions[0]!;
   expect(timeline.messages.map(({ text }) => text)).toEqual(['Question', 'Final reply']);
-  const process = interactionSteps(
+  const process = await interactionSteps(
     store,
     source.conversation,
     new URLSearchParams({ interaction: String(timeline.id), view: 'process' }),
@@ -1894,8 +1937,8 @@ test('interaction browsing exposes refusal evidence and validates route inputs',
   const headers = {
     authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
   };
-  const read = (path: string) =>
-    conversationHttp(
+  const read = async (path: string) =>
+    await conversationHttp(
       new Request(`http://local/api/conversations/${root.conversation}/interactions${path}`, {
         headers,
       }),
@@ -1903,7 +1946,7 @@ test('interaction browsing exposes refusal evidence and validates route inputs',
       'interactions',
       String(root.conversation),
     );
-  const response = read('');
+  const response = await read('');
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('no-store');
   const body = await response.json();
@@ -1912,10 +1955,10 @@ test('interaction browsing exposes refusal evidence and validates route inputs',
     kind: 'refusal',
     text: 'Cannot share',
   });
-  expect(read('?anchor=9000').status).toBe(404);
-  expect(read('?anchor=1&start=first').status).toBe(400);
-  expect(read('?messages=bad').status).toBe(400);
-  expect(read('?cursor=bad').status).toBe(400);
+  expect((await read('?anchor=9000')).status).toBe(404);
+  expect((await read('?anchor=1&start=first')).status).toBe(400);
+  expect((await read('?messages=bad')).status).toBe(400);
+  expect((await read('?cursor=bad')).status).toBe(400);
 });
 
 test('a Codex compaction process step leaves the last unmarked model answer visible', async () => {
@@ -1947,7 +1990,8 @@ test('a Codex compaction process step leaves the last unmarked model answer visi
   const compact = await insert(store, compaction);
   expect(compact.conversation).toBe(first.conversation);
 
-  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  const result = (await interactions(store, first.conversation, new URLSearchParams()))
+    .interactions[0]!;
   expect(result.stepCount).toBe(2);
   expect(result.messages.map(({ kind, text }) => [kind, text])).toEqual([
     ['user', 'Audit question'],
@@ -1978,13 +2022,14 @@ test('earlier unmarked output does not become the final answer after an observed
   env.report.response = { status: 502 };
   const failed = await insert(store, env);
   expect(failed.conversation).toBe(first.conversation);
-  const result = interactions(store, first.conversation, new URLSearchParams()).interactions[0]!;
+  const result = (await interactions(store, first.conversation, new URLSearchParams()))
+    .interactions[0]!;
   expect(result.stepCount).toBe(2);
   expect(result.failed).toBe(true);
   expect(result.messages.map(({ kind, text }) => [kind, text])).toEqual([
     ['user', 'Audit question'],
   ]);
-  const steps = interactionSteps(
+  const steps = await interactionSteps(
     store,
     first.conversation,
     new URLSearchParams({ interaction: String(result.id) }),
@@ -2009,7 +2054,7 @@ test('text and canonical JSON parts continue for at least three chunks without g
       [{ type: 'function_call', name: 'tool', call_id: 'call', arguments: json }],
     ),
   );
-  const { all } = collect(store, root.conversation);
+  const { all } = await collect(store, root.conversation);
   const chunks = all.filter((f): f is Extract<Fragment, { type: 'chunk' }> => f.type === 'chunk');
   expect(chunks.length).toBe(2);
   for (const first of chunks) {
@@ -2018,7 +2063,7 @@ test('text and canonical JSON parts continue for at least three chunks without g
     let token = first.continuation;
     let offset = first.nextOffset;
     while (token) {
-      const chunk = textContinuation(store, token);
+      const chunk = await textContinuation(store, token);
       bounded(chunk);
       expect(chunk.offset).toBe(offset!);
       expect(chunk.messageId).toBe(first.messageId);
@@ -2032,9 +2077,9 @@ test('text and canonical JSON parts continue for at least three chunks without g
     expect(reconstructed).toBe(first.partKind === 'json' ? canonicalJson(json) : text);
   }
   const token = chunks[0]!.continuation!;
-  error(() => textContinuation(store, `${token.slice(0, -1)}!`), 400);
-  remove(store, root.id);
-  error(() => textContinuation(store, token), 404);
+  await error(async () => await textContinuation(store, `${token.slice(0, -1)}!`), 400);
+  await remove(store, root.id);
+  await error(async () => await textContinuation(store, token), 404);
 });
 
 test('many-part, huge-turn and header-only descriptor pages advance once and emit only first part chunks', async () => {
@@ -2052,7 +2097,7 @@ test('many-part, huge-turn and header-only descriptor pages advance once and emi
     { type: 'future_unknown', data: { raw: 'never execute' } },
   ];
   const root = await insert(store, envelope([{ role: 'user', content: 'hello' }], output));
-  const { pages, all } = collect(store, root.conversation);
+  const { pages, all } = await collect(store, root.conversation);
   expect(pages.length).toBeGreaterThan(5);
   const headers = all.filter(
     (f): f is Extract<Fragment, { type: 'message' }> => f.type === 'message',
@@ -2087,30 +2132,41 @@ test('turns locate startTurn directly, prefix inherited input is hidden and lead
     ]),
   );
   expect(b.conversation).toBe(a.conversation);
-  const first = collect(store, a.conversation, a.turn).all;
+  const first = (await collect(store, a.conversation, a.turn)).all;
   expect(first.some((f) => f.type === 'message' && f.leadingHistory)).toBe(true);
-  const selected = collect(store, a.conversation, b.turn).all;
+  const selected = (await collect(store, a.conversation, b.turn)).all;
   expect(selected.filter((f) => f.type === 'turn').map((f) => f.turn.recordId)).toEqual([b.id]);
   expect(selected.filter((f) => f.type === 'chunk').map((f) => f.text)).toEqual([
     'second',
     'answer',
   ]);
-  const page = turns(store, a.conversation, new URLSearchParams({ limit: '1' }));
+  const page = await turns(store, a.conversation, new URLSearchParams({ limit: '1' }));
   expect(page.cursor).toBeString();
   expect(
-    turns(store, a.conversation, new URLSearchParams({ cursor: page.cursor! })).turns[0]!.recordId,
+    (await turns(store, a.conversation, new URLSearchParams({ cursor: page.cursor! }))).turns[0]!
+      .recordId,
   ).toBe(b.id);
-  error(() => turns(store, a.conversation, new URLSearchParams({ startTurn: '999' })), 404);
-  error(() => fragments(store, a.conversation, new URLSearchParams({ startTurn: '999' })), 404);
-  error(() => turns(store, a.conversation, new URLSearchParams({ startTurn: '0' })), 400);
-  remove(store, a.id);
+  await error(
+    async () => await turns(store, a.conversation, new URLSearchParams({ startTurn: '999' })),
+    404,
+  );
+  await error(
+    async () => await fragments(store, a.conversation, new URLSearchParams({ startTurn: '999' })),
+    404,
+  );
+  await error(
+    async () => await turns(store, a.conversation, new URLSearchParams({ startTurn: '0' })),
+    400,
+  );
+  await remove(store, a.id);
   expect(
-    collect(store, a.conversation, b.turn)
-      .all.filter((f) => f.type === 'chunk')
+    (await collect(store, a.conversation, b.turn)).all
+      .filter((f) => f.type === 'chunk')
       .map((f) => f.text),
   ).toEqual(['second', 'answer']);
-  error(
-    () => turns(store, a.conversation, new URLSearchParams({ startTurn: String(a.turn) })),
+  await error(
+    async () =>
+      await turns(store, a.conversation, new URLSearchParams({ startTurn: String(a.turn) })),
     404,
   );
 });
@@ -2126,36 +2182,44 @@ test('detail exposes the last existing turn and fromTurn starts at the next exis
   }
   const conversation = inserted[0]!.conversation;
   expect(inserted.every((row) => row.conversation === conversation)).toBe(true);
-  expect(conversationDetail(store, conversation).lastTurnIndex).toBe(4);
-  const firstTurn = (params: Record<string, string>) =>
-    fragments(store, conversation, new URLSearchParams(params)).fragments.find(
+  expect((await conversationDetail(store, conversation)).lastTurnIndex).toBe(4);
+  const firstTurn = async (params: Record<string, string>) =>
+    (await fragments(store, conversation, new URLSearchParams(params))).fragments.find(
       (f) => f.type === 'turn',
     );
   // Retention leaves a gap: exact startTurn reports it, fromTurn moves on to the next turn.
-  remove(store, inserted[1]!.id);
-  error(() => fragments(store, conversation, new URLSearchParams({ startTurn: '2' })), 404);
-  expect(firstTurn({ fromTurn: '2' })).toMatchObject({ turn: { turnIndex: 3 } });
-  expect(firstTurn({ fromTurn: '1' })).toMatchObject({ turn: { turnIndex: 1 } });
-  expect(fragments(store, conversation, new URLSearchParams({ fromTurn: '9' }))).toEqual({
+  await remove(store, inserted[1]!.id);
+  await error(
+    async () => await fragments(store, conversation, new URLSearchParams({ startTurn: '2' })),
+    404,
+  );
+  expect(await firstTurn({ fromTurn: '2' })).toMatchObject({ turn: { turnIndex: 3 } });
+  expect(await firstTurn({ fromTurn: '1' })).toMatchObject({ turn: { turnIndex: 1 } });
+  expect(await fragments(store, conversation, new URLSearchParams({ fromTurn: '9' }))).toEqual({
     fragments: [],
     cursor: null,
   });
-  error(() => fragments(store, conversation, new URLSearchParams({ fromTurn: '0' })), 400);
-  error(
-    () => fragments(store, conversation, new URLSearchParams({ fromTurn: '1', startTurn: '1' })),
+  await error(
+    async () => await fragments(store, conversation, new URLSearchParams({ fromTurn: '0' })),
     400,
   );
-  error(
-    () => fragments(store, conversation, new URLSearchParams({ fromTurn: '1', cursor: 'x' })),
+  await error(
+    async () =>
+      await fragments(store, conversation, new URLSearchParams({ fromTurn: '1', startTurn: '1' })),
+    400,
+  );
+  await error(
+    async () =>
+      await fragments(store, conversation, new URLSearchParams({ fromTurn: '1', cursor: 'x' })),
     400,
   );
   expect(
-    turns(store, conversation, new URLSearchParams({ fromTurn: '2' })).turns.map(
+    (await turns(store, conversation, new URLSearchParams({ fromTurn: '2' }))).turns.map(
       (t) => t.turnIndex,
     ),
   ).toEqual([3, 4]);
-  remove(store, inserted[3]!.id);
-  expect(conversationDetail(store, conversation).lastTurnIndex).toBe(3);
+  await remove(store, inserted[3]!.id);
+  expect((await conversationDetail(store, conversation)).lastTurnIndex).toBe(3);
 });
 
 test('declared reset markers, branch metadata and direct subagent lists remain distinct', async () => {
@@ -2182,24 +2246,24 @@ test('declared reset markers, branch metadata and direct subagent lists remain d
     store,
     envelope([{ role: 'user', content: 'child' }], undefined, identity('child', 'one', 'main')),
   );
-  const detail = conversationDetail(store, a.conversation);
+  const detail = await conversationDetail(store, a.conversation);
   expect(detail.subagentCount).toBe(1);
   expect(detail.subagentsPreview[0]!.id).toBe(child.conversation);
-  expect(conversationDetail(store, child.conversation).subagentOf).toEqual({
+  expect((await conversationDetail(store, child.conversation)).subagentOf).toEqual({
     id: a.conversation,
     title: detail.conversation.title,
     removed: false,
   });
   expect(
-    relations(store, a.conversation, new URLSearchParams(), 'subagents').rows[0]!.agentName,
+    (await relations(store, a.conversation, new URLSearchParams(), 'subagents')).rows[0]!.agentName,
   ).toBe('worker');
   expect(
-    conversations(store, new URLSearchParams({ kind: 'subagent' })).rows.map((r) => r.id),
+    (await conversations(store, new URLSearchParams({ kind: 'subagent' }))).rows.map((r) => r.id),
   ).toEqual([child.conversation]);
-  expect(conversations(store, new URLSearchParams({ kind: 'main' })).rows.map((r) => r.id)).toEqual(
-    [a.conversation],
-  );
-  expect(collect(store, a.conversation, reset.turn).all[0]).toEqual({
+  expect(
+    (await conversations(store, new URLSearchParams({ kind: 'main' }))).rows.map((r) => r.id),
+  ).toEqual([a.conversation]);
+  expect((await collect(store, a.conversation, reset.turn)).all[0]).toEqual({
     type: 'reset',
     turnIndex: reset.turn,
     reason: 'window_changed',
@@ -2216,18 +2280,22 @@ test('branch detail retains origin-turn tombstones and scoped cursor rejects ano
   const c = await insert(store, envelope([...history, { role: 'user', content: 'fork' }]));
   expect(b.conversation).toBe(a.conversation);
   expect(c.conversation).not.toBe(a.conversation);
-  expect(conversationDetail(store, a.conversation).branchesPreview).toEqual([
+  expect((await conversationDetail(store, a.conversation)).branchesPreview).toEqual([
     { id: c.conversation, title: 'fork', atTurn: a.turn, interactionId: a.id },
   ]);
-  const d = conversationDetail(store, c.conversation);
+  const d = await conversationDetail(store, c.conversation);
   expect(d.forkedFrom?.removed).toBe(false);
-  const page = fragments(store, a.conversation, new URLSearchParams());
+  const page = await fragments(store, a.conversation, new URLSearchParams());
   // Force a real cursor by many turn summaries, with a cursor explicitly scoped to the source.
-  const turnPage = turns(store, a.conversation, new URLSearchParams({ limit: '1' }));
-  error(() => turns(store, c.conversation, new URLSearchParams({ cursor: turnPage.cursor! })), 400);
+  const turnPage = await turns(store, a.conversation, new URLSearchParams({ limit: '1' }));
+  await error(
+    async () =>
+      await turns(store, c.conversation, new URLSearchParams({ cursor: turnPage.cursor! })),
+    400,
+  );
   bounded(page);
-  remove(store, a.id);
-  expect(conversationDetail(store, c.conversation).forkedFrom?.removed).toBe(true);
+  await remove(store, a.id);
+  expect((await conversationDetail(store, c.conversation)).forkedFrom?.removed).toBe(true);
 });
 
 test('declared direct subagent counts belong only to the primary conversation', async () => {
@@ -2256,18 +2324,19 @@ test('declared direct subagent counts belong only to the primary conversation', 
     store,
     envelope([{ role: 'user', content: 'child' }], undefined, identity('child', 'main')),
   );
-  const primary = conversationDetail(store, root.conversation);
+  const primary = await conversationDetail(store, root.conversation);
   expect(primary.subagentCount).toBe(1);
   expect(primary.subagentsPreview.map((row) => row.id)).toEqual([child.conversation]);
-  const fork = conversationDetail(store, branch.conversation);
+  const fork = await conversationDetail(store, branch.conversation);
   expect(fork.subagentCount).toBe(0);
   expect(fork.conversation.subagentCount).toBe(0);
   expect(fork.subagentsPreview).toEqual([]);
-  const rows = conversations(store, new URLSearchParams()).rows;
+  const rows = (await conversations(store, new URLSearchParams())).rows;
   expect(rows.find((row) => row.id === root.conversation)!.subagentCount).toBe(1);
   expect(rows.find((row) => row.id === branch.conversation)!.subagentCount).toBe(0);
   expect(
-    relations(store, root.conversation, new URLSearchParams(), 'branches').rows[0]!.subagentCount,
+    (await relations(store, root.conversation, new URLSearchParams(), 'branches')).rows[0]!
+      .subagentCount,
   ).toBe(0);
 });
 
@@ -2286,7 +2355,7 @@ test('image display exposes ordered placeholders and plain URL text without chan
   ]);
   const original = Buffer.from(JSON.stringify(env));
   const root = await insert(store, env);
-  const all = collect(store, root.conversation).all;
+  const all = (await collect(store, root.conversation)).all;
   const header = all.find((f) => f.type === 'message' && f.side === 'input');
   expect(header && header.type === 'message' && header.media).toEqual({ label: '图片' });
   const chunks = all.filter((f) => f.type === 'chunk' && f.messageId === `${root.id}:input:0`);
@@ -2297,26 +2366,26 @@ test('image display exposes ordered placeholders and plain URL text without chan
     'after',
   ]);
   expect(chunks.every((f) => f.type === 'chunk' && f.partKind === 'text')).toBe(true);
-  expect(store.restore(root.id)).toEqual(original);
+  expect(await store.restore(root.id)).toEqual(original);
 });
 
 test('UTF-8 budget bounds escaping-heavy list metadata and rejects oversize standalone data', async () => {
   const store = fixture();
   for (let i = 0; i < 20; i++) {
-    const env = envelope([{ role: 'user', content: `${i}${'\u0000'.repeat(300)}` }]);
-    env.context.model = '\u0000'.repeat(256);
-    env.report.user = { id: i, username: '\u0000'.repeat(256) };
-    env.report.token = { id: 2, name: '\u0000'.repeat(256) };
+    const env = envelope([{ role: 'user', content: `${i}${'\u0001'.repeat(300)}` }]);
+    env.context.model = '\u0001'.repeat(256);
+    env.report.user = { id: i, username: '\u0001'.repeat(256) };
+    env.report.token = { id: 2, name: '\u0001'.repeat(256) };
     await insert(store, env);
   }
-  const p = conversations(store, new URLSearchParams());
+  const p = await conversations(store, new URLSearchParams());
   bounded(p);
   expect(p.rows.length).toBeLessThan(20);
   expect(p.cursor).toBeString();
-  const q = requests(store, new URLSearchParams());
+  const q = await requests(store, new URLSearchParams());
   bounded(q);
   expect(q.cursor).toBeString();
-  error(() => boundedJson({ text: '\u0000'.repeat(20000) }), 413);
+  await error(() => boundedJson({ text: '\u0000'.repeat(20000) }), 413);
 });
 
 test('upload projection preserves all active states while bounding maximal escaped hints and terminal receipts', () => {
@@ -2355,27 +2424,30 @@ test('status filters expose actual failures, and request rows retain nullable ch
   (partial.report.response as Record<string, unknown>).truncated = true;
   const p = await insert(store, partial);
   expect(
-    conversations(store, new URLSearchParams({ status: 'error' })).rows.map((r) => r.id),
+    (await conversations(store, new URLSearchParams({ status: 'error' }))).rows.map((r) => r.id),
   ).toEqual([e.conversation]);
-  expect(requestDetail(store, p.id)).toMatchObject({ failed: false, truncated: true });
+  expect(await requestDetail(store, p.id)).toMatchObject({ failed: false, truncated: true });
   for (const status of ['complete', 'partial', 'media']) {
-    error(() => conversations(store, new URLSearchParams({ status })), 400);
-    error(() => requests(store, new URLSearchParams({ status })), 400);
+    await error(async () => await conversations(store, new URLSearchParams({ status })), 400);
+    await error(async () => await requests(store, new URLSearchParams({ status })), 400);
   }
-  const errorRows = requests(
-    store,
-    new URLSearchParams({
-      status: 'error',
-      request: 'gateway-id',
-      user: 'user',
-      token: 'token',
-      model: 'model',
-    }),
+  const errorRows = (
+    await requests(
+      store,
+      new URLSearchParams({
+        status: 'error',
+        request: 'gateway-id',
+        user: 'user',
+        token: 'token',
+        model: 'model',
+      }),
+    )
   ).rows;
   expect(errorRows.map((r) => r.recordId)).toEqual([e.id]);
   expect(errorRows[0]!.charge).toBeNull();
   expect(
-    requests(store, new URLSearchParams()).rows.find((row) => row.recordId === m.id)?.charge,
+    (await requests(store, new URLSearchParams())).rows.find((row) => row.recordId === m.id)
+      ?.charge,
   ).toBe(0);
 });
 
@@ -2394,7 +2466,7 @@ test('turn summaries expose stored protocol stop reasons without restoring evide
     },
   };
   const root = await insert(store, env);
-  expect(turns(store, root.conversation, new URLSearchParams()).turns[0]!.stopReason).toBe(
+  expect((await turns(store, root.conversation, new URLSearchParams())).turns[0]!.stopReason).toBe(
     'MAX_TOKENS',
   );
 });
@@ -2414,11 +2486,13 @@ test('retry turns retain failed attempts, terminal status filters clear after su
   const second = await insert(store, fail());
   expect(second.conversation).toBe(first.conversation);
   expect(
-    conversations(store, new URLSearchParams({ status: 'error' })).rows.map((row) => row.id),
+    (await conversations(store, new URLSearchParams({ status: 'error' }))).rows.map(
+      (row) => row.id,
+    ),
   ).toEqual([first.conversation]);
   const last = await insert(store, envelope(input, undefined, declared));
   expect(last.conversation).toBe(first.conversation);
-  const page = turns(store, first.conversation, new URLSearchParams());
+  const page = await turns(store, first.conversation, new URLSearchParams());
   bounded(page);
   expect(
     page.turns.map((turn) => ({
@@ -2432,22 +2506,25 @@ test('retry turns retain failed attempts, terminal status filters clear after su
     { record: second.id, retryOf: first.turn, superseded: true, failed: true },
     { record: last.id, retryOf: second.turn, superseded: false, failed: false },
   ]);
-  expect(conversations(store, new URLSearchParams({ status: 'error' })).rows).toEqual([]);
-  const row = conversations(store, new URLSearchParams()).rows[0]!;
+  expect((await conversations(store, new URLSearchParams({ status: 'error' }))).rows).toEqual([]);
+  const row = (await conversations(store, new URLSearchParams())).rows[0]!;
   expect(row.hasError).toBe(false);
   expect(row).not.toHaveProperty('hasPartial');
   expect(row.ownTurns).toBe(3);
   expect(
-    requests(store, new URLSearchParams({ status: 'error' })).rows.map((row) => row.recordId),
+    (await requests(store, new URLSearchParams({ status: 'error' }))).rows.map(
+      (row) => row.recordId,
+    ),
   ).toEqual([second.id, first.id]);
   const partial = envelope(input, [], declared);
   (partial.report.response as Record<string, unknown>).truncated = true;
   const latest = await insert(store, partial);
   expect(latest.conversation).toBe(first.conversation);
-  expect(requestDetail(store, latest.id)).toMatchObject({ failed: false, truncated: true });
-  expect(conversations(store, new URLSearchParams({ status: 'error' })).rows).toEqual([]);
+  expect(await requestDetail(store, latest.id)).toMatchObject({ failed: false, truncated: true });
+  expect((await conversations(store, new URLSearchParams({ status: 'error' }))).rows).toEqual([]);
   expect(
-    collect(store, first.conversation).all.filter((fragment) => fragment.type === 'turn').length,
+    (await collect(store, first.conversation)).all.filter((fragment) => fragment.type === 'turn')
+      .length,
   ).toBe(4);
 });
 
@@ -2471,11 +2548,13 @@ test('retry metadata and list titles use persisted projections without restoring
     throw new Error('metadata list must not restore evidence');
   };
   try {
-    const summary = turns(store, first.conversation, new URLSearchParams()).turns;
+    const summary = (await turns(store, first.conversation, new URLSearchParams())).turns;
     expect(summary[1]!.retryOf).toBe(first.turn);
     expect(summary[0]!.superseded).toBe(true);
-    expect(conversations(store, new URLSearchParams()).rows[0]!.title).toBe('metadata title');
-    expect(requests(store, new URLSearchParams()).rows.map((row) => row.recordId)).toEqual([
+    expect((await conversations(store, new URLSearchParams())).rows[0]!.title).toBe(
+      'metadata title',
+    );
+    expect((await requests(store, new URLSearchParams())).rows.map((row) => row.recordId)).toEqual([
       latest.id,
       first.id,
     ]);
@@ -2484,95 +2563,12 @@ test('retry metadata and list titles use persisted projections without restoring
   }
 });
 
-test('read-only frozen shadow replay reduces synthetic historical branches and flags without changing source evidence or membership', async () => {
-  const store = fixture();
-  const input = [{ role: 'user', content: 'synthetic project plan' }];
-  const root = await insert(store, envelope(input));
-  const followup = [
-    ...input,
-    { role: 'assistant', content: 'answer' },
-    { type: 'function_call_output', call_id: 'synthetic-call', output: 'synthetic tool result' },
-  ];
-  const failed = () => {
-    const env = envelope(followup, []);
-    (env.report.response as Record<string, unknown>).status = 502;
-    return env;
-  };
-  await insert(store, failed());
-  await insert(store, failed());
-  await insert(store, envelope(followup));
-  // Simulate the previous schema3 assignment projection, only in this disposable synthetic DB:
-  // an error continues root1; the next error and the final success fork into empty-title branches.
-  const columns = (
-    store.db.query('PRAGMA table_info(conversations)').all() as { name: string }[]
-  ).map((row) => row.name);
-  for (const conversation of [2, 3]) {
-    const expressions = columns.map(
-      (column) =>
-        ({
-          id: String(conversation),
-          title: "''",
-          forked_from_conversation: String(root.conversation),
-          forked_from_turn: String(root.turn),
-        })[column] ?? column,
-    );
-    store.db.exec(
-      `INSERT INTO conversations(${columns.join(',')}) SELECT ${expressions.join(',')} FROM conversations WHERE id=${root.conversation}`,
-    );
-  }
-  store.db.exec(
-    'UPDATE requests SET conversation_id=2,turn_index=1 WHERE id=3; UPDATE requests SET conversation_id=3,turn_index=1 WHERE id=4; PRAGMA user_version=3',
-  );
-  const assignments = store.db
-    .query('SELECT id,conversation_id,turn_index FROM requests ORDER BY id')
-    .all();
-  const fingerprints = () =>
-    ['', '-wal'].map((suffix) =>
-      existsSync(store.config.database + suffix)
-        ? hash(readFileSync(store.config.database + suffix))
-        : null,
-    );
-  const before = fingerprints();
-  const result = estimateRetry(store.config.database, 218);
-  expect(result.before).toMatchObject({
-    requests: 4,
-    conversations: 3,
-    branches: 2,
-    emptyTitles: 2,
-    red: 2,
-    partial: 0,
-  });
-  expect(result.after).toMatchObject({
-    requests: 4,
-    conversations: 1,
-    branches: 0,
-    emptyTitles: 0,
-    red: 0,
-    partial: 0,
-  });
-  expect(result.verifiedRecords).toBe(4);
-  expect(result.after.evidenceDigest).toBe(result.before.evidenceDigest);
-  expect(fingerprints()).toEqual(before);
-  expect(
-    store.db.query('SELECT id,conversation_id,turn_index FROM requests ORDER BY id').all(),
-  ).toEqual(assignments);
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
-  expect(JSON.stringify(result)).not.toContain('synthetic project plan');
-  error(() => {
-    try {
-      estimateRetry(store.config.database, 217);
-    } catch {
-      throw new LedgerError(400, 'fixed_cutoff_required');
-    }
-  }, 400);
-});
-
 test('ordered partial prefix and announced item-id links retain echoed client output as incomplete-parent input', async () => {
   const store = fixture();
   const ids: Awaited<ReturnType<typeof insert>>[] = [];
   for (const env of partialLoopFixtures()) ids.push(await insert(store, env));
   expect(new Set(ids.map((row) => row.conversation)).size).toBe(1);
-  const rows = store.db
+  const rows = await store.db
     .query<
       {
         id: number;
@@ -2588,7 +2584,7 @@ test('ordered partial prefix and announced item-id links retain echoed client ou
   expect(rows[1]!.parent_coverage).toBe(3);
   expect(rows[2]!.parent_coverage).toBe(rows[1]!.input_count);
   expect(rows[3]!.parent_coverage).toBe(rows[2]!.input_count);
-  const page = turns(store, ids[0]!.conversation, new URLSearchParams());
+  const page = await turns(store, ids[0]!.conversation, new URLSearchParams());
   bounded(page);
   expect(page.turns.map((turn) => turn.linkRule)).toEqual([
     null,
@@ -2596,7 +2592,7 @@ test('ordered partial prefix and announced item-id links retain echoed client ou
     'prefix_partial',
     'prefix_partial',
   ]);
-  const third = collect(store, ids[0]!.conversation, ids[2]!.turn).all;
+  const third = (await collect(store, ids[0]!.conversation, ids[2]!.turn)).all;
   const thirdInput = third.filter(
     (fragment): fragment is Extract<Fragment, { type: 'message' }> =>
       fragment.type === 'message' &&
@@ -2609,8 +2605,8 @@ test('ordered partial prefix and announced item-id links retain echoed client ou
     fragment.type === 'chunk' && thirdMessages.has(fragment.messageId) ? [fragment.text] : [],
   );
   expect(thirdText).toEqual(['{"step":2}', 'Synthetic tool result 42']);
-  remove(store, ids[1]!.id);
-  const after = collect(store, ids[0]!.conversation, ids[2]!.turn).all;
+  await remove(store, ids[1]!.id);
+  const after = (await collect(store, ids[0]!.conversation, ids[2]!.turn)).all;
   expect(
     after.filter(
       (fragment) =>
@@ -2619,72 +2615,6 @@ test('ordered partial prefix and announced item-id links retain echoed client ou
         fragment.side === 'input',
     ).length,
   ).toBe(2);
-});
-
-test('read-only schema4 partial forecast verifies evidence, metadata and source WAL while repairing the synthetic 41–44 split', async () => {
-  const store = fixture();
-  store.db.query('INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)').run('requests', 40);
-  const ids: Awaited<ReturnType<typeof insert>>[] = [];
-  for (const env of partialLoopFixtures()) ids.push(await insert(store, env));
-  const columns = (
-    store.db.query('PRAGMA table_info(conversations)').all() as { name: string }[]
-  ).map((row) => row.name);
-  const root = ids[0]!.conversation;
-  const expressions = columns.map(
-    (column) =>
-      ({ id: '2', forked_from_conversation: String(root), forked_from_turn: '1' })[column] ??
-      column,
-  );
-  store.db.exec(
-    `INSERT INTO conversations(${columns.join(',')}) SELECT ${expressions.join(',')} FROM conversations WHERE id=${root}`,
-  );
-  store.db.exec(
-    'UPDATE requests SET conversation_id=2,turn_index=1,parent_id=41,parent_coverage=0 WHERE id=42; UPDATE requests SET conversation_id=1,turn_index=2,parent_id=NULL,parent_coverage=0 WHERE id=43; UPDATE requests SET conversation_id=1,turn_index=3,parent_id=NULL,parent_coverage=0 WHERE id=44; PRAGMA user_version=4',
-  );
-  const assignments = store.db
-    .query(
-      'SELECT id,conversation_id,turn_index,parent_id,parent_coverage FROM requests ORDER BY id',
-    )
-    .all();
-  const files = () =>
-    ['', '-wal'].map((suffix) =>
-      existsSync(store.config.database + suffix)
-        ? hash(readFileSync(store.config.database + suffix))
-        : null,
-    );
-  const before = files();
-  const result = estimatePartial(store.config.database, 372);
-  expect(result.before).toMatchObject({
-    requests: 4,
-    conversations: 2,
-    branches: 1,
-    emptyTitles: 0,
-    red: 0,
-    partial: 1,
-  });
-  expect(result.after).toMatchObject({
-    requests: 4,
-    conversations: 1,
-    branches: 0,
-    emptyTitles: 0,
-    red: 0,
-    partial: 0,
-  });
-  expect(result.selectedAfter.map((row) => row.id)).toEqual([41, 42, 43, 44]);
-  expect(result.selectedAfter.map((row) => row.parentId)).toEqual([null, 41, 42, 43]);
-  expect(result.selectedAfter.map((row) => row.parentCoverage)).toEqual([0, 3, 4, 6]);
-  expect(result.before.evidenceDigest).toBe(result.after.evidenceDigest);
-  expect(result.sourceMetadataDigest).toBe(result.verifiedSourceMetadataDigest);
-  expect(files()).toEqual(before);
-  expect(
-    store.db
-      .query(
-        'SELECT id,conversation_id,turn_index,parent_id,parent_coverage FROM requests ORDER BY id',
-      )
-      .all(),
-  ).toEqual(assignments);
-  expect(store.db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
-  expect(JSON.stringify(result)).not.toContain('Synthetic ordered tool loop');
 });
 
 function withThinking(env: Envelope, model: string, effort: string) {
@@ -2730,36 +2660,40 @@ test('each response, step and request keeps its own model and effort without res
     throw new Error('metadata must not restore evidence');
   };
   const params = new URLSearchParams();
-  const detail = conversationDetail(store, start.conversation);
+  const detail = await conversationDetail(store, start.conversation);
   expect(detail.conversation.modelCount).toBe(2);
-  const group = interactions(store, start.conversation, params).interactions[0]!;
+  const group = (await interactions(store, start.conversation, params)).interactions[0]!;
   expect(group.messages.map((m) => [m.text, m.model, m.thinking?.effort])).toEqual([
     ['Question', undefined, undefined],
     ['First', 'model-A', 'high'],
     ['Supplement', undefined, undefined],
     ['Last', 'model-B', 'xhigh'],
   ]);
-  expect(turns(store, start.conversation, params).turns.map((t) => t.thinking?.effort)).toEqual([
-    'high',
+  expect(
+    (await turns(store, start.conversation, params)).turns.map((t) => t.thinking?.effort),
+  ).toEqual(['high', 'xhigh']);
+  expect((await requests(store, params)).rows.map((r) => r.thinking?.effort)).toEqual([
     'xhigh',
+    'high',
   ]);
-  expect(requests(store, params).rows.map((r) => r.thinking?.effort)).toEqual(['xhigh', 'high']);
-  expect(requestDetail(store, start.id).thinking).toEqual({ effort: 'high' });
+  expect((await requestDetail(store, start.id)).thinking).toEqual({ effort: 'high' });
   const headers = {
     authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
   };
-  const endpoint = (name: 'models' | 'steps', query = '') =>
-    conversationHttp(
+  const endpoint = async (name: 'models' | 'steps', query = '') =>
+    await conversationHttp(
       new Request(`http://local/${query}`, { headers }),
       store,
       name,
       String(start.conversation),
     );
-  const models = endpoint('models');
+  const models = await endpoint('models');
   expect(models.status).toBe(200);
   expect(models.headers.get('cache-control')).toBe('no-store');
   expect(await models.json()).toMatchObject({ rows: [{ model: 'model-A' }, { model: 'model-B' }] });
-  expect(await endpoint('steps', `?view=requests&interaction=${group.id}`).json()).toMatchObject({
+  expect(
+    await (await endpoint('steps', `?view=requests&interaction=${group.id}`)).json(),
+  ).toMatchObject({
     turns: [
       { model: 'model-A', thinking: { effort: 'high' } },
       { model: 'model-B', thinking: { effort: 'xhigh' } },
@@ -2777,7 +2711,7 @@ test('a verified reply retains the original model and effort even when the witne
     store,
     withThinking(replayWitness('models', 'later', 'Captured exactly'), 'second', 'low'),
   );
-  expect(selectedReply(store, origin)).toMatchObject({
+  expect(await selectedReply(store, origin)).toMatchObject({
     text: 'Captured exactly',
     model: 'first',
     thinking: { effort: 'medium' },
@@ -2791,21 +2725,202 @@ test('thinking projection is sparse, repairable, atomic and removed with its arc
   original.context.upstreamModel = 'mapped';
   const first = await insert(store, original);
   const second = await insert(store);
-  const bytes = store.restore(first.id);
-  const count = () => store.db.query('SELECT count(*) AS n FROM request_thinking').get();
-  expect(count()).toEqual({ n: 1 });
-  expect(requestDetail(store, second.id).thinking).toBeUndefined();
-  store.db.exec('DELETE FROM request_thinking');
-  expect(requestDetail(store, first.id).thinking).toBeUndefined();
-  expect(store.rebuildThinking()).toBe(2);
-  expect(requestDetail(store, first.id).thinking).toEqual({
+  const bytes = await store.restore(first.id);
+  const count = async () =>
+    await store.db.query('SELECT count(*) AS n FROM request_thinking').get();
+  expect(await count()).toEqual({ n: 1 });
+  expect((await requestDetail(store, second.id)).thinking).toBeUndefined();
+  await store.db.exec('DELETE FROM request_thinking');
+  expect((await requestDetail(store, first.id)).thinking).toBeUndefined();
+  expect(await store.rebuildThinking()).toBe(2);
+  expect((await requestDetail(store, first.id)).thinking).toEqual({
     effort: 'low',
     upstreamModel: 'mapped',
   });
-  expect(store.restore(first.id)).toEqual(bytes);
-  store.db.query("UPDATE requests SET body_hash='bad' WHERE id=?").run(second.id);
-  expect(() => store.rebuildThinking()).toThrow();
-  expect(count()).toEqual({ n: 1 });
-  remove(store, first.id);
-  expect(count()).toEqual({ n: 0 });
+  expect(await store.restore(first.id)).toEqual(bytes);
+  await store.db.query("UPDATE requests SET body_hash='bad' WHERE id=?").run(second.id);
+  await expect(async () => await store.rebuildThinking()).toThrow();
+  expect(await count()).toEqual({ n: 1 });
+  await remove(store, first.id);
+  expect(await count()).toEqual({ n: 0 });
+});
+
+test('replayed answers use the same PostgreSQL-safe preview as direct replies', async () => {
+  const store = fixture();
+  const origin = await insert(store, replayOrigin('replay-unicode', 'first'));
+  await insert(store, replayWitness('replay-unicode', 'later', 'Captured 😀\ud83d\0'));
+  expect(
+    await store.db
+      .query("SELECT preview_json::json->>'text' AS text FROM reply_replay_proofs")
+      .get(),
+  ).toEqual({ text: 'Captured 😀��' });
+  expect(await selectedReply(store, origin)).toMatchObject({ text: 'Captured 😀��' });
+});
+
+test('list ranks replays before filters and changes ownership after expiry and rebuild', async () => {
+  const store = fixture();
+  const prompt = { id: 'source', type: 'message', role: 'user', content: 'First prompt' };
+  const original = declaredInteraction('scoped', 'group1', 'a', [prompt], []);
+  original.report.startedAt = 1000;
+  const first = await insert(store, original, 1100);
+  const follow = declaredInteraction('scoped', 'group2', 'b', [prompt], [], 'a');
+  follow.report.startedAt = 2000;
+  follow.context.model = 'second';
+  const second = await insert(store, follow, 2100);
+  expect(first.conversation).toBe(second.conversation);
+  const scoped = async (query: string) =>
+    (await conversations(store, new URLSearchParams(query))).rows[0]?.match;
+  expect(await scoped('')).toMatchObject({ turnIndex: 2, preview: 'First prompt' });
+  for (const filter of [
+    'model=second',
+    'from=1500',
+    'sort=cost&source=synthetic&userId=1&tokenId=2&from=1500',
+  ]) {
+    expect(await scoped(filter)).toMatchObject({ turnIndex: 2, preview: null });
+  }
+  await store.rebuildConversations();
+  expect((await scoped('model=second'))?.preview).toBeNull();
+  await remove(store, first.id);
+  expect((await scoped('model=second'))?.preview).toBe('First prompt');
+});
+
+test('list uses the group clock even when the step missing a start has no prompt', async () => {
+  const store = fixture();
+  const prompt = { id: 'item', type: 'message', role: 'user', content: 'Late upload' };
+  const put = async (id: string, input: unknown[], time?: number) => {
+    const env = declaredInteraction('list-clock', 'one', id, input, [], id);
+    if (time !== undefined) env.report.startedAt = time;
+    return insert(store, env);
+  };
+  const preview = async () =>
+    (await conversations(store, new URLSearchParams('from=2000&to=2000'))).rows[0]?.match?.preview;
+  await put('one', [prompt], 2000);
+  expect(await preview()).toBe('Late upload');
+  await put('two', [prompt], 1000);
+  expect(await preview()).toBeNull();
+  const missing = await put('three', []);
+  expect(await preview()).toBe('Late upload');
+  await remove(store, missing.id);
+  expect(await preview()).toBeNull();
+});
+
+test('full pages batch previews, anchors, parent labels and unsafe cost checks', async () => {
+  const store = fixture();
+  await store.db.ready();
+  await store.db.exec(`
+    INSERT INTO conversations(source,protocol,title,first_at,last_at,own_turns)
+      SELECT 'test','test','title '||i,i,i,1 FROM generate_series(1,51) i;
+    INSERT INTO requests(received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,body_hash,body_length,storage_mode,conversation_id,turn_index,charge_quota,charge_usd)
+      SELECT i,'test',i::text,'id','m','','u','k','ok',0,0,'digest',1,'whole_zstd',i,1,3,0.2 FROM generate_series(1,51) i;
+    INSERT INTO threads(thread_key,source,user_id,token_id,protocol,primary_conversation_id,subagent_of)
+      SELECT 'thread-'||id,'test','1','1','test',id,1 FROM conversations WHERE id>1;
+    UPDATE conversations SET thread_key='thread-'||id WHERE id>1;
+    INSERT INTO interaction_groups SELECT id,id,'group',1 FROM requests;
+    INSERT INTO interaction_steps SELECT id,id,id,1 FROM requests;
+    INSERT INTO interaction_messages(request_id,side,message_index,kind,preview_json)
+      SELECT id,'input',0,'prompt','{"text":"   ","media":{"label":"image"}}' FROM requests WHERE id<>50;
+  `);
+  const spy = spyOn(store.db, 'execute');
+  try {
+    const { rows, cursor } = await conversations(store, new URLSearchParams());
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(rows).toHaveLength(50);
+    expect(rows[0]?.subagentOf).toEqual({ id: 1, title: 'title 1' });
+    expect(rows[0]?.match).toMatchObject({ at: 51, turnIndex: 1, preview: 'image' });
+    expect(rows[1]?.match?.preview).toBeNull();
+    expect(
+      (await conversations(store, new URLSearchParams({ cursor: cursor! }))).rows.map(
+        (row) => row.id,
+      ),
+    ).toEqual([1]);
+    await store.db.exec('UPDATE conversations SET known_charge=1e20');
+    spy.mockClear();
+    const scoped = await conversations(store, new URLSearchParams('model=m&sort=cost'));
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(scoped.rows).toHaveLength(50);
+    expect(scoped.rows.every((row) => row.archivedCost.quota.total === 3)).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test('reader checks process presence once per group even for many repeated inputs', async () => {
+  const store = fixture();
+  const repeated = { id: 'stable-id', type: 'message', role: 'user', content: 'Replayed' };
+  const first = await insert(
+    store,
+    declaredInteraction('repeat-batch', 'same', '0', [repeated], []),
+  );
+  const inspect = async () => {
+    const spy = spyOn(store.db, 'execute');
+    try {
+      const result = await interactions(store, first.conversation, new URLSearchParams());
+      expect(result.interactions).toHaveLength(1);
+      expect(result.interactions[0]!.messages.map((m) => m.text)).toEqual(['Replayed']);
+      expect(result.interactions[0]!.hasProcess).toBe(false);
+      return spy.mock.calls.length;
+    } finally {
+      spy.mockRestore();
+    }
+  };
+  const initial = await inspect();
+  for (let i = 1; i <= 10; i++)
+    await insert(
+      store,
+      declaredInteraction('repeat-batch', 'same', String(i), [repeated], [], String(i - 1)),
+    );
+  expect(await inspect()).toBe(initial);
+});
+
+test('batch and reader retain the same input coordinates across replays, missing clocks and filters', async () => {
+  const store = fixture();
+  const prompt = { id: 'p', type: 'message', role: 'user', content: 'shared' };
+  const put = async (
+    thread: string,
+    group: string,
+    id: string,
+    items: unknown[],
+    time?: number,
+  ) => {
+    const env = declaredInteraction(thread, group, id, items, []);
+    if (time !== undefined) env.report.startedAt = time;
+    return insert(store, env);
+  };
+  const a = await put('one', 'first', 'a', [prompt, prompt, { ...prompt, id: undefined }], 3000);
+  const b = await put('one', 'first', 'b', [prompt, { ...prompt, id: 'other' }], 2000);
+  const c = await put('one', 'second', 'c', [prompt, { ...prompt, id: undefined }], 1000);
+  const d = await put('two', 'first', 'd', [prompt, prompt], 1000);
+  expect([b.conversation, c.conversation]).toEqual([a.conversation, a.conversation]);
+  expect(d.conversation).not.toBe(a.conversation);
+  const ids = [a.conversation, d.conversation];
+  const compare = async () => {
+    const steps = await store.db
+      .query<{ request_id: number; group_id: number }>(
+        'SELECT request_id,group_id FROM interaction_steps',
+      )
+      .all();
+    const expected: string[] = [];
+    for (const step of steps) {
+      const presentation = await interactionPresentation(store, step.group_id);
+      for (const id of await timelineMessageIds(store, presentation, step.request_id))
+        if (id.startsWith('input:')) expected.push(step.request_id + ':' + id);
+    }
+    expect(expected.length).toBeGreaterThan(3);
+    for (const record of [undefined, a.id, b.id, c.id, d.id]) {
+      const actual = await store.db
+        .query<{ request_id: number; message_index: number }>(
+          retainedPromptsSql(ids, record ? 'AND r.id=?' : ''),
+        )
+        .all(...(record ? [record] : []), ...ids);
+      expect(actual.map((row) => row.request_id + ':input:' + row.message_index).sort()).toEqual(
+        expected.filter((item) => !record || item.startsWith(record + ':')).sort(),
+      );
+    }
+  };
+  await compare();
+  const empty = await put('one', 'first', 'empty', []);
+  await compare();
+  await remove(store, empty.id);
+  await remove(store, b.id);
+  await compare();
 });

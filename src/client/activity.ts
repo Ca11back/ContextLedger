@@ -125,43 +125,54 @@ export function activityCalendar(
   to: number,
   activity: ConversationActivity,
   metric: ActivityMetric = 'requests',
+  all = false,
 ) {
   const byDate = new Map(activity.days.map((row) => [row.date, row]));
   const months = new Map<string, ActivityDay[]>();
   const days: ActivityDay[] = [];
   let latestActive: ActivityDay | undefined;
   let maxHourly = 0;
-  const last = civilDay(to);
-  for (let at = civilDay(from); at <= last; at += DAY_MS) {
-    const civil = new Date(at);
-    const date = civil.toISOString().split('T')[0];
-    const month = date.slice(0, -3);
-    const day = civil.getUTCDate();
-    const weekday = (civil.getUTCDay() + 6) % 7;
-    const row = byDate.get(date);
-    const hours = (row?.hours ?? emptyHours).map((requests, hour) => {
-      const value =
-        !requests || metric === 'requests' ? requests : (row?.metricHours?.[hour] ?? null);
-      maxHourly = Math.max(maxHourly, Math.abs(value ?? 0));
-      return {
-        requests,
-        value,
-        missing: row?.missingHours?.[hour] ?? 0,
-        fallback: row?.fallbackHours?.[hour] ?? 0,
-      };
-    });
-    const entry = { date, day, weekday, hours, total: combine(hours) };
-    const monthDays = months.get(month) ?? [];
-    monthDays.push(entry);
-    months.set(month, monthDays);
-    days.push(entry);
-    if (entry.total.requests) latestActive = entry;
-  }
+  // Full history renders only occupied months, with their empty calendar cells.
+  const spans = all
+    ? Array.from(new Set(activity.days.map((row) => row.date.slice(0, 7))), (month) => {
+        const start = Date.parse(month + '-01T00:00:00Z');
+        const end = new Date(start);
+        end.setUTCMonth(end.getUTCMonth() + 1);
+        return [start, end.getTime() - DAY_MS] as const;
+      })
+    : [[civilDay(from), civilDay(to)] as const];
+  for (const [first, last] of spans)
+    for (let at = first; at <= last; at += DAY_MS) {
+      const civil = new Date(at);
+      const date = civil.toISOString().slice(0, 10);
+      const month = date.slice(0, -3);
+      const day = civil.getUTCDate();
+      const weekday = (civil.getUTCDay() + 6) % 7;
+      const row = byDate.get(date);
+      const hours = (row?.hours ?? emptyHours).map((requests, hour) => {
+        const value =
+          !requests || metric === 'requests' ? requests : (row?.metricHours?.[hour] ?? null);
+        maxHourly = Math.max(maxHourly, Math.abs(value ?? 0));
+        return {
+          requests,
+          value,
+          missing: row?.missingHours?.[hour] ?? 0,
+          fallback: row?.fallbackHours?.[hour] ?? 0,
+        };
+      });
+      const entry = { date, day, weekday, hours, total: combine(hours) };
+      const monthDays = months.get(month) ?? [];
+      monthDays.push(entry);
+      months.set(month, monthDays);
+      days.push(entry);
+      if (entry.total.requests) latestActive = entry;
+    }
   const weekdays = Array.from({ length: 7 }, (_, index) => {
     const rows = days.filter((day) => day.weekday === index);
-    return hours.map((hour) => combine(rows.map((day) => day.hours[hour])));
+    return hours.map((hour) => combine(rows.map((day) => day.hours[hour]!)));
   });
-  const peak = (buckets: Bucket[]) => Math.max(0, ...buckets.map((b) => Math.abs(b.value ?? 0)));
+  const peak = (buckets: Bucket[]) =>
+    buckets.reduce((peak, b) => Math.max(peak, Math.abs(b.value ?? 0)), 0);
   const daily = days.map((day) => day.total);
   return {
     metric,

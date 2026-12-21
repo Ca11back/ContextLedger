@@ -1,12 +1,9 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { Envelope } from '../src/contracts';
 import type { Config } from '../src/server/config';
 import { SCHEMA_VERSION } from '../src/server/linking';
 import { normalizeEnvelope } from '../src/server/normalize';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
 const environment = '<environment_context><cwd>/synthetic</cwd></environment_context>';
 const agents = '# AGENTS.md instructions for /synthetic\n\nUse the project conventions.';
@@ -139,7 +136,7 @@ test('verified Codex source positions keep mixed human content, media and identi
 });
 
 test('prompt context is ordered before its human input and respects the known replay boundary', async () => {
-  const ledger = new Ledger(config(':memory:'));
+  const ledger = new Ledger(config('isolated'));
   try {
     const covered = [user('Earlier question'), contextualEnvironment];
     await ledger.ingest(Buffer.from(JSON.stringify(fixture(covered, { partial: true }))));
@@ -151,25 +148,24 @@ test('prompt context is ordered before its human input and respects the known re
     const inserted = await ledger.ingest(
       Buffer.from(JSON.stringify(fixture([...covered, clientTime, mixed]))),
     );
-    expect(contextRows(ledger, inserted.id)).toEqual([
+    expect(await contextRows(ledger, inserted.id)).toEqual([
       [3, 2, 0, 'client_time'],
       [3, 3, 0, 'agents_md'],
     ]);
     expect(
-      ledger.db
+      await ledger.db
         .query(
-          "SELECT json_extract(preview_json,'$.text') FROM interaction_messages WHERE request_id=? AND side='input'",
+          "SELECT preview_json::json->>'text' FROM interaction_messages WHERE request_id=? AND side='input'",
         )
         .values(inserted.id),
     ).toEqual([['Latest question']]);
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 });
 
 test('explicit rebuild repairs mixed context projections and leaves source coordinates and archive bytes intact', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ledger-codex-context-'));
-  const cfg = config(join(dir, 'ledger.sqlite'));
+  const cfg = config(crypto.randomUUID());
   let ledger = new Ledger(cfg);
   try {
     const mixed = tagged(
@@ -179,52 +175,53 @@ test('explicit rebuild repairs mixed context projections and leaves source coord
     );
     const archive = Buffer.from(JSON.stringify(fixture([projectContext, clientTime, mixed])));
     const inserted = await ledger.ingest(archive);
-    const rows = () =>
-      ledger.db
+    const rows = async () =>
+      await ledger.db
         .query(
           'SELECT conversation_id,turn_index,input_chain,evidence_chain,retry_input_chain FROM requests WHERE id=?',
         )
         .get(inserted.id);
-    const before = rows();
+    const before = await rows();
     const staleTitle = `${agents}\nSynthetic question`;
-    ledger.db.query('UPDATE conversations SET title=?').run(staleTitle);
-    ledger.db.query('UPDATE requests SET last_user_text=?').run(staleTitle);
-    ledger.db
+    await ledger.db.query('UPDATE conversations SET title=?').run(staleTitle);
+    await ledger.db.query('UPDATE requests SET last_user_text=?').run(staleTitle);
+    await ledger.db
       .query(
         "UPDATE interaction_messages SET preview_json=? WHERE side='input' AND message_index=2",
       )
       .run(JSON.stringify({ text: staleTitle, truncated: false }));
-    ledger.db
+    await ledger.db
       .query("INSERT INTO interaction_messages VALUES (?,'input',0,'prompt',?,0)")
       .run(inserted.id, JSON.stringify({ text: `${agents}\n${environment}`, truncated: false }));
-    ledger.rebuildConversations();
-    ledger.close();
+    await ledger.rebuildConversations();
+    await ledger.close();
     ledger = new Ledger(cfg);
-    expect(ledger.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-    expect(rows()).toEqual(before);
-    expect(ledger.restore(inserted.id)).toEqual(archive);
-    expect(ledger.integrity().mismatches).toBe(0);
-    expect(ledger.db.query('SELECT title FROM conversations').values()).toEqual([
+    expect(
+      await ledger.db.query('SELECT max(version) AS user_version FROM ledger_migrations').get(),
+    ).toEqual({ user_version: SCHEMA_VERSION });
+    expect(await rows()).toEqual(before);
+    expect(await ledger.restore(inserted.id)).toEqual(archive);
+    expect((await ledger.integrity()).mismatches).toBe(0);
+    expect(await ledger.db.query('SELECT title FROM conversations').values()).toEqual([
       ['Synthetic question'],
     ]);
-    expect(ledger.db.query('SELECT last_user_text FROM requests').values()).toEqual([
+    expect(await ledger.db.query('SELECT last_user_text FROM requests').values()).toEqual([
       ['Synthetic question'],
     ]);
     expect(
-      ledger.db
+      await ledger.db
         .query(
-          "SELECT message_index,json_extract(preview_json,'$.text') FROM interaction_messages WHERE side='input'",
+          "SELECT message_index,preview_json::json->>'text' FROM interaction_messages WHERE side='input'",
         )
         .values(),
     ).toEqual([[2, 'Synthetic question']]);
-    expect(contextRows(ledger, inserted.id)).toEqual([
+    expect(await contextRows(ledger, inserted.id)).toEqual([
       [2, 0, 0, 'agents_md'],
       [2, 0, 1, 'environment_context'],
       [2, 1, 0, 'client_time'],
       [2, 2, 0, 'agents_md'],
     ]);
   } finally {
-    ledger.close();
-    rmSync(dir, { recursive: true, force: true });
+    await ledger.close();
   }
 });

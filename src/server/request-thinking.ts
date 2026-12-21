@@ -25,6 +25,7 @@ function effort(value: unknown, allowed: ReadonlySet<string>): string | undefine
 
 function tokenCount(value: unknown, minimum = 0): number | undefined {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum) return value;
+  return undefined;
 }
 
 function reasoningUsage(format: unknown, body: JsonObject): number | undefined {
@@ -44,6 +45,7 @@ function reasoningUsage(format: unknown, body: JsonObject): number | undefined {
       return tokenCount(metadata.thoughtsTokenCount ?? metadata.thoughts_token_count);
     }
   }
+  return undefined;
 }
 
 function streamReasoningUsage(format: unknown, events: CapturedEvent[]): number | undefined {

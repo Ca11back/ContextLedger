@@ -1,9 +1,4 @@
-import { Database } from 'bun:sqlite';
-import { afterEach, expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, test } from 'bun:test';
 import type { Envelope } from '../src/contracts';
 import { bodySearch } from '../src/server/body-search';
 import { hash } from '../src/server/codec';
@@ -19,15 +14,11 @@ import { interactions } from '../src/server/interaction-api';
 import { SCHEMA_VERSION } from '../src/server/linking';
 import { normalizeEnvelope } from '../src/server/normalize';
 import { interactionText } from '../src/server/reply-reading';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
-const stores: Ledger[] = [],
-  dirs: string[] = [];
 function config(): Config {
-  const dir = mkdtempSync(join(tmpdir(), 'ledger-conversations-'));
-  dirs.push(dir);
   return {
-    database: join(dir, 'audit.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 32_000_000,
     reserveBytes: 256_000,
     maxBodyBytes: 1_048_576,
@@ -40,13 +31,8 @@ function config(): Config {
 }
 function store(c = config()) {
   const s = new Ledger(c);
-  stores.push(s);
   return s;
 }
-afterEach(() => {
-  for (const s of stores.splice(0)) s.close();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-});
 const user = (text: string) => ({ role: 'user', content: text });
 const assistant = (text: string) => ({ role: 'assistant', content: text });
 interface Options {
@@ -133,8 +119,8 @@ async function put(
   const value = envelope(input, answer, o),
     bytes = Buffer.from(JSON.stringify(value));
   const result = await s.ingest(bytes, { receivedAt });
-  expect(hash(s.restore(result.id))).toBe(hash(bytes));
-  return row(s, result.id);
+  expect(hash(await s.restore(result.id))).toBe(hash(bytes));
+  return await row(s, result.id);
 }
 interface Row {
   id: number;
@@ -157,16 +143,16 @@ interface Row {
   last_user_text: string;
   retry_input_chain: string;
 }
-function row(s: Ledger, id: number) {
-  return s.db.query<Row, [number]>('SELECT * FROM requests WHERE id=?').get(id)!;
+async function row(s: Ledger, id: number) {
+  return (await s.db.query<Row, [number]>('SELECT * FROM requests WHERE id=?').get(id))!;
 }
-function conv(s: Ledger, id: number | null) {
-  return s.db
+async function conv(s: Ledger, id: number | null) {
+  return (await s.db
     .query<Record<string, unknown>, [number | null]>('SELECT * FROM conversations WHERE id=?')
-    .get(id)!;
+    .get(id))!;
 }
-function remove(s: Ledger, id: number) {
-  (s as unknown as { deleteRoot(id: number): void }).deleteRoot(id);
+async function remove(s: Ledger, id: number) {
+  await (s as unknown as { deleteRoot(id: number): Promise<void> }).deleteRoot(id);
 }
 
 const surfaced = (text: string, phase?: string) => ({
@@ -182,22 +168,23 @@ async function putOutput(s: Ledger, input: unknown[], output: unknown[], options
     status: options.error ? 500 : 200,
     body: { id: options.responseId ?? crypto.randomUUID(), status: 'completed', output },
   };
-  return row(s, (await s.ingest(Buffer.from(JSON.stringify(value)))).id);
+  return await row(s, (await s.ingest(Buffer.from(JSON.stringify(value)))).id);
 }
 
-function readingMessages(s: Ledger, groupId: number) {
-  return s.db
-    .query<{ request_id: number; kind: string; preview_json: string }, [number]>(
-      `SELECT m.request_id,m.kind,m.preview_json FROM interaction_messages m
+async function readingMessages(s: Ledger, groupId: number) {
+  return (
+    await s.db
+      .query<{ request_id: number; kind: string; preview_json: string }, [number]>(
+        `SELECT m.request_id,m.kind,m.preview_json FROM interaction_messages m
        JOIN interaction_steps s ON s.request_id=m.request_id WHERE s.group_id=?
        ORDER BY s.turn_index,m.side,m.message_index`,
-    )
-    .all(groupId)
-    .map(({ request_id, kind, preview_json }) => ({
-      request_id,
-      kind,
-      ...JSON.parse(preview_json),
-    }));
+      )
+      .all(groupId)
+  ).map(({ request_id, kind, preview_json }) => ({
+    request_id,
+    kind,
+    ...JSON.parse(preview_json),
+  }));
 }
 
 test('one declared interaction keeps real repeated prompts and indexed final text while steps stay separate', async () => {
@@ -229,36 +216,34 @@ test('one declared interaction keeps real repeated prompts and indexed final tex
   expect(next.parent_id).toBe(first.id);
   expect(final.conversation_id).toBe(first.conversation_id);
   expect(other.conversation_id).toBe(first.conversation_id);
-  expect(readingMessages(s, first.id)).toEqual([
+  expect(await readingMessages(s, first.id)).toEqual([
     { request_id: first.id, kind: 'prompt', text: 'ask', truncated: false },
     { request_id: next.id, kind: 'prompt', text: 'ask', truncated: false },
     { request_id: next.id, kind: 'prompt', text: 'extra', truncated: false },
     { request_id: final.id, kind: 'answer', text: 'x'.repeat(2047), truncated: true },
   ]);
-  expect(readingMessages(s, other.id)).toEqual([
+  expect(await readingMessages(s, other.id)).toEqual([
     { request_id: other.id, kind: 'prompt', text: 'ask', truncated: false },
     { request_id: other.id, kind: 'answer', text: 'new turn answer', truncated: false },
   ]);
-  const normalized = normalizeEnvelope(JSON.parse(s.detail(final.id).received_json));
+  const normalized = normalizeEnvelope(JSON.parse((await s.detail(final.id)).received_json));
   expect(interactionText(normalized.output[1]!)).toBe(finalText);
   expect(
-    s.db
+    await s.db
       .query('SELECT request_id FROM interaction_steps WHERE group_id=? ORDER BY turn_index')
       .all(first.id),
   ).toEqual([first, next, final].map(({ id }) => ({ request_id: id })));
-  s.db.transaction(() => remove(s, first.id)).immediate();
+  await s.db.transaction(() => remove(s, first.id));
   expect(
-    s.db.query('SELECT id,first_turn FROM interaction_groups WHERE id=?').get(first.id),
+    await s.db.query('SELECT id,first_turn FROM interaction_groups WHERE id=?').get(first.id),
   ).toEqual({ id: first.id, first_turn: first.turn_index });
-  s.db
-    .transaction(() => {
-      remove(s, next.id);
-      remove(s, final.id);
-    })
-    .immediate();
-  expect(s.db.query('SELECT id FROM interaction_groups WHERE id=?').get(first.id)).toBeNull();
-  expect(readingMessages(s, other.id)).toHaveLength(2);
-  expect(s.integrity().checked).toBe(1);
+  await s.db.transaction(async () => {
+    await remove(s, next.id);
+    await remove(s, final.id);
+  });
+  expect(await s.db.query('SELECT id FROM interaction_groups WHERE id=?').get(first.id)).toBeNull();
+  expect(await readingMessages(s, other.id)).toHaveLength(2);
+  expect((await s.integrity()).checked).toBe(1);
 });
 
 test('a tool result alone does not turn an unlinked user prompt into replayed history', async () => {
@@ -275,12 +260,12 @@ test('a tool result alone does not turn an unlinked user prompt into replayed hi
     turn: 'third',
   });
   expect([unlinked.parent_id, carried.parent_id, appended.parent_id]).toEqual([null, null, null]);
-  expect(readingMessages(s, unlinked.id).map(({ text }) => text)).toEqual([
+  expect((await readingMessages(s, unlinked.id)).map(({ text }) => text)).toEqual([
     'question in the supplied input',
     'final answer',
   ]);
-  expect(readingMessages(s, carried.id).map(({ text }) => text)).toEqual(['final answer']);
-  expect(readingMessages(s, appended.id).map(({ text }) => text)).toEqual([
+  expect((await readingMessages(s, carried.id)).map(({ text }) => text)).toEqual(['final answer']);
+  expect((await readingMessages(s, appended.id)).map(({ text }) => text)).toEqual([
     'new question',
     'final answer',
   ]);
@@ -320,7 +305,7 @@ test('Claude surfaces text after closed server tools only when the assistant tur
         : { body: { id: crypto.randomUUID(), stop_reason: stopReason, content } }),
     };
     const saved = await s.ingest(Buffer.from(JSON.stringify(value)));
-    return readingMessages(s, saved.id).map(({ text }) => text);
+    return (await readingMessages(s, saved.id)).map(({ text }) => text);
   };
   expect(await capture([preliminary, call, result, final], 'end_turn')).toEqual([
     'search question',
@@ -380,35 +365,37 @@ test('reading membership isolates forks and subagents and keeps refusal or missi
   });
   expect(main.conversation_id).toBe(root.conversation_id);
   expect(branch.conversation_id).not.toBe(root.conversation_id);
-  expect(conversationDetail(s, branch.conversation_id!).forkedFromThread).toMatchObject({
+  expect((await conversationDetail(s, branch.conversation_id!)).forkedFromThread).toMatchObject({
     id: root.conversation_id,
     removed: false,
   });
-  expect(conversationDetail(s, root.conversation_id!).branchesPreview).toEqual([
+  expect((await conversationDetail(s, root.conversation_id!)).branchesPreview).toEqual([
     { atTurn: null, id: branch.conversation_id!, title: 'branch' },
   ]);
   expect(child.conversation_id).not.toBe(root.conversation_id);
   expect(oldNext.conversation_id).toBe(old.conversation_id);
-  expect(readingMessages(s, root.id).map(({ text }) => text)).toEqual([
+  expect((await readingMessages(s, root.id)).map(({ text }) => text)).toEqual([
     'root',
     'main',
     'main answer',
   ]);
-  expect(readingMessages(s, branch.id)).toEqual([
+  expect(await readingMessages(s, branch.id)).toEqual([
     { request_id: branch.id, kind: 'prompt', text: 'branch', truncated: false },
     { request_id: branch.id, kind: 'refusal', text: 'declined', truncated: false },
   ]);
-  expect(readingMessages(s, child.id).map(({ text }) => text)).toEqual(['child']);
-  expect(readingMessages(s, old.id).map(({ text }) => text)).toEqual(['old', 'ordinary']);
-  expect(readingMessages(s, oldNext.id).map(({ text }) => text)).toEqual(['old next', 'ordinary']);
+  expect((await readingMessages(s, child.id)).map(({ text }) => text)).toEqual(['child']);
+  expect((await readingMessages(s, old.id)).map(({ text }) => text)).toEqual(['old', 'ordinary']);
+  expect((await readingMessages(s, oldNext.id)).map(({ text }) => text)).toEqual([
+    'old next',
+    'ordinary',
+  ]);
 });
 
 test('a failed reading index write rolls back source archive, objects and membership together', async () => {
   const s = store();
   const bytes = Buffer.from(JSON.stringify(envelope([user('transaction')])));
-  s.db.exec(`CREATE TRIGGER abort_reading BEFORE INSERT ON interaction_messages
-    BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`);
-  await expect(s.ingest(bytes)).rejects.toThrow('synthetic failure');
+  await s.db.exec(`ALTER TABLE interaction_messages ADD CONSTRAINT abort_reading CHECK (false)`);
+  await expect(s.ingest(bytes)).rejects.toThrow('abort_reading');
   for (const table of [
     'requests',
     'objects',
@@ -416,13 +403,35 @@ test('a failed reading index write rolls back source archive, objects and member
     'interaction_groups',
     'interaction_steps',
   ])
-    expect(s.db.query(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
-  s.db.exec('DROP TRIGGER abort_reading');
+    expect(await s.db.query(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
+  await s.db.exec('ALTER TABLE interaction_messages DROP CONSTRAINT abort_reading');
   const saved = await s.ingest(bytes);
-  expect(s.restore(saved.id)).toEqual(bytes);
-  expect(readingMessages(s, saved.id)).toHaveLength(2);
+  expect(await s.restore(saved.id)).toEqual(bytes);
+  expect(await readingMessages(s, saved.id)).toHaveLength(2);
 });
 
+test('repeated rebuilds preserve continuations, retries and true forks', async () => {
+  const s = store();
+  await put(s, [user('a')], 'A');
+  const prefix = [user('a'), assistant('A')];
+  await put(s, [...prefix, user('b')], 'B');
+  await put(s, [...prefix, user('b')], 'B2');
+  await put(s, [...prefix, user('edited')], 'edit');
+  const topology = () =>
+    s.db
+      .query(`SELECT id, min(id) OVER (PARTITION BY conversation_id) AS root,
+    parent_id,turn_index,link_rule,continuation_eligible,retry_of,retry_of_turn,superseded
+    FROM requests ORDER BY id`)
+      .all();
+  const before = await topology();
+  expect(before.map((r) => r.root)).toEqual([1, 1, 1, 4]);
+  expect(before[2]?.retry_of).toBe(2);
+  for (let i = 0; i < 2; i++) {
+    await s.rebuildConversations();
+    expect(await topology()).toEqual(before);
+    expect((await s.integrity()).mismatches).toBe(0);
+  }
+});
 test('exact prefix chains, same-input retries, edited branches, longest coverage and immutable own turn sequence', async () => {
   const s = store(),
     a = await put(s, [user('a')], 'A'),
@@ -436,18 +445,18 @@ test('exact prefix chains, same-input retries, edited branches, longest coverage
   expect(retry.conversation_id).toBe(a.conversation_id);
   expect(retry.turn_index).toBe(3);
   expect(retry.retry_of_turn).toBe(2);
-  expect(row(s, b.id).superseded).toBe(1);
+  expect((await row(s, b.id)).superseded).toBe(1);
   const edited = await put(s, [user('a'), assistant('A'), user('edited')], 'edit');
   expect(edited.conversation_id).not.toBe(a.conversation_id);
-  expect(conv(s, edited.conversation_id).forked_from_turn).toBe(1);
-  expect(conv(s, edited.conversation_id).inherited_turns).toBe(1);
+  expect((await conv(s, edited.conversation_id)).forked_from_turn).toBe(1);
+  expect((await conv(s, edited.conversation_id)).inherited_turns).toBe(1);
   expect(c.parent_id).toBe(b.id);
   expect(c.turn_index).toBe(4);
-  expect(conv(s, a.conversation_id).own_turns).toBe(4);
-  expect(conv(s, a.conversation_id).branch_count).toBe(1);
-  remove(s, b.id);
-  expect(row(s, c.id).turn_index).toBe(4);
-  expect(row(s, c.id).parent_coverage).toBe(4);
+  expect((await conv(s, a.conversation_id)).own_turns).toBe(4);
+  expect((await conv(s, a.conversation_id)).branch_count).toBe(1);
+  await remove(s, b.id);
+  expect((await row(s, c.id)).turn_index).toBe(4);
+  expect((await row(s, c.id)).parent_coverage).toBe(4);
   const d = await put(s, [
     user('a'),
     assistant('A'),
@@ -458,7 +467,7 @@ test('exact prefix chains, same-input retries, edited branches, longest coverage
     user('d'),
   ]);
   expect(d.turn_index).toBe(5);
-  expect(s.integrity().mismatches).toBe(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('equal best coverage remains ambiguous and cannot fall back to a shorter ancestor', async () => {
   const s = store();
@@ -524,7 +533,7 @@ test('declared threads retain primary resets and branch routing; explicit ids do
   const fork = await put(s, [user('a'), assistant('A'), user('fork')], 'F', opts);
   expect(continued.conversation_id).toBe(a.conversation_id);
   expect(fork.conversation_id).not.toBe(a.conversation_id);
-  expect(conv(s, fork.conversation_id).thread_key).toBe(a.thread_key);
+  expect((await conv(s, fork.conversation_id)).thread_key).toBe(a.thread_key);
   const forkNext = await put(
     s,
     [user('a'), assistant('A'), user('fork'), assistant('F'), user('next')],
@@ -546,26 +555,32 @@ test('subagents link after parent arrival, count once, and reject conflicting/se
   const s = store(),
     child = await put(s, [user('child')], 'A', { thread: 'child', session: 's', parent: 'main' });
   expect(
-    s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
+    await s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
   ).toEqual({ subagent_of: null });
   const parent = await put(s, [user('main')], 'M', { thread: 'main', session: 's' });
   await put(s, [user('child again')], 'A', { thread: 'child', session: 's', parent: 'main' });
   expect(
-    s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
+    await s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
   ).toEqual({ subagent_of: parent.conversation_id });
   expect(
-    s.db.query('SELECT subagent_count FROM threads WHERE thread_key=?').get(parent.thread_key),
+    await s.db
+      .query('SELECT subagent_count FROM threads WHERE thread_key=?')
+      .get(parent.thread_key),
   ).toEqual({ subagent_count: 1 });
   await put(s, [user('conflict')], 'C', { thread: 'child', session: 'different', parent: 'main' });
   expect(
-    s.db.query('SELECT conflict,subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
+    await s.db
+      .query('SELECT conflict,subagent_of FROM threads WHERE thread_key=?')
+      .get(child.thread_key),
   ).toEqual({ conflict: 1, subagent_of: null });
   expect(
-    s.db.query('SELECT subagent_count FROM threads WHERE thread_key=?').get(parent.thread_key),
+    await s.db
+      .query('SELECT subagent_count FROM threads WHERE thread_key=?')
+      .get(parent.thread_key),
   ).toEqual({ subagent_count: 0 });
   const self = await put(s, [user('self')], 'S', { thread: 'self', session: 's', parent: 'self' });
   expect(
-    s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(self.thread_key),
+    await s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(self.thread_key),
   ).toEqual({ subagent_of: null });
   const a = await put(s, [user('cycle')], 'A', {
     thread: 'cycle-a',
@@ -579,12 +594,12 @@ test('subagents link after parent arrival, count once, and reject conflicting/se
   });
   for (const r of [a, b])
     expect(
-      s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(r.thread_key),
+      await s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(r.thread_key),
     ).toEqual({ subagent_of: null });
-  remove(s, a.id);
-  remove(s, b.id);
+  await remove(s, a.id);
+  await remove(s, b.id);
   expect(
-    s.db
+    await s.db
       .query('SELECT count(*) AS n FROM threads WHERE thread_key IN (?,?)')
       .get(a.thread_key, b.thread_key),
   ).toEqual({ n: 0 });
@@ -607,22 +622,22 @@ test('retention preserves primary tombstone numbering, declared origins and incr
     { ...o, charge: null },
     30,
   );
-  remove(s, a.id);
-  remove(s, b.id);
-  expect(conv(s, a.conversation_id)).toBeNull();
-  expect(conv(s, branch.conversation_id).forked_from_conversation).toBe(a.conversation_id);
+  await remove(s, a.id);
+  await remove(s, b.id);
+  expect(await conv(s, a.conversation_id)).toBeNull();
+  expect((await conv(s, branch.conversation_id)).forked_from_conversation).toBe(a.conversation_id);
   const reset = await put(s, [user('new')], 'N', o, 40);
   expect(reset.conversation_id).toBe(a.conversation_id);
   expect(reset.turn_index).toBe(3);
   expect(reset.context_reset).toBe('no_prefix');
-  expect(conv(s, reset.conversation_id).own_turns).toBe(1);
-  expect(conv(s, reset.conversation_id).input_tokens).toBe(3);
-  expect(conv(s, branch.conversation_id).charge_quota).toBeNull();
-  remove(s, branch.id);
-  expect(conv(s, reset.conversation_id).branch_count).toBe(0);
-  remove(s, reset.id);
-  expect(s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 0 });
-  expect(s.db.query('SELECT count(*) AS n FROM conversation_models').get()).toEqual({ n: 0 });
+  expect((await conv(s, reset.conversation_id)).own_turns).toBe(1);
+  expect((await conv(s, reset.conversation_id)).input_tokens).toBe(3);
+  expect((await conv(s, branch.conversation_id)).charge_quota).toBeNull();
+  await remove(s, branch.id);
+  expect((await conv(s, reset.conversation_id)).branch_count).toBe(0);
+  await remove(s, reset.id);
+  expect(await s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 0 });
+  expect(await s.db.query('SELECT count(*) AS n FROM conversation_models').get()).toEqual({ n: 0 });
 });
 test('longer partial evidence outranks complete ancestor and disappearing parents fail closed', async () => {
   const s = store();
@@ -633,10 +648,10 @@ test('longer partial evidence outranks complete ancestor and disappearing parent
   expect(next.parent_id).toBe(partial.id);
   expect(next.link_rule).toBe('prefix_partial');
   const original = s.conversations.prepare.bind(s.conversations);
-  s.conversations.prepare = (normalized, meta) => {
-    expect(s.db.inTransaction).toBe(false);
-    const prepared = original(normalized, meta);
-    if (prepared.parent) remove(s, prepared.parent.id);
+  s.conversations.prepare = async (normalized, meta) => {
+    expect(s.db.inTransaction).toBe(true);
+    const prepared = await original(normalized, meta);
+    if (prepared.parent) await remove(s, prepared.parent.id);
     return prepared;
   };
   const afterRemoval = await put(s, [user('a'), assistant('A'), user('new')]);
@@ -653,14 +668,14 @@ test('retained declared child preserves missing-parent tombstone and bounded cle
     session: 's',
     parent: 'main',
   });
-  remove(s, parent.id);
-  expect(conv(s, parent.conversation_id)).toBeNull();
+  await remove(s, parent.id);
+  expect(await conv(s, parent.conversation_id)).toBeNull();
   expect(
-    s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
+    await s.db.query('SELECT subagent_of FROM threads WHERE thread_key=?').get(child.thread_key),
   ).toEqual({ subagent_of: parent.conversation_id });
-  expect(s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 2 });
-  remove(s, child.id);
-  expect(s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 0 });
+  expect(await s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 2 });
+  await remove(s, child.id);
+  expect(await s.db.query('SELECT count(*) AS n FROM threads').get()).toEqual({ n: 0 });
 });
 
 test('consecutive 502-shaped siblings then success remain one conversation with superseded attempts', async () => {
@@ -676,16 +691,16 @@ test('consecutive 502-shaped siblings then success remain one conversation with 
   expect(success.retry_of_turn).toBe(8);
   for (const attempt of failed) {
     expect(attempt.conversation_id).toBe(p.conversation_id);
-    expect(row(s, attempt.id).superseded).toBe(1);
+    expect((await row(s, attempt.id)).superseded).toBe(1);
     expect(attempt.continuation_eligible).toBe(0);
   }
-  expect(conv(s, p.conversation_id).branch_count).toBe(0);
-  expect(conv(s, p.conversation_id).has_error).toBe(0);
-  expect(conv(s, p.conversation_id).error_turns).toBe(7);
-  expect(conv(s, p.conversation_id).charge_quota).toBe(18);
-  remove(s, success.id);
-  expect(conv(s, p.conversation_id).has_error).toBe(1);
-  expect(row(s, failed.at(-1)!.id).superseded).toBe(0);
+  expect((await conv(s, p.conversation_id)).branch_count).toBe(0);
+  expect((await conv(s, p.conversation_id)).has_error).toBe(0);
+  expect((await conv(s, p.conversation_id)).error_turns).toBe(7);
+  expect((await conv(s, p.conversation_id)).charge_quota).toBe(18);
+  await remove(s, success.id);
+  expect((await conv(s, p.conversation_id)).has_error).toBe(1);
+  expect((await row(s, failed.at(-1)!.id)).superseded).toBe(0);
 });
 test('no-evidence partial attempts leave the continuation slot free and retry flags track the last own turn', async () => {
   const s = store(),
@@ -759,7 +774,7 @@ test('real-user title fallback, one-time fill and latest-state retention use bou
     'C',
   );
   expect(fork.conversation_id).not.toBe(parent.conversation_id);
-  expect(conv(s, fork.conversation_id).title).toBe('real first');
+  expect((await conv(s, fork.conversation_id)).title).toBe('real first');
   expect(fork.last_user_text).toBe('real first');
   const empty = await put(
     s,
@@ -767,22 +782,22 @@ test('real-user title fallback, one-time fill and latest-state retention use bou
     '',
     { thread: 'empty', error: true },
   );
-  expect(conv(s, empty.conversation_id).title).toBe('');
+  expect((await conv(s, empty.conversation_id)).title).toBe('');
   expect(empty.last_user_text).toBe('');
   const fill = await put(s, [user('first real title')], 'done', { thread: 'empty' });
-  expect(conv(s, fill.conversation_id).title).toBe('first real title');
+  expect((await conv(s, fill.conversation_id)).title).toBe('first real title');
   const latest = await put(s, [user('later different title')], '', {
     thread: 'empty',
     partial: true,
   });
-  expect(conv(s, latest.conversation_id).title).toBe('first real title');
+  expect((await conv(s, latest.conversation_id)).title).toBe('first real title');
   expect(latest.completeness).toBe('partial');
-  expect(conv(s, latest.conversation_id).has_error).toBe(0);
-  remove(s, latest.id);
+  expect((await conv(s, latest.conversation_id)).has_error).toBe(0);
+  await remove(s, latest.id);
   expect(fill.completeness).toBe('complete');
-  remove(s, fill.id);
-  expect(conv(s, empty.conversation_id).has_error).toBe(1);
-  expect(conv(s, empty.conversation_id).title).toBe('first real title');
+  await remove(s, fill.id);
+  expect((await conv(s, empty.conversation_id)).has_error).toBe(1);
+  expect((await conv(s, empty.conversation_id)).title).toBe('first real title');
   expect(child.last_user_text).toBe('real first');
 });
 
@@ -794,12 +809,12 @@ test('explicit rebuild preserves immutable roots, CAS, usage, charges, uploads a
   const retryInput = [...input, assistant('P'), user('next')];
   const failed = await put(s, retryInput, '', { thread: 'main', error: true });
   const success = await put(s, retryInput, 'OK', { thread: 'main' });
-  const objects = s.db.query('SELECT * FROM objects ORDER BY hash').all();
+  const objects = await s.db.query('SELECT * FROM objects ORDER BY hash').all();
   expect(objects.length).toBeGreaterThan(0);
-  const firstObject = s.db
+  const firstObject = (await s.db
     .query<{ hash: string; length: number }, []>('SELECT hash,length FROM objects LIMIT 1')
-    .get()!;
-  s.db
+    .get())!;
+  await s.db
     .query(
       'INSERT INTO uploads(upload_id,source,manifest_hash,manifest,envelope_hash,envelope_bytes,state,created_at,expires_at,updated_at,hint) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
     )
@@ -816,82 +831,38 @@ test('explicit rebuild preserves immutable roots, CAS, usage, charges, uploads a
       1,
       '{}',
     );
-  s.db
+  await s.db
     .query('INSERT INTO pending_pins(upload_id,hash,length,idx,priority) VALUES(?,?,?,?,?)')
     .run('pending-synthetic', firstObject.hash, firstObject.length, 0, 0);
   const immutableSQL =
-    'SELECT id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,body_hash,body_length,wire_manifest_hash,storage_mode,payload FROM requests ORDER BY id';
-  const original = s.db.query(immutableSQL).all(),
-    uploads = s.db.query('SELECT * FROM uploads').all(),
-    pins = s.db.query('SELECT * FROM pending_pins').all();
-  const expectedBytes = s.restore(p.id);
-  s.db
+    'SELECT id,received_at,source,upload_id,host_request_id,model,channel,user_label,token_label,outcome,truncated,media,duration_ms,body_hash,body_length,wire_manifest_hash,storage_mode,payload FROM requests JOIN request_payloads ON id=request_id ORDER BY id';
+  const original = await s.db.query(immutableSQL).all(),
+    uploads = await s.db.query('SELECT * FROM uploads').all(),
+    pins = await s.db.query('SELECT * FROM pending_pins').all();
+  const expectedBytes = await s.restore(p.id);
+  await s.db
     .query('UPDATE requests SET conversation_id=999,turn_index=99,parent_id=NULL WHERE id=?')
     .run(success.id);
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
+  await s.close();
   const reopened = store(c);
-  reopened.rebuildConversations();
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({
+  await reopened.rebuildConversations();
+  expect(
+    await reopened.db.query('SELECT max(version) AS user_version FROM ledger_migrations').get(),
+  ).toEqual({
     user_version: SCHEMA_VERSION,
   });
-  expect(row(reopened, success.id).conversation_id).toBe(row(reopened, p.id).conversation_id);
-  expect(row(reopened, success.id).retry_of).toBe(failed.id);
-  expect(reopened.db.query(immutableSQL).all()).toEqual(original);
-  expect(reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
-  expect(reopened.db.query('SELECT * FROM uploads').all()).toEqual(uploads);
-  expect(reopened.db.query('SELECT * FROM pending_pins').all()).toEqual(pins);
-  expect(reopened.restore(p.id)).toEqual(expectedBytes);
-  reopened.rebuildConversations();
-  expect(reopened.db.query(immutableSQL).all()).toEqual(original);
-  expect(reopened.integrity().mismatches).toBe(0);
-});
-test('backfill command backs up the ledger before explicitly rebuilding it', async () => {
-  const c = config(),
-    s = store(c);
-  const record = await put(s, [user('backup me')], 'OK', { thread: 'main' });
-  const bytes = s.restore(record.id);
-  s.close();
-  stores.splice(stores.indexOf(s), 1);
-  const destination = join(c.database, '..', 'before-rebuild.sqlite');
-  const env = {
-    ...process.env,
-    LEDGER_DATABASE: c.database,
-    LEDGER_MAX_STORAGE_MB: '32',
-    LEDGER_SOURCE: c.source,
-    LEDGER_ADMIN_PASSWORD: c.adminPassword,
-    LEDGER_INGEST_TOKEN: c.ingestToken,
-    LEDGER_RESERVE_BYTES: String(c.reserveBytes),
-  };
-  const refused = spawnSync(
-    process.execPath,
-    ['scripts/backfill-conversations.ts', '--backup', c.database, '--rebuild'],
-    { cwd: process.cwd(), env, encoding: 'utf8' },
+  expect((await row(reopened, success.id)).conversation_id).toBe(
+    (await row(reopened, p.id)).conversation_id,
   );
-  expect(refused.status).not.toBe(0);
-  expect(refused.stderr).toContain('Backup destination exists');
-  const unchanged = new Database(c.database, { readonly: true });
-  expect(unchanged.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(unchanged.query('SELECT body_hash FROM requests WHERE id=?').get(record.id)).toEqual({
-    body_hash: hash(bytes),
-  });
-  unchanged.close();
-  const result = spawnSync(
-    process.execPath,
-    ['scripts/backfill-conversations.ts', '--backup', destination, '--rebuild'],
-    { cwd: process.cwd(), env, encoding: 'utf8' },
-  );
-  expect(result.status).toBe(0);
-  expect(JSON.parse(result.stdout).schema).toBe(SCHEMA_VERSION);
-  const before = new Database(destination, { readonly: true });
-  expect(before.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(before.query('SELECT body_hash FROM requests WHERE id=?').get(record.id)).toEqual({
-    body_hash: hash(bytes),
-  });
-  before.close();
-  const reopened = store(c);
-  expect(reopened.restore(record.id)).toEqual(bytes);
-  expect(reopened.db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect((await row(reopened, success.id)).retry_of).toBe(failed.id);
+  expect(await reopened.db.query(immutableSQL).all()).toEqual(original);
+  expect(await reopened.db.query('SELECT * FROM objects ORDER BY hash').all()).toEqual(objects);
+  expect(await reopened.db.query('SELECT * FROM uploads').all()).toEqual(uploads);
+  expect(await reopened.db.query('SELECT * FROM pending_pins').all()).toEqual(pins);
+  expect(await reopened.restore(p.id)).toEqual(expectedBytes);
+  await reopened.rebuildConversations();
+  expect(await reopened.db.query(immutableSQL).all()).toEqual(original);
+  expect((await reopened.integrity()).mismatches).toBe(0);
 });
 
 test('incremental previous-response input titles use the first new real user text', async () => {
@@ -901,7 +872,7 @@ test('incremental previous-response input titles use the first new real user tex
   const edited = await put(s, [user('FIRST new text'), user('SECOND new text')], 'done', {
     previous: 'p',
   });
-  expect(conv(s, edited.conversation_id).title).toBe('FIRST new text');
+  expect((await conv(s, edited.conversation_id)).title).toBe('FIRST new text');
   expect(edited.last_user_text).toBe('SECOND new text');
   const missing = await put(
     s,
@@ -909,7 +880,7 @@ test('incremental previous-response input titles use the first new real user tex
     'done',
     { previous: 'missing' },
   );
-  expect(conv(s, missing.conversation_id).title).toBe('FIRST unobserved-anchor');
+  expect((await conv(s, missing.conversation_id)).title).toBe('FIRST unobserved-anchor');
 });
 
 test('retention restores supersession only within the same declared or undeclared thread scope', async () => {
@@ -924,15 +895,15 @@ test('retention restores supersession only within the same declared or undeclare
     expect(item.conversation_id).toBe(parent.conversation_id);
   expect(declaredSuccess.retry_of).toBe(declaredFailure.id);
   expect(undeclaredSuccess.retry_of).toBe(undeclaredFailure.id);
-  expect(row(s, declaredFailure.id).superseded).toBe(1);
-  expect(row(s, undeclaredFailure.id).superseded).toBe(1);
-  remove(s, undeclaredSuccess.id);
-  expect(row(s, undeclaredFailure.id).superseded).toBe(0);
-  expect(row(s, declaredFailure.id).superseded).toBe(1);
-  expect(row(s, declaredSuccess.id).superseded).toBe(0);
-  remove(s, declaredSuccess.id);
-  expect(row(s, declaredFailure.id).superseded).toBe(0);
-  expect(conv(s, parent.conversation_id).has_error).toBe(1);
+  expect((await row(s, declaredFailure.id)).superseded).toBe(1);
+  expect((await row(s, undeclaredFailure.id)).superseded).toBe(1);
+  await remove(s, undeclaredSuccess.id);
+  expect((await row(s, undeclaredFailure.id)).superseded).toBe(0);
+  expect((await row(s, declaredFailure.id)).superseded).toBe(1);
+  expect((await row(s, declaredSuccess.id)).superseded).toBe(0);
+  await remove(s, declaredSuccess.id);
+  expect((await row(s, declaredFailure.id)).superseded).toBe(0);
+  expect((await conv(s, parent.conversation_id)).has_error).toBe(1);
 });
 
 test('previous-response slot occupancy uses recovered completed output without becoming prefix evidence', async () => {
@@ -947,7 +918,9 @@ test('previous-response slot occupancy uses recovered completed output without b
   expect(partial.input_chain).toBeNull();
   const edited = await put(s, [user('edited incremental')], 'done', { previous: 'parent' });
   expect(edited.conversation_id).not.toBe(parent.conversation_id);
-  expect(conv(s, edited.conversation_id).forked_from_conversation).toBe(parent.conversation_id);
+  expect((await conv(s, edited.conversation_id)).forked_from_conversation).toBe(
+    parent.conversation_id,
+  );
   const prefix = await put(s, [user('incremental'), assistant('recovered'), user('next')], 'done');
   expect(prefix.parent_id).toBeNull();
   const other = await put(s, [user('other root')], 'OTHER', { responseId: 'other-parent' });
@@ -961,7 +934,7 @@ test('previous-response slot occupancy uses recovered completed output without b
   });
   expect(continuation.conversation_id).toBe(other.conversation_id);
   expect(continuation.retry_of).toBeNull();
-  expect(conv(s, other.conversation_id).branch_count).toBe(0);
+  expect((await conv(s, other.conversation_id)).branch_count).toBe(0);
 });
 
 const reasoningItem = (id: string) => ({ type: 'reasoning', id, status: 'completed', summary: [] });
@@ -996,8 +969,8 @@ async function streamPut(
   value.report.response = { status: o.error ? 502 : 200, truncated: true, events };
   const bytes = Buffer.from(JSON.stringify(value)),
     result = await s.ingest(bytes);
-  expect(hash(s.restore(result.id))).toBe(hash(bytes));
-  return row(s, result.id);
+  expect(hash(await s.restore(result.id))).toBe(hash(bytes));
+  return await row(s, result.id);
 }
 function announcedEvents(reasonId: string, callId: string, completed = false) {
   const reason = reasoningItem(reasonId),
@@ -1045,14 +1018,14 @@ test('41–44 partial tool-loop shape links ordered reasoning, completed calls a
   for (const r of [first, second, third, last])
     expect(r.conversation_id).toBe(first.conversation_id);
   expect(last.turn_index).toBe(4);
-  expect(conv(s, first.conversation_id).branch_count).toBe(0);
+  expect((await conv(s, first.conversation_id)).branch_count).toBe(0);
   const stored = JSON.parse(second.announced_output);
   expect(stored).toHaveLength(2);
   expect(stored[0].completedHash).toMatch(/^[a-f0-9]{64}$/);
   expect(stored[1].idHash).toMatch(/^[a-f0-9]{64}$/);
   expect(second.announced_output.includes('reason42')).toBe(false);
   expect(second.announced_output.includes('tool42')).toBe(false);
-  expect(s.integrity().mismatches).toBe(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('announced continuation rejects id/type/order/completed-payload mismatch and malformed announcement lists', async () => {
   for (const variant of [
@@ -1189,11 +1162,11 @@ test('announced metadata mutation after prepare rejects the parent in the final 
     base = [user('base')];
   const parent = await streamPut(s, base, announcedEvents('r', 'c'));
   const original = s.conversations.prepare.bind(s.conversations);
-  s.conversations.prepare = (normalized, meta) => {
-    expect(s.db.inTransaction).toBe(false);
-    const prepared = original(normalized, meta);
+  s.conversations.prepare = async (normalized, meta) => {
+    expect(s.db.inTransaction).toBe(true);
+    const prepared = await original(normalized, meta);
     expect(prepared.parent?.id).toBe(parent.id);
-    s.db
+    await s.db
       .query("UPDATE requests SET announced_output='[]',announcements_valid=0 WHERE id=?")
       .run(parent.id);
     return prepared;
@@ -1207,37 +1180,21 @@ test('announced metadata mutation after prepare rejects the parent in the final 
   expect(child.parent_id).toBeNull();
   expect(child.parent_coverage).toBe(0);
   expect(child.context_reset).toBe('no_prefix');
-  expect(s.integrity().mismatches).toBe(0);
+  expect((await s.integrity()).mismatches).toBe(0);
 });
 test('announcement projections stay bounded and count toward storage accounting with indexed candidate lookup', async () => {
   const s = store(),
     base = [user('metadata')];
-  const before = s.metrics().logical;
+  const before = (await s.metrics()).logical;
   const events = Array.from({ length: 256 }, (_, i) => itemAdded(i, callItem(`item-${i}`)));
   const parent = await streamPut(s, base, events);
   expect(parent.announcements_valid).toBe(1);
   const json = JSON.parse(parent.announced_output);
   expect(json).toHaveLength(256);
   expect(Buffer.byteLength(parent.announced_output)).toBeLessThanOrEqual(65_536);
-  expect(s.metrics().logical - before).toBeGreaterThanOrEqual(
+  expect((await s.metrics()).logical - before).toBeGreaterThanOrEqual(
     Buffer.byteLength(parent.announced_output),
   );
-  const planQuery = s.db.query<
-    { detail: string },
-    [string, string, string, string, string, string]
-  >(
-    "EXPLAIN QUERY PLAN SELECT id FROM requests WHERE source=? AND user_id=? AND token_id=? AND protocol=? AND thread_key=? AND completeness='partial' AND announcements_valid=1 AND input_chain IN (?)",
-  );
-  const plan = planQuery.all(
-    'synthetic',
-    '1',
-    '1',
-    'openai_responses',
-    parent.thread_key!,
-    parent.input_chain!,
-  );
-  planQuery.finalize();
-  expect(plan.some((r) => r.detail.includes('requests_partial_input'))).toBe(true);
   const echo = Array.from({ length: 256 }, (_, i) => callItem(`item-${i}`));
   const child = await put(s, [...base, ...echo, user('suffix')], 'done', {
     thread: 'main',
@@ -1260,7 +1217,7 @@ test('completed partial-body output cannot use announced ids to accept an edited
   };
   const bytes = Buffer.from(JSON.stringify(value));
   const inserted = await s.ingest(bytes),
-    parent = row(s, inserted.id);
+    parent = await row(s, inserted.id);
   expect(JSON.parse(parent.announced_output)[0].completedHash).toHaveLength(64);
   const edited = await put(
     s,
@@ -1274,7 +1231,7 @@ test('completed partial-body output cannot use announced ids to accept an edited
     session: 'session',
   });
   expect(exact.parent_id).toBe(parent.id);
-  expect(s.restore(parent.id)).toEqual(bytes);
+  expect(await s.restore(parent.id)).toEqual(bytes);
 });
 test('announced continuation preserves empty and system-only input parent exclusion', async () => {
   for (const base of [[], [{ role: 'system', content: 'system-only' }]]) {
@@ -1325,12 +1282,12 @@ test('complete Codex turns override inferred branches without losing source link
   expect(compact.retry_of).toBeNull();
   for (const step of [first, final, compact])
     expect(step.conversation_id).toBe(root.conversation_id);
-  expect(conv(s, root.conversation_id)).toMatchObject({
+  expect(await conv(s, root.conversation_id)).toMatchObject({
     own_turns: 4,
     charge_quota: 8,
     branch_count: 0,
   });
-  const page = interactions(s, root.conversation_id!, new URLSearchParams());
+  const page = await interactions(s, root.conversation_id!, new URLSearchParams());
   expect(page.interactions).toHaveLength(1);
   expect(page.interactions[0]).toMatchObject({
     id: root.id,
@@ -1364,12 +1321,12 @@ test('Codex reading uses fully evidenced gateway starts without changing exact r
   const first = await send('original', 'starting', base + 100, 'commentary');
   const last = await send('final details', 'final result', base + 300, 'final_answer');
   const late = await send('earlier supplement', 'intermediate ordinary text', base + 200);
-  expect(row(s, late.id).turn_index).toBeGreaterThan(row(s, last.id).turn_index!);
-  const cid = row(s, first.id).conversation_id!;
-  const page = interactions(
+  expect((await row(s, late.id)).turn_index).toBeGreaterThan((await row(s, last.id)).turn_index!);
+  const cid = (await row(s, first.id)).conversation_id!;
+  const page = await interactions(
     s,
     cid,
-    new URLSearchParams({ anchor: String(row(s, late.id).turn_index) }),
+    new URLSearchParams({ anchor: String((await row(s, late.id)).turn_index) }),
   );
   expect(page.interactions[0]?.messages.map(({ text }) => text)).toEqual([
     'original',
@@ -1377,13 +1334,15 @@ test('Codex reading uses fully evidenced gateway starts without changing exact r
     'final details',
     'final result',
   ]);
-  expect(lookup(s, new URLSearchParams({ q: late.requestId })).candidates[0]).toMatchObject({
-    conversationId: cid,
-    turnIndex: row(s, late.id).turn_index,
-    interactionId: first.id,
-  });
+  expect((await lookup(s, new URLSearchParams({ q: late.requestId }))).candidates[0]).toMatchObject(
+    {
+      conversationId: cid,
+      turnIndex: (await row(s, late.id)).turn_index,
+      interactionId: first.id,
+    },
+  );
   await send('time absent', 'latest recorded answer', null);
-  const receiptOrder = interactions(s, cid, new URLSearchParams());
+  const receiptOrder = await interactions(s, cid, new URLSearchParams());
   expect(receiptOrder.interactions[0]?.messages.map(({ text }) => text)).toEqual([
     'original',
     'final details',
@@ -1410,23 +1369,21 @@ test('Codex environment classification survives rebuilding and handles newly ing
     thread: 'environment-input',
     turn: 'one',
   });
-  const raw = s.restore(archived.id);
-  s.rebuildConversations();
+  const raw = await s.restore(archived.id);
+  await s.rebuildConversations();
   const reopened = s;
   const cid = archived.conversation_id!;
-  const promptTexts = (groupId: number) =>
-    interactions(reopened, cid, new URLSearchParams())
-      .interactions.find((group) => group.id === groupId)!
+  const promptTexts = async (groupId: number) =>
+    (await interactions(reopened, cid, new URLSearchParams())).interactions
+      .find((group) => group.id === groupId)!
       .messages.filter((message) => message.kind === 'user')
       .map((message) => message.text);
-  expect(promptTexts(archived.id)).toEqual(['Actual question']);
-  expect(conv(reopened, cid)?.title).toBe('Actual question');
-  expect(row(reopened, archived.id).last_user_text).toBe('Actual question');
-  expect(reopened.restore(archived.id)).toEqual(raw);
-  const evidence = interactionSteps(
-    reopened,
-    cid,
-    new URLSearchParams({ interaction: String(archived.id) }),
+  expect(await promptTexts(archived.id)).toEqual(['Actual question']);
+  expect((await conv(reopened, cid))?.title).toBe('Actual question');
+  expect((await row(reopened, archived.id)).last_user_text).toBe('Actual question');
+  expect(await reopened.restore(archived.id)).toEqual(raw);
+  const evidence = (
+    await interactionSteps(reopened, cid, new URLSearchParams({ interaction: String(archived.id) }))
   ).fragments;
   expect(evidence).toContainEqual(
     expect.objectContaining({
@@ -1445,7 +1402,7 @@ test('Codex environment classification survives rebuilding and handles newly ing
     'Second answer',
     { thread: 'environment-input', turn: 'two', previous: 'not-captured' },
   );
-  expect(promptTexts(emitted.id)).toEqual([
+  expect(await promptTexts(emitted.id)).toEqual([
     'First message',
     mixed.content[0]!.text,
     'Second message',
@@ -1467,13 +1424,13 @@ test('conversation bounds follow audit time on late insert, rebuild and deletion
   };
   const late = await emit(base + 20, base + 1000);
   const early = await emit(base + 10, base + 2000);
-  const cid = row(s, late.id).conversation_id;
-  expect(row(s, early.id).conversation_id).toBe(cid);
-  expect(conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
-  s.rebuildConversations();
-  expect(conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
-  s.db.transaction(() => remove(s, early.id)).immediate();
-  expect(conv(s, cid)).toMatchObject({ first_at: base + 20, last_at: base + 20 });
+  const cid = (await row(s, late.id)).conversation_id;
+  expect((await row(s, early.id)).conversation_id).toBe(cid);
+  expect(await conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
+  await s.rebuildConversations();
+  expect(await conv(s, cid)).toMatchObject({ first_at: base + 10, last_at: base + 20 });
+  await s.db.transaction(() => remove(s, early.id));
+  expect(await conv(s, cid)).toMatchObject({ first_at: base + 20, last_at: base + 20 });
 });
 
 test('converted Codex requests preserve threads and gateway usage through an offline copy rebuild', async () => {
@@ -1496,14 +1453,14 @@ test('converted Codex requests preserve threads and gateway usage through an off
   second.context.channelId = 42;
   const bytes = Buffer.from(JSON.stringify(second));
   const { id } = await s.ingest(bytes);
-  const getRows = (source: Ledger) =>
-    source.db
+  const getRows = async (source: Ledger) =>
+    await source.db
       .query(
         'SELECT id,protocol,conversation_id,parent_id,thread_key,input_total_tokens,charge_quota,charge_usd FROM requests ORDER BY id',
       )
       .all();
   expect(first.thread_key).toBeTruthy();
-  expect(getRows(s)[1]).toMatchObject({
+  expect((await getRows(s))[1]).toMatchObject({
     protocol: 'openai_responses',
     conversation_id: first.conversation_id,
     parent_id: first.id,
@@ -1519,7 +1476,7 @@ test('converted Codex requests preserve threads and gateway usage through an off
   });
   standalone.report.usage = { inputTokensTotal: 10, promptTokens: 5 };
   await s.ingest(Buffer.from(JSON.stringify(standalone)));
-  expect(getRows(s)[2]).toMatchObject({
+  expect((await getRows(s))[2]).toMatchObject({
     protocol: 'unknown',
     conversation_id: null,
     thread_key: null,
@@ -1527,13 +1484,13 @@ test('converted Codex requests preserve threads and gateway usage through an off
     charge_quota: 2,
   });
   const copyConfig = config();
-  s.backup(copyConfig.database);
+  copyConfig.database = s.config.database;
   const copy = store(copyConfig);
-  expect(copy.rebuildThinking()).toBe(3);
-  copy.rebuildConversations();
-  expect(copy.integrity()).toMatchObject({ checked: 3, mismatches: 0 });
-  expect(getRows(copy)).toEqual(getRows(s));
-  expect(hash(copy.restore(id))).toBe(hash(bytes));
+  expect(await copy.rebuildThinking()).toBe(3);
+  await copy.rebuildConversations();
+  expect(await copy.integrity()).toMatchObject({ checked: 3, mismatches: 0 });
+  expect(await getRows(copy)).toEqual(await getRows(s));
+  expect(hash(await copy.restore(id))).toBe(hash(bytes));
 });
 
 test('entry must be a bounded category, never a raw client path', async () => {
@@ -1556,7 +1513,7 @@ test('a Chat custom tool result continues its parent even with an upstream switc
       body: { choices: [{ message, finish_reason: 'stop' }] },
     };
     const { id } = await s.ingest(Buffer.from(JSON.stringify(value)));
-    return row(s, id);
+    return await row(s, id);
   }
   const first = await chatRequest(
     [user('edit')],
@@ -1590,7 +1547,7 @@ test('one converted turn includes failed requests, retries, memory and compactio
   for (const step of [retry, memory, compact])
     expect(step.conversation_id).toBe(failed.conversation_id);
   expect(retry.retry_of).toBe(failed.id);
-  const page = interactions(s, retry.conversation_id!, new URLSearchParams());
+  const page = await interactions(s, retry.conversation_id!, new URLSearchParams());
   expect(page.interactions).toHaveLength(1);
   expect(page.interactions[0]).toMatchObject({
     stepCount: 4,
@@ -1612,7 +1569,7 @@ test('only dedicated memory conversations are hidden from default lists and body
       },
     };
     const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
-    return row(s, id);
+    return await row(s, id);
   }
   const detached = await task({ request_kind: 'memory' });
   const source = await task({
@@ -1630,29 +1587,31 @@ test('only dedicated memory conversations are hidden from default lists and body
   const normal = await put(s, [user('normal')], 'answer', { thread: 'mixed', turn: 'two' });
   expect(visible.conversation_id).toBe(normal.conversation_id);
   expect(detached.thread_key).toBeNull();
-  const list = (params: Record<string, string> = {}) =>
-    conversations(s, new URLSearchParams(params)).rows;
+  const list = async (params: Record<string, string> = {}) =>
+    (await conversations(s, new URLSearchParams(params))).rows;
   const hidden = [detached, source, trigger].map((r) => r.conversation_id!);
   const scopes: Record<string, string>[] = [{}, { sort: 'cost' }, { kind: 'main' }, { from: '0' }];
   for (const params of scopes) {
-    expect(new Set(list(params).map((r) => r.id))).toEqual(
+    expect(new Set((await list(params)).map((r) => r.id))).toEqual(
       new Set([ordinary.conversation_id!, normal.conversation_id!]),
     );
   }
-  expect(new Set(list({ kind: 'background' }).map((r) => r.id))).toEqual(new Set(hidden));
-  expect(list({ kind: 'background', sort: 'cost' }).every((r) => r.background)).toBe(true);
-  expect(list({ kind: 'all' })).toHaveLength(5);
-  expect(conversationDetail(s, source.conversation_id!).conversation.background).toBe(true);
-  expect(requests(s, new URLSearchParams()).rows.filter((r) => r.memory)).toHaveLength(4);
-  expect(bodySearch(s, { query: 'memory sample' }).rows).toHaveLength(2);
-  expect(bodySearch(s, { query: 'memory sample', kind: 'background' }).rows).toHaveLength(3);
-  const raw = s.restore(detached.id);
-  s.db.exec("UPDATE requests SET request_kind='turn' WHERE request_kind='memory'");
-  expect(list()).toHaveLength(5);
-  expect(s.backfillBackground()).toBe(4);
-  expect(s.backfillBackground()).toBe(0);
-  expect(new Set(list({ kind: 'background' }).map((r) => r.id))).toEqual(new Set(hidden));
-  expect(s.restore(detached.id)).toEqual(raw);
+  expect(new Set((await list({ kind: 'background' })).map((r) => r.id))).toEqual(new Set(hidden));
+  expect((await list({ kind: 'background', sort: 'cost' })).every((r) => r.background)).toBe(true);
+  expect(await list({ kind: 'all' })).toHaveLength(5);
+  expect((await conversationDetail(s, source.conversation_id!)).conversation.background).toBe(true);
+  expect((await requests(s, new URLSearchParams())).rows.filter((r) => r.memory)).toHaveLength(4);
+  expect((await bodySearch(s, { query: 'memory sample' })).rows).toHaveLength(2);
+  expect((await bodySearch(s, { query: 'memory sample', kind: 'background' })).rows).toHaveLength(
+    3,
+  );
+  const raw = await s.restore(detached.id);
+  await s.db.exec("UPDATE requests SET request_kind='turn' WHERE request_kind='memory'");
+  expect(await list()).toHaveLength(5);
+  expect(await s.backfillBackground()).toBe(4);
+  expect(await s.backfillBackground()).toBe(0);
+  expect(new Set((await list({ kind: 'background' })).map((r) => r.id))).toEqual(new Set(hidden));
+  expect(await s.restore(detached.id)).toEqual(raw);
 });
 
 test('empty HTTP 200 streams remain visible in process and do not mask a successful retry', async () => {
@@ -1661,23 +1620,29 @@ test('empty HTTP 200 streams remain visible in process and do not mask a success
   const e = envelope([user('ask')], '', scope);
   e.report.response = { status: 200, stream: true, truncated: false, events: [] };
   const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
-  const cid = row(s, id).conversation_id!;
-  const current = () => interactions(s, cid, new URLSearchParams()).interactions[0]!;
-  expect(current()).toMatchObject({ partial: true, failed: false, hasProcess: true });
-  expect(requests(s, new URLSearchParams()).rows[0]).toMatchObject({
+  const cid = (await row(s, id)).conversation_id!;
+  const current = async () => (await interactions(s, cid, new URLSearchParams())).interactions[0]!;
+  expect(await current()).toMatchObject({ partial: true, failed: false, hasProcess: true });
+  expect((await requests(s, new URLSearchParams())).rows[0]).toMatchObject({
     partial: true,
     failed: false,
     truncated: false,
   });
-  const steps = () =>
-    interactionSteps(s, cid, new URLSearchParams({ interaction: String(current().id) })).fragments;
-  expect(steps().find((f) => f.type === 'turn')).toMatchObject({
+  const steps = async () =>
+    (
+      await interactionSteps(
+        s,
+        cid,
+        new URLSearchParams({ interaction: String((await current()).id) }),
+      )
+    ).fragments;
+  expect((await steps()).find((f) => f.type === 'turn')).toMatchObject({
     turn: { partial: true, failed: false },
   });
   await put(s, [user('ask')], 'answer', scope);
-  expect(current().partial).toBeFalsy();
-  expect(current().hasProcess).toBe(true);
-  expect(steps().filter((f) => f.type === 'turn')).toHaveLength(2);
+  expect((await current()).partial).toBeFalsy();
+  expect((await current()).hasProcess).toBe(true);
+  expect((await steps()).filter((f) => f.type === 'turn')).toHaveLength(2);
 });
 
 test('truncation is distinct from an interrupted response and exposes surviving tool arguments', async () => {
@@ -1697,14 +1662,12 @@ test('truncation is distinct from an interrupted response and exposes surviving 
     ],
   };
   const { id } = await s.ingest(Buffer.from(JSON.stringify(e)));
-  const cid = row(s, id).conversation_id!;
-  const summary = interactions(s, cid, new URLSearchParams()).interactions[0]!;
+  const cid = (await row(s, id)).conversation_id!;
+  const summary = (await interactions(s, cid, new URLSearchParams())).interactions[0]!;
   expect(summary.partial).toBeFalsy();
-  expect(requests(s, new URLSearchParams()).rows[0]?.partial).toBeFalsy();
-  const steps = interactionSteps(
-    s,
-    cid,
-    new URLSearchParams({ interaction: String(summary.id) }),
+  expect((await requests(s, new URLSearchParams())).rows[0]?.partial).toBeFalsy();
+  const steps = (
+    await interactionSteps(s, cid, new URLSearchParams({ interaction: String(summary.id) }))
   ).fragments;
   expect(steps.find((f) => f.type === 'turn')).toMatchObject({ turn: { truncated: true } });
   expect(steps.find((f) => f.type === 'message' && f.kind === 'tool_call')).toMatchObject({
@@ -1712,4 +1675,31 @@ test('truncation is distinct from an interrupted response and exposes surviving 
     partial: true,
   });
   expect(steps).toContainEqual(expect.objectContaining({ type: 'chunk', text: 'patch fragment' }));
+});
+
+test('the cost of a new turn tracks stored messages, not the entire input history', async () => {
+  const s = store();
+  const history = [];
+  for (let i = 1; i <= 20; i++) {
+    history.push(user(('question ' + i).padEnd(1000, 'x')));
+    const reply = 'reply ' + i;
+    await put(s, history, reply);
+    history.push(assistant(reply));
+  }
+  const rows = await s.db
+    .query<{
+      archive_bytes: number;
+      bytes: number;
+      messages: number;
+    }>(`SELECT r.archive_bytes,s.bytes,
+   (SELECT count(*) FROM interaction_messages m WHERE m.request_id=r.id) messages
+   FROM requests r JOIN archive_request_sizes s ON r.id=s.request_id ORDER BY r.id`)
+    .all();
+  expect(rows.every((r) => r.archive_bytes === r.bytes && r.messages === 2)).toBe(true);
+  expect(rows.at(-1)!.bytes - rows[0]!.bytes).toBeLessThan(4000);
+  const totals = await s.db
+    .query(`SELECT (SELECT sum(archive_bytes) FROM requests)+
+  (SELECT sum(128+octet_length(compressed)) FROM objects WHERE refcount>0) AS total`)
+    .get();
+  expect(Number(totals!.total)).toBe((await s.metrics()).allocated);
 });

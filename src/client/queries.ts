@@ -29,22 +29,30 @@ import type { ReadingStart } from './reading';
 import { type AppSearch, conversationFilterKeys, listParams, requestFilterKeys } from './search';
 
 export class ApiError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    code?: string,
+  ) {
     super(
-      status === 401
-        ? '登录已失效，请刷新页面重新登录。'
-        : status === 404
-          ? '没有找到这条内容，它可能已被容量清理删除。'
-          : status === 400
-            ? '筛选条件或链接参数无效，请重置筛选后再试。'
-            : `读取失败（HTTP ${status}），请稍后重试。`,
+      status === 504 || code === 'query_timeout'
+        ? '查询超时，请缩小筛选范围或稍后重试。'
+        : status === 401
+          ? '登录已失效，请刷新页面重新登录。'
+          : status === 404
+            ? '没有找到这条内容，它可能已被容量清理删除。'
+            : status === 400
+              ? '筛选条件或链接参数无效，请重置筛选后再试。'
+              : `读取失败（HTTP ${status}），请稍后重试。`,
     );
   }
 }
 
 export async function readJson<T>(url: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal, cache: 'no-store', credentials: 'same-origin' });
-  if (!response.ok) throw new ApiError(response.status);
+  if (!response.ok) {
+    const detail = response.status === 503 ? await response.json().catch(() => null) : null;
+    throw new ApiError(response.status, detail?.error);
+  }
   return response.json() as Promise<T>;
 }
 
@@ -113,7 +121,7 @@ export function modelUsageQuery(id: number) {
   });
 }
 
-export type ActivityRange = { from: number; to: number; zone: string };
+export type ActivityRange = { from: number; to: number; zone: string; span?: 'all' };
 
 function activityParams({ from, to, zone }: ActivityRange) {
   return new URLSearchParams({ from: String(from), to: String(to), zone });
@@ -167,7 +175,9 @@ function overviewParams(
   view: 'users' | 'keys' | 'heatmap' | 'conversations',
   scope?: ActivityScope,
 ) {
-  const params = activityParams(range);
+  const params = range.span
+    ? new URLSearchParams({ zone: range.zone, span: range.span })
+    : activityParams(range);
   params.set('view', view);
   if (scope) {
     params.set('source', scope.source);
@@ -221,7 +231,16 @@ export function activityOverviewHeatmapQuery(
   if (metric !== 'requests') params.set('metric', metric);
   return queryOptions({
     queryKey: [...activityOverviewQueryKey, params.toString()],
-    queryFn: ({ signal }) => readJson<ActivityOverviewHeatmap>(`/api/activity?${params}`, signal),
+    queryFn: async ({ signal }) => {
+      const page = new URLSearchParams(params);
+      const pages: ActivityOverviewHeatmap['days'][] = [];
+      for (;;) {
+        const data = await readJson<ActivityOverviewHeatmap>(`/api/activity?${page}`, signal);
+        pages.push(data.days);
+        if (!data.before) return { days: pages.reverse().flat() };
+        page.set('before', String(data.before));
+      }
+    },
   });
 }
 
@@ -359,12 +378,24 @@ export function lookupQuery(q: string) {
 
 export const metricsQuery = queryOptions({
   queryKey: ['metrics'],
-  queryFn: ({ signal }) => readJson<StorageSummary>('/api/metrics?view=summary', signal),
+  queryFn: ({ signal }) =>
+    readJson<StorageSummary & { partialUploads: number }>('/api/metrics?view=summary', signal),
+});
+
+export const storageDetailsQuery = queryOptions({
+  queryKey: ['storage-details'],
+  staleTime: 0,
+  queryFn: ({ signal }) =>
+    readJson<{ oldest: number | null; databaseBytes: number; maxAgeDays: number | null }>(
+      '/api/metrics?view=storage',
+      signal,
+    ),
 });
 
 export const uploadsQuery = queryOptions({
-  queryKey: ['uploads'],
-  queryFn: ({ signal }) => readJson<UploadList>('/api/uploads', signal),
+  queryKey: ['uploads', 'partial'],
+  staleTime: 0,
+  queryFn: ({ signal }) => readJson<UploadList>('/api/uploads?state=partial', signal),
 });
 
 export function recordViewQuery(id: number, path: string[], offset: number) {

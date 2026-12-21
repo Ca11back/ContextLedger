@@ -3,3 +3,4 @@ exact = true
 
 [test]
 root = "./tests"
+preload = ["./tests/support/postgres.ts"]

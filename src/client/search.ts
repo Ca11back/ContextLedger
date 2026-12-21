@@ -79,6 +79,10 @@ export function openAt(search: AppSearch, c: number, t?: number): AppSearch {
   return validateAppSearch({ ...search, c, t, r: undefined, focus: undefined });
 }
 
+export function closeReader({ c, t, r, focus, ...list }: AppSearch): AppSearch {
+  return list;
+}
+
 export function hasFilters(search: AppSearch): boolean {
   return (search.tab === 'requests' ? requestFilterKeys : conversationFilterKeys).some(
     (key) => key !== 'sort' && search[key] !== undefined,

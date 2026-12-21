@@ -68,3 +68,8 @@ export function startMaintenance() {
     state.contextLedgerGatewayTimer.unref();
   }
 }
+export async function shutdown() {
+  clearInterval(state.contextLedgerTimer);
+  clearInterval(state.contextLedgerGatewayTimer);
+  await state.contextLedger?.close();
+}

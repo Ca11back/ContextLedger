@@ -55,7 +55,7 @@ test('Responses known output shells normalize to client history without strippin
     ],
   });
   expect(parent.completeness).toBe('complete');
-  expect(parent.evidenceChain).toBe(child.inputPrefixes[parent.evidenceCount - 1]);
+  expect(parent.evidenceChain).toBe(child.inputPrefixes[parent.evidenceCount - 1]!);
   const tool = {
     type: 'function_call',
     name: 'fn',
@@ -462,7 +462,7 @@ test('Chat non-stream tool-call identity matches the same client assistant histo
   const child = normalize('openai', {
     messages: [user, assistant, { role: 'tool', tool_call_id: 'c', content: 'result' }],
   });
-  expect(parent.evidenceChain).toBe(child.inputPrefixes[parent.evidenceCount - 1]);
+  expect(parent.evidenceChain).toBe(child.inputPrefixes[parent.evidenceCount - 1]!);
   expect(child.leadingHistoryCount).toBe(3);
 });
 
@@ -634,7 +634,7 @@ test('Gemini separates candidates, thought/answer and function-call boundaries w
       },
     ],
   });
-  expect(result.evidenceChain).toBe(child.inputPrefixes[result.evidenceCount - 1]);
+  expect(result.evidenceChain).toBe(child.inputPrefixes[result.evidenceCount - 1]!);
 });
 
 test('Gemini keeps distinct signed text parts in the identity projection', () => {
@@ -1174,7 +1174,7 @@ test('partial 41→42 keeps empty reasoning and completed tool in exact ordered 
   });
   expect(parent.evidence.map((m) => m.kind)).toEqual(['reasoning', 'tool_call']);
   expect(parent.evidenceCount).toBe(3);
-  expect(parent.evidenceChain).toBe(child.inputPrefixes[2]);
+  expect(parent.evidenceChain).toBe(child.inputPrefixes[2]!);
   const onlyReasoning = declaredPartial([doneItem(0, reasoningDone)]);
   expect(onlyReasoning.evidence).toHaveLength(1);
   expect(onlyReasoning.evidenceChain).toBeNull();
@@ -1214,7 +1214,7 @@ test('partial prefix never crosses an unfinished, unknown, missing or malformed 
   expect(result.evidence).toHaveLength(1);
   expect(result.evidence[0]!.parts[0]!.text).toBe('known first');
   const child = normalize('openai_responses', { input: [user, first] });
-  expect(result.evidenceChain).toBe(child.inputPrefixes[1]);
+  expect(result.evidenceChain).toBe(child.inputPrefixes[1]!);
 });
 
 test('added-only 42 shape announces full ordered ids without inventing completed output', () => {

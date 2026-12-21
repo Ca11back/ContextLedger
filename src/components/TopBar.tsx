@@ -15,8 +15,10 @@ import { lookupQuery, metricsQuery, uploadsQuery } from '../client/queries';
 import { type AppSearch, validateAppSearch } from '../client/search';
 import { modalOpen } from '../client/shortcuts';
 import type { LookupCandidate } from '../conversation-contracts';
+import { ActivityReturn } from './ActivityReturn';
 import { BodyResults, SearchSelection } from './BodySearch';
 import { Icon } from './Icon';
+import { StorageIndicator } from './StorageIndicator';
 
 type Navigate = (next: AppSearch) => void;
 
@@ -342,19 +344,25 @@ function SearchBox({
   );
 }
 
-function UploadIndicator() {
-  const uploads = useQuery({ ...uploadsQuery, refetchInterval: 60_000 });
-  const open = (uploads.data?.uploads ?? []).filter((upload) => upload.state === 'partial');
-  if (!open.length) return null;
+function UploadIndicator({ count }: { count: number }) {
+  const [open, setOpen] = useState(false);
+  const uploads = useQuery({
+    ...uploadsQuery,
+    enabled: open,
+    refetchInterval: open ? 60_000 : false,
+  });
   return (
-    <details className="uploads">
-      <summary>{open.length} 个未完成上传</summary>
+    <details className="uploads" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{count} 个未完成上传</summary>
       <div className="uploads-panel">
         <p className="muted small">
           这些请求还没有传完。同一段对话的后续请求会继续补齐，超时未补齐的会被丢弃。
         </p>
+        {uploads.isPending && <p>正在读取上传详情…</p>}
+        {uploads.isError && <p role="alert">暂时无法读取上传详情</p>}
+        {uploads.data?.uploads.length === 0 && <p>当前没有未完成上传</p>}
         <ul>
-          {open.slice(0, 20).map((upload) => (
+          {uploads.data?.uploads.map((upload) => (
             <li key={upload.upload_id}>
               <span>{dateTime(upload.created_at)}</span>
               <span className="mono">{upload.hint.context?.model ?? '未知模型'}</span>
@@ -382,7 +390,11 @@ export function TopBar({
   activity?: boolean;
   revisitTurn?: () => void;
 }) {
-  const metrics = useQuery(metricsQuery);
+  const { visit } = useContext(ActivityReturn);
+  const metrics = useQuery({
+    ...metricsQuery,
+    refetchInterval: (q) => (q.state.data?.pressure === 'cleaning' ? 3000 : 30000),
+  });
   const stats = metrics.data;
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -410,7 +422,13 @@ export function TopBar({
       current: !activity && !inRequests,
       search: inRequests ? validateAppSearch({ ...search, tab: undefined, r: undefined }) : search,
     },
-    { label: '活动总览', icon: 'chart', to: '/activity', current: activity, search: {} },
+    {
+      label: '活动总览',
+      icon: 'chart',
+      to: '/activity',
+      current: activity,
+      search: visit?.search ?? {},
+    },
     {
       label: '请求记录',
       icon: 'requests',
@@ -467,16 +485,24 @@ export function TopBar({
         </button>
       </aside>
       <header className="topbar">
+        {!activity && visit && (
+          <Link
+            to="/activity"
+            search={visit.search}
+            replace
+            resetScroll={false}
+            className="activity-return"
+          >
+            ← 返回活动总览
+          </Link>
+        )}
         <SearchBox search={search} go={go} revisitTurn={revisitTurn} />
         <div className="top-status">
-          <UploadIndicator />
-          {stats && (
-            <span className="quota" title={`共 ${stats.records.toLocaleString()} 条记录`}>
-              {bytes(stats.allocated)} / {bytes(stats.max)}
-              <meter min={0} max={stats.max} value={Math.min(stats.allocated, stats.max)} />
-            </span>
+          {stats && stats.partialUploads > 0 && <UploadIndicator count={stats.partialUploads} />}
+          {stats && <StorageIndicator stats={stats} />}
+          {stats?.pressure === 'storage_pressure' && (
+            <span className="danger small">空间紧张，新记录可能被拒绝</span>
           )}
-          {stats?.pressure && <span className="danger small">空间紧张，新记录可能被拒绝</span>}
           <button
             type="button"
             className="icon-button"

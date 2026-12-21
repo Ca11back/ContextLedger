@@ -1,16 +1,11 @@
 import { resolve, sep } from 'node:path';
-import { runBackup, startupFailureCode } from './src/server/backup';
-import { databasePath } from './src/server/config';
-
-const [command, ...args] = process.argv.slice(2);
-if (command === 'backup') process.exit(runBackup(databasePath(), args));
 
 let app: typeof import('./src/server').default;
 try {
   ({ default: app } = await import('./dist/server/index.js' as string));
   await app.initialize();
-} catch (error) {
-  console.error(JSON.stringify({ event: 'startup_failed', code: startupFailureCode(error) }));
+} catch {
+  console.error(JSON.stringify({ event: 'startup_failed', code: 'initialization_failed' }));
   process.exit(1);
 }
 const publicRoot = resolve('dist/client');
@@ -42,7 +37,9 @@ const server = Bun.serve({
   },
 });
 console.log(JSON.stringify({ event: 'listening', port: server.port }));
-process.on('SIGTERM', () => {
-  server.stop();
-  process.exit(0);
-});
+async function stop() {
+  await server.stop();
+  await app.shutdown();
+}
+process.once('SIGTERM', () => void stop());
+process.once('SIGINT', () => void stop());

@@ -15,6 +15,7 @@ import {
 import { initialStart } from '../src/client/reading';
 import {
   appSearchSchema,
+  closeReader,
   conversationFilterKeys,
   hasFilters,
   listParams,
@@ -429,13 +430,13 @@ test('interaction pagination preserves both neighboring windows and the exact an
   );
   try {
     const initial = await observer.refetch();
-    expect(initial.data?.pages[0].anchor).toEqual({ interactionId: 2, turnIndex: 24 });
+    expect(initial.data?.pages[0]?.anchor).toEqual({ interactionId: 2, turnIndex: 24 });
     await observer.fetchPreviousPage();
     const result = await observer.fetchNextPage();
     expect(
       result.data?.pages.flatMap((page) => page.interactions.map((group) => group.id)),
     ).toEqual([1, 2, 3]);
-    expect(result.data?.pages[1].anchor).toEqual({ interactionId: 2, turnIndex: 24 });
+    expect(result.data?.pages[1]?.anchor).toEqual({ interactionId: 2, turnIndex: 24 });
     expect(result.hasPreviousPage).toBe(false);
     expect(result.hasNextPage).toBe(false);
   } finally {
@@ -443,4 +444,15 @@ test('interaction pagination preserves both neighboring windows and the exact an
     client.clear();
     globalThis.fetch = original;
   }
+});
+
+test('closing either reader preserves the list and its page cache key', () => {
+  const filters = { user: 'alice', model: 'test', sort: 'cost' as const, from: 100, to: 200 };
+  const selected = { ...openAt(filters, 3, 4), focus: 'interaction' as const };
+  expect(closeReader(selected)).toEqual(filters);
+  expect(conversationsQuery(closeReader(selected), 'page2').queryKey).toEqual(
+    conversationsQuery(selected, 'page2').queryKey,
+  );
+  const request = { tab: 'requests' as const, status: 'error' as const, token: 'key' };
+  expect(closeReader({ ...request, r: 5 })).toEqual(request);
 });

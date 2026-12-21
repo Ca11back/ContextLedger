@@ -32,11 +32,12 @@ import {
   archivedCostUnit,
   archivedCostView,
   type CostTotalsRow,
-  readArchivedConversationCost,
+  readArchivedConversationCosts,
   safeAmountSql,
 } from './archived-cost';
 import { backgroundSql } from './background';
 import { hash } from './codec';
+import { conversationPreviews } from './conversation-previews';
 import { LedgerError } from './errors';
 import { adminHttp } from './http';
 import { identityId } from './identity';
@@ -48,7 +49,6 @@ import {
   interactionPresentation,
   interactions,
   isProcessInputVisible,
-  retainedListPrompt,
   timelineMessageIds,
 } from './interaction-api';
 import { modelUsage } from './model-usage';
@@ -129,6 +129,7 @@ interface ConversationDb extends Statistics {
   branch_count: number;
   declared_branch_count: number;
   subagent_of: number | null;
+  parent_title: string | null;
   agent_name: string | null;
   subagent_kind: string | null;
   subagent_count: number;
@@ -144,17 +145,18 @@ const requestColumns = requestFields
   .map((c) => `r.${c.trim()}`)
   .concat(thinkingColumn)
   .join(',');
-const conversationFields = `c.*, ${backgroundSql('c.id')} AS background, t.subagent_of, t.agent_name, t.subagent_kind,
+const conversationFields = `c.*, ${backgroundSql('c.id')} AS background, t.subagent_of, parent.title AS parent_title, t.agent_name, t.subagent_kind,
   CASE WHEN c.id=t.primary_conversation_id THEN coalesce(t.subagent_count,0) ELSE 0 END AS subagent_count,
   origin.primary_conversation_id AS forked_from_thread,
   CASE WHEN c.id=t.primary_conversation_id THEN (
     SELECT count(*) FROM threads child JOIN conversations branch ON branch.id=child.primary_conversation_id
     WHERE child.forked_thread_key=t.thread_key AND child.fork_conflict=0
-      AND branch.forked_from_conversation IS NOT c.id
+      AND branch.forked_from_conversation IS DISTINCT FROM c.id
   ) ELSE 0 END AS declared_branch_count,
   (SELECT user_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS user_label,
   (SELECT token_label FROM requests WHERE conversation_id=c.id ORDER BY turn_index LIMIT 1) AS token_label`;
 const conversationFrom = `FROM conversations c LEFT JOIN threads t ON t.thread_key=c.thread_key
+  LEFT JOIN conversations parent ON parent.id=t.subagent_of
   LEFT JOIN threads origin ON origin.thread_key=t.forked_thread_key AND t.fork_conflict=0
     AND c.id=t.primary_conversation_id`;
 const conversationSelect = `SELECT ${conversationFields} ${conversationFrom}`;
@@ -164,37 +166,35 @@ function id(value: string) {
 function cap(value: string, limit = 128) {
   return value.slice(0, safeEnd(value, limit));
 }
-function existingConversation(store: Ledger, value: number): ConversationDb {
-  const row = store.db
+async function existingConversation(store: Ledger, value: number): Promise<ConversationDb> {
+  const row = await store.db
     .query<ConversationDb, [number]>(`${conversationSelect} WHERE c.id=?`)
     .get(value);
   if (!row) throw new LedgerError(404, 'conversation_not_found');
   return row;
 }
-function existingRequest(store: Ledger, value: number): RequestDb {
-  const row = store.db
+async function existingRequest(store: Ledger, value: number): Promise<RequestDb> {
+  const row = await store.db
     .query<RequestDb, [number]>(`SELECT ${requestColumns} FROM requests r WHERE id=?`)
     .get(value);
   if (!row) throw new LedgerError(404, 'record_not_found');
   return row;
 }
-function title(store: Ledger, value: number): string | null {
+async function title(store: Ledger, value: number): Promise<string | null> {
   return (
-    store.db
-      .query<{ title: string }, [number]>('SELECT title FROM conversations WHERE id=?')
-      .get(value)?.title ?? null
+    (
+      await store.db
+        .query<{ title: string }, [number]>('SELECT title FROM conversations WHERE id=?')
+        .get(value)
+    )?.title ?? null
   );
 }
-function conversationCost(store: Ledger, row: ConversationDb): ArchivedCost {
+function conversationCost(row: ConversationDb): ArchivedCost {
   const requestCount = row.own_turns + row.search_count;
   const quotaKnown = requestCount - row.unknown_charge - row.search_unknown_charge;
   const usdKnown = requestCount - row.unknown_charge_usd - row.search_unknown_charge_usd;
   const quota = addArchivedSubtotals(row.known_charge, row.search_known_charge);
   const usd = addArchivedSubtotals(row.known_charge_usd, row.search_known_charge_usd);
-  if (quota === null || usd === null) {
-    const verified = readArchivedConversationCost(store.db, row.id, requestCount);
-    if (verified) return verified;
-  }
   const unavailable = { total: null, knownCount: null, missingCount: null };
   return {
     requestCount,
@@ -203,7 +203,21 @@ function conversationCost(store: Ledger, row: ConversationDb): ArchivedCost {
   };
 }
 
-function rowView(store: Ledger, row: ConversationDb): ConversationRow {
+async function prepareRowView(store: Ledger, rows: ConversationDb[]) {
+  const costs = new Map<number, ArchivedCost>();
+  const suspicious = new Map<number, number>();
+  for (const row of rows) {
+    const cost = conversationCost(row);
+    costs.set(row.id, cost);
+    if (cost.quota.knownCount === null || cost.usd.knownCount === null)
+      suspicious.set(row.id, cost.requestCount);
+  }
+  for (const [id, cost] of await readArchivedConversationCosts(store.db, suspicious))
+    costs.set(id, cost);
+  return (row: ConversationDb) => rowView(row, costs.get(row.id)!);
+}
+
+function rowView(row: ConversationDb, archivedCost: ArchivedCost): ConversationRow {
   const models = (JSON.parse(row.models) as string[]).slice(0, 4).map((m) => cap(m, 256));
   return {
     ...statisticsView(row),
@@ -222,7 +236,7 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
     outputTokens: row.output_tokens,
     charge: row.charge_quota,
     chargePartial: !!row.charge_partial,
-    archivedCost: conversationCost(store, row),
+    archivedCost,
     hasError: !!row.has_error,
     forkedFrom:
       row.forked_from_conversation === null
@@ -233,7 +247,10 @@ function rowView(store: Ledger, row: ConversationDb): ConversationRow {
     subagentOf:
       row.subagent_of === null
         ? null
-        : { id: row.subagent_of, title: title(store, row.subagent_of) ?? '来源已被容量清理删除' },
+        : {
+            id: row.subagent_of,
+            title: row.parent_title ?? '来源已被容量清理删除',
+          },
     agentName: row.agent_name,
     subagentKind: row.subagent_kind,
     subagentCount: row.subagent_count,
@@ -281,13 +298,13 @@ function turnView(row: RequestDb): TurnSummary {
     superseded: !!row.superseded,
   };
 }
-function requestView(store: Ledger, row: RequestDb): RequestRow {
+async function requestView(store: Ledger, row: RequestDb): Promise<RequestRow> {
   const search = searchSummary(row.search_summary);
   // One indexed lookup per search row, bounded by the list's maximum of 50 rows.
   const linked = search
-    ? store.db
+    ? await store.db
         .query<{ conversationId: number; turnIndex: number }, [number]>(
-          `SELECT r.conversation_id AS conversationId,r.turn_index AS turnIndex
+          `SELECT r.conversation_id AS "conversationId",r.turn_index AS "turnIndex"
            FROM search_links l JOIN requests r ON r.id=l.consumer_record_id
            WHERE l.search_record_id=?`,
         )
@@ -320,15 +337,19 @@ function requestView(store: Ledger, row: RequestDb): RequestRow {
 function searchSummary(value: string | null): Omit<SearchSummary, 'recordId'> | null {
   return value === null ? null : JSON.parse(value);
 }
-function messageSearches(store: Ledger, recordId: number, itemIndex: number): SearchSummary[] {
+async function messageSearches(
+  store: Ledger,
+  recordId: number,
+  itemIndex: number,
+): Promise<SearchSummary[]> {
   const result: SearchSummary[] = [];
-  const rows = store.db
+  const rows = await store.db
     .query<{ id: number; search_summary: string }, [number, number]>(
       `SELECT r.id,r.search_summary FROM search_links l
        JOIN requests r ON r.id=l.search_record_id
        WHERE l.consumer_record_id=? AND l.item_index=? ORDER BY l.part_index`,
     )
-    .iterate(recordId, itemIndex);
+    .all(recordId, itemIndex);
   for (const row of rows) {
     const summary = searchSummary(row.search_summary);
     if (summary) result.push({ recordId: row.id, ...summary });
@@ -392,7 +413,7 @@ function filters(params: URLSearchParams, conversation: boolean) {
       );
     } else if (key === 'userId' || key === 'tokenId') {
       if (!params.has('source') || (value && identityId(value) === null)) bad();
-      where.push(`r.${columns[key]} IS ?`);
+      where.push(`r.${columns[key]} IS NOT DISTINCT FROM ?`);
       args.push(value || null);
     } else {
       where.push(`r.${columns[key]}=?`);
@@ -400,12 +421,14 @@ function filters(params: URLSearchParams, conversation: boolean) {
     }
   }
   if (conversation && params.get('kind') !== 'all')
-    conversationWhere.push(params.get('kind') === 'background' ? 'background' : 'NOT background');
+    conversationWhere.push(
+      params.get('kind') === 'background' ? backgroundSql('c.id') : `NOT ${backgroundSql('c.id')}`,
+    );
   const title = params.get('title');
   if (title !== null) {
     if (!conversation || title.length > 512 || !title.trim()) bad();
-    // Literal substring match. SQLite lower() folds ASCII and leaves other scripts as written.
-    conversationWhere.push('instr(lower(c.title),lower(?))>0');
+    // Literal substring match. Use the database locale for case folding.
+    conversationWhere.push('strpos(lower(c.title),lower(?))>0');
     conversationArgs.push(title.trim());
     scope.push('title', hash(title.trim()));
   }
@@ -419,35 +442,62 @@ function filters(params: URLSearchParams, conversation: boolean) {
 }
 
 interface ConversationAnchorDb {
-  matchAt: number;
-  turnIndex: number;
+  matchAt: number | null;
+  turnIndex: number | null;
   searchRecordId: number | null;
   report_started_at: number | null;
 }
 
 interface ConversationMatchDb extends ConversationDb, ConversationAnchorDb, CostTotalsRow {}
 
-function conversationMatch(
-  row: ConversationAnchorDb,
-  cost: ArchivedCost,
-  prompt: () => string | null | undefined,
-): NonNullable<ConversationRow['match']> {
-  return {
-    at: row.matchAt,
-    turnIndex: row.turnIndex,
-    timeSource: auditTimeSource(row.report_started_at),
-    ...(row.searchRecordId === null ? {} : { searchRecordId: row.searchRecordId }),
-    preview: row.searchRecordId === null ? cap(prompt() ?? '', 180) || null : null,
-    cost,
-  };
+async function listPage<T extends ConversationDb & ConversationAnchorDb>(
+  store: Ledger,
+  rows: T[],
+  limit: number,
+  scope: string,
+  requestWhere: string,
+  args: Args,
+  position: (row: T) => unknown,
+  matchedCost?: (row: T) => ArchivedCost,
+) {
+  const included = rows.slice(0, limit);
+  const view = await prepareRowView(store, included);
+  const ids = included
+    .filter((row) => row.turnIndex !== null && row.searchRecordId === null)
+    .map((row) => row.id);
+  const previews = await conversationPreviews(store.db, ids, requestWhere, args);
+  return page(
+    store,
+    rows,
+    limit,
+    scope,
+    (row) => {
+      const result = view(row);
+      if (row.turnIndex !== null && row.matchAt !== null) {
+        result.match = {
+          at: row.matchAt,
+          turnIndex: row.turnIndex,
+          timeSource: auditTimeSource(row.report_started_at),
+          ...(row.searchRecordId === null ? {} : { searchRecordId: row.searchRecordId }),
+          preview: cap(previews.get(row.id) ?? '', 180) || null,
+          cost: matchedCost?.(row) ?? result.archivedCost,
+        };
+      }
+      return result;
+    },
+    position,
+  );
 }
 
-export function conversations(store: Ledger, params: URLSearchParams): ConversationList {
+export async function conversations(
+  store: Ledger,
+  params: URLSearchParams,
+): Promise<ConversationList> {
   const { where, args, conversationWhere, conversationArgs, scope: filter } = filters(params, true);
   const sort = params.get('sort') ?? 'recent';
   if (sort !== 'recent' && sort !== 'cost') bad();
   const unscopedRecent = sort === 'recent' && where.length === 0;
-  const recentColumn = unscopedRecent ? 'c.last_at' : 'rollups.matchAt';
+  const recentColumn = unscopedRecent ? 'c.last_at' : 'rollups."matchAt"';
   const scope = `conversations:audit:${sort}:${hash(filter)}`;
   const limit = integer(params.get('limit'), 50, 1, 50);
   if (params.has('cursor')) {
@@ -461,131 +511,102 @@ export function conversations(store: Ledger, params: URLSearchParams): Conversat
         pos[1] < 1
       )
         bad('invalid_cursor');
-      existingConversation(store, pos[1]);
+      await existingConversation(store, pos[1]);
       if (pos[0] === null) {
-        conversationWhere.push('(rollups.quotaTotal IS NULL AND c.id<?)');
+        conversationWhere.push('(rollups."quotaTotal" IS NULL AND c.id<?)');
         conversationArgs.push(pos[1]);
       } else {
         conversationWhere.push(
-          '(rollups.quotaTotal<? OR (rollups.quotaTotal=? AND c.id<?) OR rollups.quotaTotal IS NULL)',
+          '(rollups."quotaTotal"<? OR (rollups."quotaTotal"=? AND c.id<?) OR rollups."quotaTotal" IS NULL)',
         );
         conversationArgs.push(pos[0], pos[0], pos[1]);
       }
     } else {
       numbers(pos, 2);
-      existingConversation(store, pos[1]!);
+      await existingConversation(store, pos[1]!);
       conversationWhere.push(`(${recentColumn},c.id)<(?,?)`);
       conversationArgs.push(pos[0]!, pos[1]!);
     }
   }
   const requestWhere = where.length ? `AND ${where.join(' AND ')}` : '';
   const finalWhere = conversationWhere.length ? `WHERE ${conversationWhere.join(' AND ')}` : '';
-  const preview = store.db.query<{ text: string | null }, Args>(
-    `SELECT substr(coalesce(nullif(trim(json_extract(m.preview_json,'$.text')),''),
-        json_extract(m.preview_json,'$.media.label')),1,180) AS text
-     FROM requests r JOIN interaction_steps s ON s.request_id=r.id
-     JOIN interaction_groups g ON g.id=s.group_id
-     JOIN interaction_messages m ON m.request_id=r.id AND m.side='input' AND m.kind='prompt'
-     WHERE r.conversation_id=? ${requestWhere} AND ${retainedListPrompt()}
-     ORDER BY r.audit_at DESC,r.id DESC,m.message_index DESC LIMIT 1`,
-  );
   if (unscopedRecent) {
-    const rows = store.db
-      .query<ConversationDb, Args>(
-        `${conversationSelect} ${finalWhere} ORDER BY c.last_at DESC,c.id DESC LIMIT ?`,
+    const rows = await store.db
+      .query<ConversationDb & ConversationAnchorDb, Args>(
+        `SELECT ${conversationFields},anchor.*,NULL AS "searchRecordId" ${conversationFrom}
+         LEFT JOIN LATERAL (
+           SELECT audit_at AS "matchAt",turn_index AS "turnIndex",report_started_at
+           FROM requests WHERE conversation_id=c.id AND turn_index IS NOT NULL
+           ORDER BY audit_at DESC,id DESC LIMIT 1
+         ) anchor ON true
+         ${finalWhere} ORDER BY c.last_at DESC,c.id DESC LIMIT ?`,
+        'recent_page',
       )
       .all(...conversationArgs, limit + 1);
-    const anchor = store.db.query<ConversationAnchorDb, [number]>(
-      `SELECT audit_at AS matchAt,turn_index AS turnIndex,report_started_at,NULL AS searchRecordId
-       FROM requests WHERE conversation_id=? AND turn_index IS NOT NULL
-       ORDER BY audit_at DESC,id DESC LIMIT 1`,
-    );
-    return page(
-      store,
-      rows,
-      limit,
-      scope,
-      (row) => {
-        const result = rowView(store, row);
-        const location = anchor.get(row.id);
-        if (location) {
-          result.match = conversationMatch(
-            location,
-            result.archivedCost,
-            () => preview.get(row.id)?.text,
-          );
-        }
-        return result;
-      },
-      (row) => [row.last_at, row.id],
-    );
+    return listPage(store, rows, limit, scope, requestWhere, args, (row) => [row.last_at, row.id]);
   }
   const order =
     sort === 'cost'
-      ? 'rollups.quotaTotal DESC NULLS LAST,c.id DESC'
-      : 'rollups.matchAt DESC,c.id DESC';
-  const matchColumns = `rollups.matchAt,rollups.turnIndex,rollups.searchRecordId,rollups.report_started_at,
-    rollups.costCount,rollups.quotaTotal,rollups.quotaCount,rollups.usdTotal,rollups.usdCount`;
-  const rows = store.db
+      ? 'rollups."quotaTotal" DESC NULLS LAST,c.id DESC'
+      : 'rollups."matchAt" DESC,c.id DESC';
+  const matchColumns = `rollups."matchAt",rollups."turnIndex",rollups."searchRecordId",rollups.report_started_at,
+    rollups."costCount",rollups."quotaTotal",rollups."quotaCount",rollups."usdTotal",rollups."usdCount"`;
+  const rows = await store.db
     .query<ConversationMatchDb, Args>(
       `WITH matching AS (
-        SELECT coalesce(r.conversation_id,consumer.conversation_id) AS conversationId,
-          coalesce(r.turn_index,consumer.turn_index) AS turnIndex,
-          CASE WHEN l.search_record_id IS NOT NULL THEN r.id END AS searchRecordId,
-          r.id AS requestId,r.audit_at AS matchAt,r.report_started_at,
+        SELECT coalesce(r.conversation_id,consumer.conversation_id) AS "conversationId",
+          coalesce(r.turn_index,consumer.turn_index) AS "turnIndex",
+          CASE WHEN l.search_record_id IS NOT NULL THEN r.id END AS "searchRecordId",
+          r.id AS "requestId",r.audit_at AS "matchAt",r.report_started_at,
           ${safeAmountSql('r.charge_quota')} AS quota,${safeAmountSql('r.charge_usd')} AS usd
         FROM requests r
         LEFT JOIN search_links l ON r.conversation_id IS NULL AND l.search_record_id=r.id
         LEFT JOIN requests consumer ON consumer.id=l.consumer_record_id
-        WHERE conversationId IS NOT NULL AND turnIndex IS NOT NULL ${requestWhere}
+        WHERE coalesce(r.conversation_id,consumer.conversation_id) IS NOT NULL AND coalesce(r.turn_index,consumer.turn_index) IS NOT NULL ${requestWhere}
       ), ranked AS (
         SELECT *,
-          ${archivedCostSql('quota', 'usd', '1', ' OVER conversation')},
+          ${archivedCostSql('quota', 'usd', 'TRUE', ' OVER conversation')},
           ROW_NUMBER() OVER conversation AS position
         FROM matching
         WINDOW conversation AS (
-          PARTITION BY conversationId ORDER BY searchRecordId IS NOT NULL,matchAt DESC,requestId DESC
+          PARTITION BY "conversationId" ORDER BY "searchRecordId" IS NOT NULL,"matchAt" DESC,"requestId" DESC
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         )
       ), rollups AS (
-        SELECT conversationId,matchAt,turnIndex,searchRecordId,report_started_at,
-          costCount,${safeAmountSql('quotaTotal')} AS quotaTotal,quotaCount,usdTotal,usdCount
+        SELECT "conversationId","matchAt","turnIndex","searchRecordId",report_started_at,
+          "costCount",${safeAmountSql('"quotaTotal"')} AS "quotaTotal","quotaCount","usdTotal","usdCount"
         FROM ranked WHERE position=1
       )
       SELECT ${conversationFields},${matchColumns} ${conversationFrom}
-      JOIN rollups ON rollups.conversationId=c.id
+      JOIN rollups ON rollups."conversationId"=c.id
       ${finalWhere}
       ORDER BY ${order} LIMIT ?`,
+      sort === 'cost' ? 'cost_page' : 'filtered_page',
     )
     .all(...args, ...conversationArgs, limit + 1);
-  return page(
+  return listPage(
     store,
     rows,
     limit,
     scope,
-    (row) => ({
-      ...rowView(store, row),
-      match: conversationMatch(
-        row,
-        archivedCostView(row),
-        () => preview.get(row.id, ...args)?.text,
-      ),
-    }),
+    requestWhere,
+    args,
     (row) => [sort === 'cost' ? row.quotaTotal : row.matchAt, row.id],
+    archivedCostView,
   );
 }
-export function requests(store: Ledger, params: URLSearchParams): RequestList {
+export async function requests(store: Ledger, params: URLSearchParams): Promise<RequestList> {
   const { where, args, scope: filter } = filters(params, false);
   const scope = `requests:audit:${hash(filter)}`;
   const limit = integer(params.get('limit'), 50, 1, 50);
   if (params.has('cursor')) {
     const pos = decode<unknown>(store, params.get('cursor')!, scope);
     numbers(pos, 2);
-    existingRequest(store, pos[1]!);
+    await existingRequest(store, pos[1]!);
     where.push('(r.audit_at,r.id)<(?,?)');
     args.push(pos[0]!, pos[1]!);
   }
-  const rows = store.db
+  const rows = await store.db
     .query<RequestDb, Args>(
       `SELECT ${requestColumns} FROM requests r
        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.audit_at DESC,r.id DESC LIMIT ?`,
@@ -596,20 +617,22 @@ export function requests(store: Ledger, params: URLSearchParams): RequestList {
     rows,
     limit,
     scope,
-    (r) => requestView(store, r),
+    async (r) => await requestView(store, r),
     (r) => [r.audit_at, r.id],
   );
 }
-export function requestDetail(store: Ledger, recordId: number): RequestRow {
-  return boundedJson(requestView(store, existingRequest(store, recordId))) as RequestRow;
+export async function requestDetail(store: Ledger, recordId: number): Promise<RequestRow> {
+  return boundedJson(
+    await requestView(store, await existingRequest(store, recordId)),
+  ) as RequestRow;
 }
-export function lookup(store: Ledger, params: URLSearchParams): LookupResult {
+export async function lookup(store: Ledger, params: URLSearchParams): Promise<LookupResult> {
   const q = params.get('q');
   if (q === null || q.length === 0 || q.length > 512) bad();
-  const candidates = store.db
+  const candidates = await store.db
     .query<LookupResult['candidates'][number] & { report_started_at: number | null }, [string]>(
-      `SELECT r.id AS recordId,r.conversation_id AS conversationId,r.turn_index AS turnIndex,
-       s.group_id AS interactionId,r.source,r.received_at AS receivedAt,r.audit_at AS auditAt,r.report_started_at
+      `SELECT r.id AS "recordId",r.conversation_id AS "conversationId",r.turn_index AS "turnIndex",
+       s.group_id AS "interactionId",r.source,r.received_at AS "receivedAt",r.audit_at AS "auditAt",r.report_started_at
        FROM requests r LEFT JOIN interaction_steps s ON s.request_id=r.id
        WHERE r.host_request_id=? ORDER BY r.audit_at DESC,r.id DESC LIMIT 10`,
     )
@@ -621,13 +644,13 @@ export function lookup(store: Ledger, params: URLSearchParams): LookupResult {
     })),
   };
 }
-export function relations(
+export async function relations(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
   kind: 'branches' | 'subagents',
 ) {
-  existingConversation(store, conversationId);
+  await existingConversation(store, conversationId);
   const scope = `${kind}:${conversationId}`;
   const limit = integer(params.get('limit'), 50, 1, 50);
   const args: Args = [conversationId];
@@ -635,7 +658,7 @@ export function relations(
   if (params.has('cursor')) {
     const p = decode<unknown>(store, params.get('cursor')!, scope);
     numbers(p, 1);
-    existingConversation(store, p[0]!);
+    await existingConversation(store, p[0]!);
     cursorWhere = ' AND c.id>?';
     args.push(p[0]!);
   }
@@ -649,27 +672,26 @@ export function relations(
           WHERE parent.primary_conversation_id=?1
         )`
       : 't.subagent_of=? AND c.id=t.primary_conversation_id';
-  const rows = store.db
+  const rows = await store.db
     .query<ConversationDb, Args>(
       `${conversationSelect} WHERE ${condition}${cursorWhere} ORDER BY c.id LIMIT ?`,
     )
     .all(...args, limit + 1);
-  return page(
-    store,
-    rows,
-    limit,
-    scope,
-    (r) => rowView(store, r),
-    (r) => [r.id],
-  );
+  return page(store, rows, limit, scope, await prepareRowView(store, rows.slice(0, limit)), (r) => [
+    r.id,
+  ]);
 }
-export function conversationDetail(store: Ledger, conversationId: number): ConversationDetail {
-  const row = existingConversation(store, conversationId);
-  const conversation = rowView(store, row);
+export async function conversationDetail(
+  store: Ledger,
+  conversationId: number,
+): Promise<ConversationDetail> {
+  const row = await existingConversation(store, conversationId);
+  const view = await prepareRowView(store, [row]);
+  const conversation = view(row);
   // The activity window must also cover linked searches, including those with
   // a receipt fallback outside the first and last direct request times.
   if (conversation.searchCount) {
-    const bounds = store.db
+    const bounds = await store.db
       .query<{ first: number | null; last: number | null }, [number]>(
         `SELECT min(r.audit_at) AS first,max(r.audit_at) AS last
         FROM requests consumer JOIN search_links l ON l.consumer_record_id=consumer.id
@@ -679,28 +701,22 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
     conversation.firstAt = Math.min(conversation.firstAt, bounds?.first ?? conversation.firstAt);
     conversation.lastAt = Math.max(conversation.lastAt, bounds?.last ?? conversation.lastAt);
   }
-  const branches = relations(
-    store,
-    conversationId,
-    new URLSearchParams({ limit: '20' }),
-    'branches',
+  const branches = (
+    await relations(store, conversationId, new URLSearchParams({ limit: '20' }), 'branches')
   ).rows;
-  const subagents = relations(
-    store,
-    conversationId,
-    new URLSearchParams({ limit: '20' }),
-    'subagents',
+  const subagents = (
+    await relations(store, conversationId, new URLSearchParams({ limit: '20' }), 'subagents')
   ).rows;
   const forkTitle =
-    row.forked_from_conversation === null ? null : title(store, row.forked_from_conversation);
+    row.forked_from_conversation === null ? null : await title(store, row.forked_from_conversation);
   const forkExists =
     row.forked_from_conversation !== null &&
-    !!store.db
+    !!(await store.db
       .query('SELECT id FROM requests WHERE conversation_id=? AND turn_index=?')
-      .get(row.forked_from_conversation, row.forked_from_turn);
-  const parentTitle = row.subagent_of === null ? null : title(store, row.subagent_of);
+      .get(row.forked_from_conversation, row.forked_from_turn));
+  const parentTitle = row.parent_title;
   const declaredForkTitle =
-    row.forked_from_thread === null ? null : title(store, row.forked_from_thread);
+    row.forked_from_thread === null ? null : await title(store, row.forked_from_thread);
   const result: ConversationDetail = {
     conversation,
     forkedFrom:
@@ -719,23 +735,25 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
         removed: declaredForkTitle === null,
       },
     }),
-    branchesPreview: branches.map((r) => {
-      const atTurn = r.forkedFrom?.id === conversationId ? r.forkedFrom.turn : null;
-      const interaction =
-        atTurn === null
-          ? null
-          : store.db
-              .query<{ group_id: number }, [number, number]>(
-                'SELECT group_id FROM interaction_steps WHERE conversation_id=? AND turn_index=?',
-              )
-              .get(conversationId, atTurn);
-      return {
-        atTurn,
-        ...(interaction && { interactionId: interaction.group_id }),
-        id: r.id,
-        title: r.title,
-      };
-    }),
+    branchesPreview: await Promise.all(
+      branches.map(async (r) => {
+        const atTurn = r.forkedFrom?.id === conversationId ? r.forkedFrom.turn : null;
+        const interaction =
+          atTurn === null
+            ? null
+            : await store.db
+                .query<{ group_id: number }, [number, number]>(
+                  'SELECT group_id FROM interaction_steps WHERE conversation_id=? AND turn_index=?',
+                )
+                .get(conversationId, atTurn);
+        return {
+          atTurn,
+          ...(interaction && { interactionId: interaction.group_id }),
+          id: r.id,
+          title: r.title,
+        };
+      }),
+    ),
     branchCount: conversation.branchCount,
     subagentOf:
       row.subagent_of === null
@@ -744,11 +762,13 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
     subagentsPreview: subagents.map((r) => ({ id: r.id, title: r.title, agentName: r.agentName })),
     subagentCount: row.subagent_count,
     lastTurnIndex:
-      store.db
-        .query<{ last: number | null }, [number]>(
-          'SELECT max(turn_index) AS last FROM requests WHERE conversation_id=?',
-        )
-        .get(conversationId)?.last ?? null,
+      (
+        await store.db
+          .query<{ last: number | null }, [number]>(
+            'SELECT max(turn_index) AS last FROM requests WHERE conversation_id=?',
+          )
+          .get(conversationId)
+      )?.last ?? null,
   };
   while (
     bytes(result) > CONTENT_BUDGET &&
@@ -760,8 +780,8 @@ export function conversationDetail(store: Ledger, conversationId: number): Conve
   }
   return boundedJson(result) as ConversationDetail;
 }
-function start(store: Ledger, conversationId: number, params: URLSearchParams) {
-  existingConversation(store, conversationId);
+async function start(store: Ledger, conversationId: number, params: URLSearchParams) {
+  await existingConversation(store, conversationId);
   if (params.has('cursor') && (params.has('startTurn') || params.has('fromTurn'))) bad();
   if (params.has('startTurn') && params.has('fromTurn')) bad();
   // fromTurn: the first existing turn at or after n (retention can leave gaps); no 404.
@@ -769,33 +789,37 @@ function start(store: Ledger, conversationId: number, params: URLSearchParams) {
   if (!params.has('startTurn')) return 0;
   const turn = integer(params.get('startTurn'), 0, 1);
   if (
-    !store.db
+    !(await store.db
       .query('SELECT id FROM requests WHERE conversation_id=? AND turn_index=?')
-      .get(conversationId, turn)
+      .get(conversationId, turn))
   )
     throw new LedgerError(404, 'turn_not_found');
   return turn;
 }
-export function turns(store: Ledger, conversationId: number, params: URLSearchParams): TurnList {
-  let after = start(store, conversationId, params);
+export async function turns(
+  store: Ledger,
+  conversationId: number,
+  params: URLSearchParams,
+): Promise<TurnList> {
+  let after = await start(store, conversationId, params);
   const scope = `turns:${conversationId}`;
   let inclusive = after !== 0;
   const limit = integer(params.get('limit'), 50, 1, 100);
   if (params.has('cursor')) {
     const p = decode<unknown>(store, params.get('cursor')!, scope);
     numbers(p, 2);
-    const record = existingRequest(store, p[1]!);
+    const record = await existingRequest(store, p[1]!);
     if (record.conversation_id !== conversationId || record.turn_index !== p[0])
       bad('invalid_cursor');
     after = p[0]!;
     inclusive = false;
   }
-  const rows = store.db
+  const rows = await store.db
     .query<RequestDb, [number, number, number]>(
       `SELECT ${requestColumns} FROM requests r WHERE conversation_id=? AND turn_index${inclusive ? '>=' : '>'}? ORDER BY turn_index LIMIT ?`,
     )
     .all(conversationId, after, limit + 1);
-  const result = page(store, rows, limit, scope, turnView, (r) => [r.turn_index, r.id]);
+  const result = await page(store, rows, limit, scope, turnView, (r) => [r.turn_index, r.id]);
   return { turns: result.rows, cursor: result.cursor };
 }
 
@@ -822,17 +846,17 @@ function activityRootsSql(fields: string) {
       AND r.audit_at BETWEEN ?2 AND ?3`;
 }
 
-export function conversationActivity(
+export async function conversationActivity(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
-): ConversationActivity | ConversationActivityTurns {
+): Promise<ConversationActivity | ConversationActivityTurns> {
   const { from, to, zone, clock } = activityRange(params);
   const metric = activityMetric(params);
   const date = params.get('date');
   const hour = integer(params.get('hour'), -1, 0, 23);
   const cursor = params.get('cursor');
-  existingConversation(store, conversationId);
+  await existingConversation(store, conversationId);
 
   if (date === null && hour === -1) {
     if (cursor !== null || params.has('limit')) bad();
@@ -841,7 +865,7 @@ export function conversationActivity(
         ${activityRootsSql(`r.id,r.audit_at,r.report_started_at,${activityMetricColumns(metric, 'r.conversation_id IS NOT NULL')}`)}
       ) ORDER BY audit_at,id`,
     );
-    return activityDays(clock, rows.iterate(conversationId, from, to), metric);
+    return activityDays(clock, await rows.all(conversationId, from, to), metric);
   }
 
   if (date === null || hour === -1 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) bad();
@@ -860,13 +884,13 @@ export function conversationActivity(
     const position = decode<unknown>(store, cursor, scope);
     numbers(position, 2);
     [afterAt, afterId] = position as [number, number];
-    const row = existingRequest(store, afterId);
+    const row = await existingRequest(store, afterId);
     const linked =
       row.conversation_id === null &&
-      store.db
+      (await store.db
         .query(`SELECT 1 FROM search_links l JOIN requests r ON r.id=l.consumer_record_id
         WHERE l.search_record_id=? AND r.conversation_id=?`)
-        .get(afterId, conversationId);
+        .get(afterId, conversationId));
     if (
       row.audit_at !== afterAt ||
       (!linked && (row.conversation_id !== conversationId || !row.turn_index))
@@ -879,13 +903,13 @@ export function conversationActivity(
     ) WHERE (audit_at,id)>(?4,?5) ORDER BY audit_at,id`,
   );
   const rows: ActivityTurnDb[] = [];
-  for (const row of candidates.iterate(conversationId, startAt, endAt, afterAt, afterId)) {
+  for (const row of await candidates.all(conversationId, startAt, endAt, afterAt, afterId)) {
     const bucket = activityBucket(clock, row.audit_at);
     if (bucket.date !== date || bucket.hour !== hour) continue;
     rows.push(row);
     if (rows.length > limit) break;
   }
-  const result = page(
+  const result = await page(
     store,
     rows,
     limit,
@@ -908,18 +932,19 @@ interface DisplayMessage {
   message: NormalizedMessage;
   leadingHistory: boolean;
 }
-export function normalizeRecord(store: Ledger, recordId: number) {
+export async function normalizeRecord(store: Ledger, recordId: number) {
+  const bytes = await store.restore(recordId);
   let envelope: Envelope;
   try {
-    envelope = JSON.parse(new TextDecoder().decode(store.restore(recordId)));
+    envelope = JSON.parse(new TextDecoder().decode(bytes));
   } catch (error) {
     if (error instanceof LedgerError) throw error;
     throw new LedgerError(500, 'invalid_stored_json');
   }
   return normalizeEnvelope(envelope);
 }
-function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
-  const normalized = normalizeRecord(store, row.id);
+async function messages(store: Ledger, row: RequestDb): Promise<DisplayMessage[]> {
+  const normalized = await normalizeRecord(store, row.id);
   const coverage = row.parent_coverage ?? 0;
   return [
     ...normalized.input.slice(coverage).map((message) => ({
@@ -930,23 +955,27 @@ function messages(store: Ledger, row: RequestDb): DisplayMessage[] {
   ];
 }
 
-function processMessages(
+async function processMessages(
   store: Ledger,
   row: RequestDb,
   presentation: InteractionPresentation,
-): DisplayMessage[] {
-  const normalized = normalizeRecord(store, row.id);
-  const visible = timelineMessageIds(store, presentation, row.id);
-  const input = processInputs(store.db, normalized, row).filter((message) =>
-    isProcessInputVisible(
-      store,
-      row.id,
-      message.index,
-      replayKey(message),
-      visible,
-      presentation.useStarts,
-    ),
-  );
+): Promise<DisplayMessage[]> {
+  const normalized = await normalizeRecord(store, row.id);
+  const visible = await timelineMessageIds(store, presentation, row.id);
+  const input: NormalizedMessage[] = [];
+  for (const message of await processInputs(store.db, normalized, row)) {
+    if (
+      await isProcessInputVisible(
+        store,
+        row.id,
+        message.index,
+        replayKey(message),
+        visible,
+        presentation.useStarts,
+      )
+    )
+      input.push(message);
+  }
   const output = normalized.output.filter((message) => !visible.has(`output:${message.index}`));
   return [...input, ...output].map((message) => ({ message, leadingHistory: false }));
 }
@@ -995,7 +1024,7 @@ function renderTextChunk(
     throw new LedgerError(413, 'response_too_large');
   return result;
 }
-export function textContinuation(store: Ledger, token: string): TextChunk {
+export async function textContinuation(store: Ledger, token: string): Promise<TextChunk> {
   const p = decode<unknown>(store, token, 'text');
   if (
     !Array.isArray(p) ||
@@ -1023,16 +1052,16 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
     if (!Number.isSafeInteger(p[i]) || p[i] < 0) bad('invalid_continuation');
   const position = p as TextPosition;
   const [recordId, side, index, part, , view, viewEvidence] = position;
-  const row = existingRequest(store, recordId);
+  const row = await existingRequest(store, recordId);
   if (view === 'input-context' && typeof viewEvidence === 'number') {
     if (
-      !store.db
+      !(await store.db
         .query(`SELECT 1 FROM interaction_input_context
           WHERE request_id=? AND prompt_index=? AND message_index=? AND part_index=?`)
-        .get(recordId, viewEvidence, index, part)
+        .get(recordId, viewEvidence, index, part))
     )
       throw new LedgerError(404, 'message_not_found');
-    const context = normalizeRecord(store, recordId).input[index]?.inputContext?.find(
+    const context = (await normalizeRecord(store, recordId)).input[index]?.inputContext?.find(
       ({ partIndex }) => partIndex === part,
     );
     if (context === undefined) throw new LedgerError(404, 'message_not_found');
@@ -1040,23 +1069,24 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
   }
   if (view === 'interaction') {
     if (
-      !store.db
+      !(await store.db
         .query(
           'SELECT 1 FROM interaction_messages WHERE request_id=? AND side=? AND message_index=?',
         )
-        .get(recordId, side, index)
+        .get(recordId, side, index))
     )
       throw new LedgerError(404, 'message_not_found');
-    const replay = viewEvidence === undefined ? null : replyReplaySource(store.db, recordId, index);
+    const replay =
+      viewEvidence === undefined ? null : await replyReplaySource(store.db, recordId, index);
     if (viewEvidence !== undefined && replay?.digest !== viewEvidence)
       throw new LedgerError(404, 'message_not_found');
     const message = replay
-      ? normalizeRecord(store, replay.request_id).input[replay.message_index]
-      : normalizeRecord(store, recordId)[side][index];
+      ? (await normalizeRecord(store, replay.request_id)).input[replay.message_index]
+      : (await normalizeRecord(store, recordId))[side][index];
     if (!message) throw new LedgerError(404, 'message_not_found');
     return renderTextChunk(store, position, interactionText(message), CONTENT_BUDGET);
   }
-  const message = normalizeRecord(store, row.id)[side][index];
+  const message = (await normalizeRecord(store, row.id))[side][index];
   if (!message) throw new LedgerError(404, 'message_not_found');
   const text = message.parts[part]?.text;
   if (text === undefined) bad('invalid_continuation');
@@ -1065,22 +1095,22 @@ export function textContinuation(store: Ledger, token: string): TextChunk {
 // Cursor position describes the NEXT descriptor. stage: 0 reset, 1 turn,
 // 2 message header, 3 first part chunk. A chunk always advances to the next part.
 type FragmentPosition = [number, number, number, number, number]; // record,turn,stage,message,part
-export function fragments(
+export async function fragments(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
-): FragmentPage {
-  const first = start(store, conversationId, params);
-  return fragmentPage(store, conversationId, first, params.get('cursor'));
+): Promise<FragmentPage> {
+  const first = await start(store, conversationId, params);
+  return await fragmentPage(store, conversationId, first, params.get('cursor'));
 }
-function interactionRequestList(
+async function interactionRequestList(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
-): TurnList {
+): Promise<TurnList> {
   const groupId = integer(params.get('interaction'), 0, 1);
   if (!groupId || params.has('anchor') || params.has('turn')) bad();
-  existingInteraction(store, conversationId, groupId);
+  await existingInteraction(store, conversationId, groupId);
   const limit = integer(params.get('limit'), 30, 1, 50);
   const scope = `interaction-requests:${conversationId}:${groupId}`;
   let after = 0;
@@ -1090,30 +1120,34 @@ function interactionRequestList(
     numbers(position, 1);
     after = position[0]!;
   }
-  const rows = store.db
+  const rows = await store.db
     .query<RequestDb, [number, number, number]>(
       `SELECT ${requestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
      WHERE s.group_id=? AND s.turn_index>? ORDER BY s.turn_index LIMIT ?`,
     )
     .all(groupId, after, limit + 1);
-  const result = page(store, rows, limit, scope, turnView, (row) => [row.turn_index]);
+  const result = await page(store, rows, limit, scope, turnView, (row) => [row.turn_index]);
   return { turns: result.rows, cursor: result.cursor };
 }
 
 type FragmentView = 'full' | 'process' | 'input' | 'history';
 
-function requestInput(store: Ledger, row: RequestDb, history: boolean): DisplayMessage[] {
-  const normalized = normalizeRecord(store, row.id);
-  const boundary = requestHistoryBoundary(store.db, normalized, row);
+async function requestInput(
+  store: Ledger,
+  row: RequestDb,
+  history: boolean,
+): Promise<DisplayMessage[]> {
+  const normalized = await normalizeRecord(store, row.id);
+  const boundary = await requestHistoryBoundary(store.db, normalized, row);
   const items = history ? normalized.input.slice(0, boundary) : normalized.input.slice(boundary);
   return items.map((message) => ({ message, leadingHistory: history }));
 }
 
-export function interactionSteps(
+export async function interactionSteps(
   store: Ledger,
   conversationId: number,
   params: URLSearchParams,
-): FragmentPage {
+): Promise<FragmentPage> {
   const groupId = integer(params.get('interaction'), 0, 1);
   const view = params.get('view') ?? 'full';
   if (view !== 'full' && view !== 'process' && view !== 'input' && view !== 'history') bad();
@@ -1125,20 +1159,20 @@ export function interactionSteps(
     (single ? !first || params.has('anchor') : params.has('turn') || (first && cursor !== null))
   )
     bad();
-  existingInteraction(store, conversationId, groupId);
-  if (first && interactionAnchor(store, conversationId, first).id !== groupId)
+  await existingInteraction(store, conversationId, groupId);
+  if (first && (await interactionAnchor(store, conversationId, first)).id !== groupId)
     throw new LedgerError(404, 'turn_not_found');
-  return fragmentPage(store, conversationId, first, cursor, groupId, view);
+  return await fragmentPage(store, conversationId, first, cursor, groupId, view);
 }
 
-function fragmentPage(
+async function fragmentPage(
   store: Ledger,
   conversationId: number,
   first: number,
   cursor: string | null,
   groupId?: number,
   view: FragmentView = 'full',
-): FragmentPage {
+): Promise<FragmentPage> {
   const single = view === 'input' || view === 'history';
   const baseScope =
     groupId === undefined ? `fragments:${conversationId}` : `steps:${conversationId}:${groupId}`;
@@ -1147,9 +1181,12 @@ function fragmentPage(
   if (cursor !== null) {
     const p = decode<unknown>(store, cursor, scope);
     numbers(p, 5);
-    const row = existingRequest(store, p[0]!);
+    const row = await existingRequest(store, p[0]!);
     if (row.conversation_id !== conversationId || row.turn_index !== p[1]) bad('invalid_cursor');
-    if (groupId !== undefined && interactionAnchor(store, conversationId, p[1]!).id !== groupId)
+    if (
+      groupId !== undefined &&
+      (await interactionAnchor(store, conversationId, p[1]!)).id !== groupId
+    )
       bad('invalid_cursor');
     if (p[2]! > 3) bad('invalid_cursor');
     position = p as FragmentPosition;
@@ -1158,18 +1195,19 @@ function fragmentPage(
   const lower = position?.[1] ?? first;
   const rows =
     groupId === undefined
-      ? store.db
+      ? await store.db
           .query<RequestDb, [number, number]>(
-            `SELECT ${requestColumns} FROM requests r WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index`,
+            `SELECT ${requestColumns} FROM requests r WHERE conversation_id=? AND turn_index>=? ORDER BY turn_index LIMIT 201`,
           )
-          .iterate(conversationId, lower)
-      : store.db
+          .all(conversationId, lower)
+      : await store.db
           .query<RequestDb, [number, number]>(
             `SELECT ${requestColumns} FROM interaction_steps s JOIN requests r ON r.id=s.request_id
-             WHERE s.group_id=? AND s.turn_index${single ? '=' : '>='}? ORDER BY s.turn_index`,
+             WHERE s.group_id=? AND s.turn_index${single ? '=' : '>='}? ORDER BY s.turn_index LIMIT 9`,
           )
-          .iterate(groupId, lower);
-  const presentation = view === 'process' ? interactionPresentation(store, groupId!) : undefined;
+          .all(groupId, lower);
+  const presentation =
+    view === 'process' ? await interactionPresentation(store, groupId!) : undefined;
   let restored = 0;
   for (const row of rows) {
     // Even a page of tiny requests has a fixed upper bound on archive restores.
@@ -1181,10 +1219,10 @@ function fragmentPage(
     let mi = position?.[0] === row.id ? position[3] : 0;
     let pi = position?.[0] === row.id ? position[4] : 0;
     const list = single
-      ? requestInput(store, row, view === 'history')
+      ? await requestInput(store, row, view === 'history')
       : presentation
-        ? processMessages(store, row, presentation)
-        : messages(store, row);
+        ? await processMessages(store, row, presentation)
+        : await messages(store, row);
     restored++;
     while (true) {
       let fragment: Fragment;
@@ -1208,7 +1246,7 @@ function fragmentPage(
         if (stage === 2) {
           const searches =
             m.side === 'input' && m.kind === 'tool_result'
-              ? messageSearches(store, row.id, m.index)
+              ? await messageSearches(store, row.id, m.index)
               : [];
           fragment = {
             type: 'message',
@@ -1303,60 +1341,60 @@ export type ConversationEndpoint =
   | 'requests'
   | 'request'
   | 'lookup';
-export function conversationHttp(
+export async function conversationHttp(
   request: Request,
   store: Ledger,
   endpoint: ConversationEndpoint,
   target?: string,
-): Response {
-  return adminHttp(request, store, endpoint, () => {
+): Promise<Response> {
+  return await adminHttp(request, store, endpoint, async () => {
     const params = new URL(request.url).searchParams;
     let result: unknown;
     switch (endpoint) {
       case 'conversations':
-        result = conversations(store, params);
+        result = await conversations(store, params);
         break;
       case 'models':
-        result = modelUsage(store, id(target ?? ''), params);
+        result = await modelUsage(store, id(target ?? ''), params);
         break;
       case 'detail':
-        result = conversationDetail(store, id(target ?? ''));
+        result = await conversationDetail(store, id(target ?? ''));
         break;
       case 'branches':
       case 'subagents':
-        result = relations(store, id(target ?? ''), params, endpoint);
+        result = await relations(store, id(target ?? ''), params, endpoint);
         break;
       case 'turns':
-        result = turns(store, id(target ?? ''), params);
+        result = await turns(store, id(target ?? ''), params);
         break;
       case 'interactions':
         result = params.has('messages')
-          ? interactionMessages(store, id(target ?? ''), params)
-          : interactions(store, id(target ?? ''), params);
+          ? await interactionMessages(store, id(target ?? ''), params)
+          : await interactions(store, id(target ?? ''), params);
         break;
       case 'steps':
         result =
           params.get('view') === 'requests'
-            ? interactionRequestList(store, id(target ?? ''), params)
-            : interactionSteps(store, id(target ?? ''), params);
+            ? await interactionRequestList(store, id(target ?? ''), params)
+            : await interactionSteps(store, id(target ?? ''), params);
         break;
       case 'activity':
-        result = conversationActivity(store, id(target ?? ''), params);
+        result = await conversationActivity(store, id(target ?? ''), params);
         break;
       case 'fragments':
-        result = fragments(store, id(target ?? ''), params);
+        result = await fragments(store, id(target ?? ''), params);
         break;
       case 'text':
-        result = textContinuation(store, target ?? '');
+        result = await textContinuation(store, target ?? '');
         break;
       case 'requests':
-        result = requests(store, params);
+        result = await requests(store, params);
         break;
       case 'request':
-        result = requestDetail(store, id(target ?? ''));
+        result = await requestDetail(store, id(target ?? ''));
         break;
       case 'lookup':
-        result = lookup(store, params);
+        result = await lookup(store, params);
         break;
     }
     return boundedJson(result);

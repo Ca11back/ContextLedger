@@ -734,19 +734,22 @@ function InheritedSteps({
   );
 }
 
+export function useInteractionWindow(id: number, start: ReadingStart, windowKey: string) {
+  return useInfiniteQuery(interactionsQuery(id, start, windowKey));
+}
+
 export function InteractionTranscript({
   detail,
   start,
   search,
-  windowKey,
+  query,
 }: {
   detail: ConversationDetail;
   start: ReadingStart;
   search: AppSearch;
-  windowKey: string;
+  query: ReturnType<typeof useInteractionWindow>;
 }) {
   const id = detail.conversation.id;
-  const query = useInfiniteQuery(interactionsQuery(id, start, windowKey));
   const { ref: threadRef, scroller, release } = useReadingPosition();
   const [raw, setRaw] = useState<{ recordId: number; title: string } | null>(null);
   const openRaw = useCallback<OpenRaw>((recordId, title) => setRaw({ recordId, title }), []);

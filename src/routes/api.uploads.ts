@@ -6,7 +6,11 @@ export const Route = createFileRoute('/api/uploads')({
   server: {
     handlers: {
       GET: ({ request }) =>
-        adminHttp(request, ledger(), 'uploads', () => boundedUploads(transport().list())),
+        adminHttp(request, ledger(), 'uploads', async () =>
+          boundedUploads(
+            await transport().list(new URL(request.url).searchParams.get('state') === 'partial'),
+          ),
+        ),
     },
   },
 });

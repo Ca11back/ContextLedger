@@ -1,14 +1,14 @@
-ARG BUN_IMAGE=oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b
+ARG BUN_IMAGE=oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
 FROM ${BUN_IMAGE}
 WORKDIR /app
 COPY dist ./dist
 COPY server.ts ./server.ts
-COPY src/server ./src/server
+COPY migrations ./migrations
 COPY LICENSE ./LICENSE
 COPY artifact-manifest.json ./artifact-manifest.json
-RUN mkdir -p /data && chown bun:bun /data
+
 USER bun
-ENV LEDGER_DATABASE=/data/ledger.sqlite LEDGER_HOST=0.0.0.0 PORT=3000 SQLITE_TMPDIR=/data
+ENV LEDGER_HOST=0.0.0.0 PORT=3000
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s CMD bun -e 'const r=await fetch("http://127.0.0.1:3000/healthz");process.exit(r.ok?0:1)'
 CMD ["bun", "run", "server.ts"]

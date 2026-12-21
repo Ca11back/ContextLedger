@@ -1,11 +1,10 @@
-import { afterEach, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, spyOn, test } from 'bun:test';
+import { bodySearch } from '../src/server/body-search';
 import { hash } from '../src/server/codec';
 import { ingestHttp } from '../src/server/http';
-import { Ledger } from '../src/server/storage';
+import { interactions } from '../src/server/interaction-api';
 import { Transport } from '../src/server/transport';
+import { Ledger } from './support/postgres';
 import {
   batches,
   literalManifest,
@@ -15,8 +14,6 @@ import {
   transfer,
 } from './transfer-helpers';
 
-const roots: string[] = [],
-  stores: Ledger[] = [];
 function env(messages: unknown = [], text = 'unique response ' + crypto.randomUUID()) {
   return {
     version: 2,
@@ -36,10 +33,8 @@ function env(messages: unknown = [], text = 'unique response ' + crypto.randomUU
   };
 }
 function setup(quota = 128 * 1024 * 1024) {
-  const dir = mkdtempSync(join(tmpdir(), 'ledger-wire-'));
-  roots.push(dir);
   const store = new Ledger({
-    database: join(dir, 'audit.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: quota,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 1048576,
@@ -49,7 +44,6 @@ function setup(quota = 128 * 1024 * 1024) {
     source: 'synthetic',
     maintenanceMs: 30000,
   });
-  stores.push(store);
   let now = Date.now();
   return {
     store,
@@ -75,10 +69,6 @@ async function finish(wire: Transport, t: Transfer, maxCalls = 100) {
   }
   return { state, calls, total };
 }
-afterEach(() => {
-  for (const s of stores.splice(0)) s.close();
-  for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
 test('single wire 3 path rejects direct envelopes, extra fields and wrong internalidentity', async () => {
   const { wire, store } = setup();
   const e = env();
@@ -87,8 +77,8 @@ test('single wire 3 path rejects direct envelopes, extra fields and wrong intern
   await expect(wire.receive(encode({ ...m, extra: 'bad' }))).rejects.toThrow('invalid_manifest');
   const wrong = { ...m, upload_id: crypto.randomUUID() };
   await expect(wire.receive(encode(wrong))).rejects.toThrow('invalid_envelope');
-  expect(store.metrics().records).toBe(0);
-  expect(wire.list().uploads.some((u: any) => u.state === 'failed')).toBe(true);
+  expect((await store.metrics()).records).toBe(0);
+  expect((await wire.list()).uploads.some((u: any) => u.state === 'failed')).toBe(true);
 });
 test('wire 3 rejects a legacy envelope and removed wrapper fields', async () => {
   const { wire, store } = setup();
@@ -105,7 +95,7 @@ test('wire 3 rejects a legacy envelope and removed wrapper fields', async () => 
       'invalid_envelope',
     );
   }
-  expect(store.storageSummary().records).toBe(0);
+  expect((await store.storageSummary()).records).toBe(0);
 });
 
 test('ingest reports supported versions only after authenticating an unsupported version request', async () => {
@@ -151,10 +141,10 @@ test('all-literal manifest proves exact whitespace/duplicate keys and exact mani
   const m = JSON.stringify(literalManifest(raw));
   const done: any = await wire.receive(encode(m));
   expect(done.state).toBe('complete');
-  expect(Buffer.from(store.restore(done.record_id)).toString()).toBe(raw);
+  expect(Buffer.from(await store.restore(done.record_id)).toString()).toBe(raw);
   expect((await wire.receive(encode(m))).record_id).toBe(done.record_id);
   await expect(wire.receive(encode(m + ' '))).rejects.toThrow('upload_id_conflict');
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await store.integrity()).mismatches).toBe(0);
 });
 test('flat partition preserves Unicode/escape bytes, nested subtree sequence and repeated smallitems', () => {
   const tools = Array.from({ length: 12 }, (_, i) => ({
@@ -189,17 +179,17 @@ test('missing-only upload is idempotent, immutable, refs count once and warmhist
   const first = transfer(env(content, 'one'.repeat(2000)));
   const result = await finish(wire, first);
   expect(result.state.state).toBe('complete');
-  expect(store.restore(result.state.record_id)).toEqual(encode(first.serialized));
+  expect(await store.restore(result.state.record_id)).toEqual(encode(first.serialized));
   const duplicate = await wire.receive(encode(first.manifestBody));
   expect(duplicate.record_id).toBe(result.state.record_id);
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await store.integrity()).mismatches).toBe(0);
   const warm = transfer(
     env([...content, { role: 'user', content: 'new tail' }], 'two'.repeat(2000)),
   );
   const second = await finish(wire, warm);
   expect(second.total).toBeLessThan(result.total / 3);
-  expect(store.metrics().records).toBe(2);
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await store.metrics()).records).toBe(2);
+  expect((await store.integrity()).mismatches).toBe(0);
   const bad = {
     wire_version: 3,
     op: 'objects',
@@ -217,7 +207,7 @@ test('bad pieces, conflicting length/manifest and invalid finalhash cannot publi
     wrong = JSON.parse(objectBody(t, [index]));
   wrong.objects[0].data += 'x';
   await expect(wire.receive(encode(wrong))).rejects.toThrow('object_hash_mismatch');
-  expect(store.metrics().records).toBe(0);
+  expect((await store.metrics()).records).toBe(0);
   const changed = { ...t.manifest, envelope_hash: '0'.repeat(64) };
   await expect(wire.receive(encode(changed))).rejects.toThrow('upload_id_conflict');
   const other = transfer(env([{ content: 'A'.repeat(3000) }]));
@@ -234,7 +224,7 @@ test('bad pieces, conflicting length/manifest and invalid finalhash cannot publi
       ),
     ),
   ).rejects.toThrow('body_integrity_error');
-  expect(store.metrics().records).toBe(0);
+  expect((await store.metrics()).records).toBe(0);
 });
 test('pending pins protect zero-root content until expiry, restart state resumes and TTL never resurrects', async () => {
   const s = setup();
@@ -242,18 +232,24 @@ test('pending pins protect zero-root content until expiry, restart state resumes
   const state: any = await s.wire.receive(encode(t.manifestBody));
   const first = state.missing[0];
   await s.wire.receive(encode(objectBody(t, [first])));
-  const present = t.objects[first].hash;
-  expect(s.store.db.query('SELECT 1 FROM objects WHERE hash=?').get(present)).toBeTruthy();
+  const present = t.objects[first]!.hash;
+  expect(
+    await s.store.db.query("SELECT 1 FROM objects WHERE encode(hash,'hex')=?").get(present),
+  ).toBeTruthy();
   await s.store.maintain();
-  expect(s.store.db.query('SELECT 1 FROM objects WHERE hash=?').get(present)).toBeTruthy();
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect(
+    await s.store.db.query("SELECT 1 FROM objects WHERE encode(hash,'hex')=?").get(present),
+  ).toBeTruthy();
+  expect((await s.store.integrity()).mismatches).toBe(0);
   const restarted = new Transport(s.store, s.wire.clock);
-  expect(restarted.state(t.manifest.upload_id).missing_count).toBeLessThan(t.refs.length);
+  expect((await restarted.state(t.manifest.upload_id)).missing_count).toBeLessThan(t.refs.length);
   s.advance(16 * 60_000);
   await restarted.maintain();
-  expect(s.store.db.query('SELECT 1 FROM objects WHERE hash=?').get(present)).toBeNull();
   expect(
-    restarted.list().uploads.find((u: any) => u.upload_id === t.manifest.upload_id)?.state,
+    await s.store.db.query("SELECT 1 FROM objects WHERE encode(hash,'hex')=?").get(present),
+  ).toBeNull();
+  expect(
+    (await restarted.list()).uploads.find((u: any) => u.upload_id === t.manifest.upload_id)?.state,
   ).toBe('expired');
   await expect(restarted.receive(encode(t.manifestBody))).rejects.toThrow('upload_expired');
 });
@@ -280,10 +276,10 @@ test('wire expiry collects only objects that lose their last pin', async () => {
   await wire.receive(encode(second.manifestBody));
   advance(14 * 60_000);
   expect((await wire.receive(encode(second.manifestBody))).state).toBe('partial');
-  const exists = store.db.query('SELECT 1 FROM objects WHERE hash=?');
-  expect(exists.get(first.objects[sharedIndex]!.hash)).toBeTruthy();
-  expect(exists.get(first.objects[uniqueIndex]!.hash)).toBeNull();
-  expect(() => wire.state(first.manifest.upload_id)).toThrow('upload_expired');
+  const exists = store.db.query("SELECT 1 FROM objects WHERE encode(hash,'hex')=?");
+  expect(await exists.get(first.objects[sharedIndex]!.hash)).toBeTruthy();
+  expect(await exists.get(first.objects[uniqueIndex]!.hash)).toBeNull();
+  await expect(async () => await wire.state(first.manifest.upload_id)).toThrow('upload_expired');
 });
 test('6-8MiB shared cold history converges across new IDs and own-response priority completes oldpartial', async () => {
   const s = setup();
@@ -322,19 +318,21 @@ test('6-8MiB shared cold history converges across new IDs and own-response prior
       old = { id: t.manifest.upload_id, hash: t.manifest.envelope_hash, text: t.serialized };
     s.advance(20_000);
     if (
-      s.store.metrics().records > 0 &&
-      s.wire.list().uploads.some((u: any) => u.upload_id === old.id && u.state === 'complete')
+      (await s.store.metrics()).records > 0 &&
+      (await s.wire.list()).uploads.some(
+        (u: any) => u.upload_id === old.id && u.state === 'complete',
+      )
     )
       break;
   }
   expect(rounds).toBeLessThan(7);
-  const row = s.wire.list().uploads.find((u: any) => u.upload_id === old.id)!;
+  const row = (await s.wire.list()).uploads.find((u: any) => u.upload_id === old.id)!;
   expect(row.state).toBe('complete');
-  expect(hash(s.store.restore(Number(row.record_id)))).toBe(old.hash);
-  expect(Buffer.from(s.store.restore(Number(row.record_id))).toString()).toBe(old.text);
+  expect(hash(await s.store.restore(Number(row.record_id)))).toBe(old.hash);
+  expect(Buffer.from(await s.store.restore(Number(row.record_id))).toString()).toBe(old.text);
   expect(row.completed_by_upload_id).not.toBeNull();
   expect(total).toBeGreaterThan(6 * 1024 * 1024);
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect((await s.store.integrity()).mismatches).toBe(0);
 });
 test('staging activecount, declared reservation, wire and manifest bounds are enforced', async () => {
   const { wire } = setup();
@@ -367,8 +365,8 @@ test('declared reconstructed envelope above 32MiB returns 413 without staging', 
     status: 413,
     code: 'envelope_too_large',
   });
-  expect(wire.list().uploads).toEqual([]);
-  expect(store.metrics().records).toBe(0);
+  expect((await wire.list()).uploads).toEqual([]);
+  expect((await store.metrics()).records).toBe(0);
 });
 test('impossible staging admission cannot evict retained complete evidence first', async () => {
   const { wire, store } = setup(4 * 1024 * 1024);
@@ -377,7 +375,7 @@ test('impossible staging admission cannot evict retained complete evidence first
       encode(env([], Buffer.from(crypto.getRandomValues(new Uint8Array(8000))).toString('base64'))),
       { forceWhole: true },
     );
-  const retained = store.metrics().records;
+  const retained = (await store.metrics()).records;
   const reservation = {
     ...literalManifest(JSON.stringify(env())),
     recipe: [
@@ -390,21 +388,21 @@ test('impossible staging admission cannot evict retained complete evidence first
     status: 507,
     code: 'staging_limit',
   });
-  expect(store.metrics().records).toBe(retained);
+  expect((await store.metrics()).records).toBe(retained);
   const staged = (n: number) => ({
     ...literalManifest(JSON.stringify(env())),
     recipe: [['r', hash('absent-' + n), 3000]],
     envelope_bytes: 3000,
   });
   for (let i = 0; i < 16; i++) await wire.receive(encode(staged(i)));
-  const before = store.metrics().records;
+  const before = (await store.metrics()).records;
   const oversized = literalManifest(JSON.stringify(env([], 'x'.repeat(250000))));
   await expect(wire.receive(encode(oversized))).rejects.toMatchObject({
     status: 507,
     code: 'staging_limit',
   });
-  expect(store.metrics().records).toBe(before);
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await store.metrics()).records).toBe(before);
+  expect((await store.integrity()).mismatches).toBe(0);
 });
 test('terminal receipts with tied timestamps cannot turn a committed root ACK into404', async () => {
   const { wire, store } = setup();
@@ -413,9 +411,9 @@ test('terminal receipts with tied timestamps cannot turn a committed root ACK in
     const result = await wire.receive(encode(literalManifest(JSON.stringify(e))));
     expect(result.state).toBe('complete');
   }
-  expect(wire.list().uploads.length).toBe(100);
-  expect(store.metrics().records).toBe(105);
-  expect(store.integrity().mismatches).toBe(0);
+  expect((await wire.list()).uploads.length).toBe(100);
+  expect((await store.metrics()).records).toBe(105);
+  expect((await store.integrity()).mismatches).toBe(0);
 });
 test('only current and one older ready candidate finalize per request or maintenancepass', async () => {
   const s = setup();
@@ -432,11 +430,11 @@ test('only current and one older ready candidate finalize per request or mainten
       ),
     ),
   );
-  expect(s.store.metrics().records).toBe(2);
+  expect((await s.store.metrics()).records).toBe(2);
   await s.wire.maintain();
-  expect(s.store.metrics().records).toBe(3);
+  expect((await s.store.metrics()).records).toBe(3);
   await s.wire.maintain();
-  expect(s.store.metrics().records).toBe(4);
+  expect((await s.store.metrics()).records).toBe(4);
 });
 test('pending pin survives removal of the last complete root then transfers reachability atomically', async () => {
   const s = setup();
@@ -447,26 +445,31 @@ test('pending pin survives removal of the last complete root then transfers reac
   );
   const staged: any = await s.wire.receive(encode(next.manifestBody));
   expect(staged.state).toBe('partial');
-  s.store.db.exec('UPDATE requests SET received_at=0');
+  await s.store.db.exec('UPDATE requests SET received_at=0');
   s.store.config.maxAgeDays = 1;
   await s.store.maintain();
-  expect(() => s.store.restore(complete.state.record_id)).toThrow('record_not_found');
+  await expect(async () => await s.store.restore(complete.state.record_id)).toThrow(
+    'record_not_found',
+  );
+  expect((await s.store.metrics()).allocated).toBe(0);
   const shared = initial.refs.filter(([h]) => next.refs.some(([other]) => other === h));
   expect(shared.length).toBeGreaterThan(0);
-  expect(
-    shared.every(
-      ([h]) => !!s.store.db.query('SELECT 1 FROM objects WHERE hash=? AND refcount=0').get(h),
-    ),
-  ).toBe(true);
+  for (const [h] of shared) {
+    expect(
+      await s.store.db
+        .query("SELECT 1 FROM objects WHERE hash=decode(?,'hex') AND refcount=0")
+        .get(h),
+    ).toBeTruthy();
+  }
   const finished = await finish(s.wire, next);
   expect(finished.state.state).toBe('complete');
-  expect(s.store.restore(finished.state.record_id)).toEqual(encode(next.serialized));
+  expect(await s.store.restore(finished.state.record_id)).toEqual(encode(next.serialized));
   expect(
-    s.store.db
+    await s.store.db
       .query('SELECT count(*) n FROM pending_pins WHERE upload_id=?')
       .get(next.manifest.upload_id),
   ).toEqual({ n: 0 });
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect((await s.store.integrity()).mismatches).toBe(0);
 });
 test('TTLprogress renews only newpieces, caps at onehour and late history starts cold', async () => {
   const s = setup();
@@ -477,15 +480,15 @@ test('TTLprogress renews only newpieces, caps at onehour and late history starts
     ),
   );
   await s.wire.receive(encode(t.manifestBody));
-  const start = (s.wire.list().uploads[0]!.expires_at as number) - 900000;
+  const start = ((await s.wire.list()).uploads[0]!.expires_at as number) - 900000;
   for (let i = 0; i < 5; i++) {
     s.advance(10 * 60000);
     await s.wire.receive(encode(objectBody(t, [i])));
-    expect(s.wire.list().uploads[0]!.expires_at).toBeLessThanOrEqual(start + 3600000);
+    expect((await s.wire.list()).uploads[0]!.expires_at).toBeLessThanOrEqual(start + 3600000);
   }
-  const expires = s.wire.list().uploads[0]!.expires_at;
+  const expires = (await s.wire.list()).uploads[0]!.expires_at;
   await s.wire.receive(encode(objectBody(t, [0])));
-  expect(s.wire.list().uploads[0]!.expires_at).toBe(expires);
+  expect((await s.wire.list()).uploads[0]!.expires_at).toBe(expires);
   s.advance(16 * 60000);
   await s.wire.maintain();
   const fresh = transfer(
@@ -520,9 +523,9 @@ test('concurrent manifests sharing objects and receivedbatches preserve rootcoun
       ),
     ),
   ]);
-  expect(s.store.metrics().records).toBe(2);
-  expect(s.store.integrity().mismatches).toBe(0);
-  expect(s.store.db.query('SELECT count(*) n FROM pending_pins').get()).toEqual({ n: 0 });
+  expect((await s.store.metrics()).records).toBe(2);
+  expect((await s.store.integrity()).mismatches).toBe(0);
+  expect(await s.store.db.query('SELECT count(*) n FROM pending_pins').get()).toEqual({ n: 0 });
 });
 test('terminal metadata is bounded to newest100 and24hours, hints stayexplicitlyunverified', async () => {
   const s = setup();
@@ -532,13 +535,13 @@ test('terminal metadata is bounded to newest100 and24hours, hints stayexplicitly
     s.advance(1);
   }
   await s.wire.maintain();
-  expect(s.wire.list().uploads.length).toBe(100);
+  expect((await s.wire.list()).uploads.length).toBe(100);
   s.advance(25 * 3600000);
   await s.wire.maintain();
-  expect(s.wire.list().uploads.length).toBe(0);
+  expect((await s.wire.list()).uploads.length).toBe(0);
   const t = transfer(env([{ content: 'later'.repeat(300) }]));
   await s.wire.receive(encode(t.manifestBody));
-  expect(s.wire.list().uploads[0]!.hint_verified).toBe(false);
+  expect((await s.wire.list()).uploads[0]!.hint_verified).toBe(false);
 });
 test('fresh Ledger handle restores pendingpins after process-style close/reopen', async () => {
   const s = setup();
@@ -548,39 +551,36 @@ test('fresh Ledger handle restores pendingpins after process-style close/reopen'
   await s.wire.receive(encode(t.manifestBody));
   await s.wire.receive(encode(objectBody(t, [0])));
   const saved = s.store.config;
-  stores.splice(stores.indexOf(s.store), 1);
-  s.store.close();
+  await s.store.close();
   const reopened = new Ledger(saved);
-  stores.push(reopened);
   const wire = new Transport(reopened, s.wire.clock);
-  expect(wire.state(t.manifest.upload_id).state).toBe('partial');
+  expect((await wire.state(t.manifest.upload_id)).state).toBe('partial');
   const done = await finish(wire, t);
   expect(done.state.state).toBe('complete');
-  expect(reopened.restore(done.state.record_id)).toEqual(encode(t.serialized));
-  expect(reopened.integrity().mismatches).toBe(0);
+  expect(await reopened.restore(done.state.record_id)).toEqual(encode(t.serialized));
+  expect((await reopened.integrity()).mismatches).toBe(0);
 });
 test('invalid assembled JSON becomes terminalfailed and releases pins without a ready retryloop', async () => {
   const s = setup();
   const raw = '{"version":2';
   const m = literalManifest(raw, 'synthetic', crypto.randomUUID());
   await expect(s.wire.receive(encode(m))).rejects.toThrow('invalid_envelope');
-  expect(s.wire.list().uploads[0]!.state).toBe('failed');
-  expect(s.store.metrics().records).toBe(0);
-  expect(s.store.db.query('SELECT count(*) n FROM pending_pins').get()).toEqual({ n: 0 });
+  expect((await s.wire.list()).uploads[0]!.state).toBe('failed');
+  expect((await s.store.metrics()).records).toBe(0);
+  expect(await s.store.db.query('SELECT count(*) n FROM pending_pins').get()).toEqual({ n: 0 });
   await s.wire.maintain();
-  expect(s.store.metrics().records).toBe(0);
+  expect((await s.store.metrics()).records).toBe(0);
 });
 test('expiry during asynchronous final preparation cannot commit after TTL', async () => {
   const s = setup();
   const t = transfer(env([{ content: 'expire-during-final'.repeat(500) }]));
   await s.wire.receive(encode(t.manifestBody));
-  const original = s.store.prepareAdmission.bind(s.store);
-  let calls = 0;
-  s.store.prepareAdmission = async (...args: Parameters<Ledger['prepareAdmission']>) => {
-    calls++;
-    if (calls === 2) s.advance(16 * 60_000);
-    return original(...args);
-  };
+  const prepare = s.store.conversations.prepare.bind(s.store.conversations);
+  spyOn(s.store.conversations, 'prepare').mockImplementation(async (...args) => {
+    const prepared = await prepare(...args);
+    s.advance(16 * 60_000);
+    return prepared;
+  });
   await expect(
     s.wire.receive(
       encode(
@@ -591,20 +591,20 @@ test('expiry during asynchronous final preparation cannot commit after TTL', asy
       ),
     ),
   ).rejects.toThrow('upload_expired');
-  expect(s.store.metrics().records).toBe(0);
+  expect((await s.store.metrics()).records).toBe(0);
   await s.wire.maintain();
-  expect(s.wire.list().uploads[0]!.state).toBe('expired');
-  expect(s.store.metrics().objects).toBe(0);
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect((await s.wire.list()).uploads[0]!.state).toBe('expired');
+  expect((await s.store.metrics()).objects).toBe(0);
+  expect((await s.store.integrity()).mismatches).toBe(0);
 });
 test('healthy wire writes bypass administrative aggregates and retention work', async () => {
   const { store, wire } = setup();
   await store.maintain();
   const orphan = Buffer.from('synthetic unpinned object');
-  store.db
-    .query('INSERT INTO objects(hash,length,compressed,refcount) VALUES(?,?,?,0)')
+  await store.db
+    .query("INSERT INTO objects(hash,length,compressed,refcount) VALUES(decode(?,'hex'),?,?,0)")
     .run(hash(orphan), orphan.length, Bun.zstdCompressSync(orphan));
-  const exists = store.db.query('SELECT 1 FROM objects WHERE hash=?');
+  const exists = store.db.query("SELECT 1 FROM objects WHERE encode(hash,'hex')=?");
   const metrics = spyOn(store, 'metrics');
   const maintain = spyOn(store, 'maintain');
   const pending = transfer(env([{ content: 'shared'.repeat(500) }]));
@@ -612,12 +612,12 @@ test('healthy wire writes bypass administrative aggregates and retention work', 
     const done = await finish(wire, pending);
     expect(done.calls).toBeGreaterThan(1);
     expect(done.state.state).toBe('complete');
-    expect(store.restore(done.state.record_id)).toEqual(encode(pending.serialized));
+    expect(await store.restore(done.state.record_id)).toEqual(encode(pending.serialized));
     expect(metrics).not.toHaveBeenCalled();
     expect(maintain).not.toHaveBeenCalled();
-    expect(exists.get(hash(orphan))).toBeTruthy();
+    expect(await exists.get(hash(orphan))).toBeTruthy();
     await wire.maintain();
-    expect(exists.get(hash(orphan))).toBeNull();
+    expect(await exists.get(hash(orphan))).toBeNull();
     await store.maintain();
     expect(metrics).not.toHaveBeenCalled();
   } finally {
@@ -632,27 +632,31 @@ test('retained root preserves exactwire identity after terminalTTL and newest100
   const rootid = done.state.record_id;
   s.advance(25 * 3600000);
   await s.wire.maintain();
-  expect(s.wire.list().uploads.length).toBe(0);
+  expect((await s.wire.list()).uploads.length).toBe(0);
   const retried: any = await s.wire.receive(encode(t.manifestBody));
   expect(retried.state).toBe('complete');
   expect(retried.record_id).toBe(rootid);
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect((await s.store.integrity()).mismatches).toBe(0);
   await expect(s.wire.receive(encode(t.manifestBody + ' '))).rejects.toThrow('upload_id_conflict');
   for (let i = 0; i < 105; i++) {
     s.advance(1);
     const e = env();
     await s.wire.receive(encode(literalManifest(JSON.stringify(e))));
   }
-  expect(s.wire.list().uploads.some((u: any) => u.upload_id === t.manifest.upload_id)).toBe(false);
+  expect((await s.wire.list()).uploads.some((u: any) => u.upload_id === t.manifest.upload_id)).toBe(
+    false,
+  );
   const objectRetry = await s.wire.receive(encode(objectBody(t, [0])));
   expect(objectRetry.state).toBe('complete');
   expect(objectRetry.record_id).toBe(rootid);
-  expect(s.store.integrity().mismatches).toBe(0);
+  expect((await s.store.integrity()).mismatches).toBe(0);
   await expect(s.wire.receive(encode(t.manifestBody + ' '))).rejects.toThrow('upload_id_conflict');
-  const complete = s.wire.list().uploads.find((u: any) => u.upload_id === t.manifest.upload_id)!;
+  const complete = (await s.wire.list()).uploads.find(
+    (u: any) => u.upload_id === t.manifest.upload_id,
+  )!;
   expect(complete.missing_count).toBe(0);
   expect(complete.hint_verified).toBe(false);
-  expect(complete.completed_at).toBe(s.store.detail(rootid).meta.received_at);
+  expect(complete.completed_at).toBe((await s.store.detail(rootid)).meta.received_at);
 });
 test('small unique response inside a large literalrun still gets uploadpriority', () => {
   const e: any = env(
@@ -687,8 +691,103 @@ test('wire 3 accepts converted reports with client category while keeping hints 
   const { state, calls } = await finish(wire, t);
   expect(calls).toBeGreaterThan(1);
   expect(state.state).toBe('complete');
-  expect(store.restore(state.record_id)).toEqual(encode(t.serialized));
-  expect(store.db.query('SELECT protocol FROM requests WHERE id=?').get(state.record_id)).toEqual({
+  expect(await store.restore(state.record_id)).toEqual(encode(t.serialized));
+  expect(
+    await store.db.query('SELECT protocol FROM requests WHERE id=?').get(state.record_id),
+  ).toEqual({
     protocol: 'openai_responses',
   });
+});
+
+function chat(messages: unknown[], answer: string) {
+  return {
+    source: 'synthetic',
+    version: 2,
+    upload_id: crypto.randomUUID(),
+    context: { model: 'synthetic', format: 'openai' },
+    report: {
+      user: { id: 10, username: 'Demo' },
+      token: { id: 15, name: 'example' },
+      requestId: crypto.randomUUID(),
+      request: { body: { messages } },
+      response: {
+        status: 200,
+        body: {
+          choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+        },
+      },
+    },
+  };
+}
+
+test('wire projections tolerate lone surrogates and NUL while preserving original bytes', async () => {
+  const { store, wire } = setup();
+  const t = transfer(chat([{ role: 'user', content: 'input 😀\ud83d\0' }], 'output \udc00😀'));
+  t.manifest.hint.request_id = 'hint\0\ud83d😀';
+  t.manifestBody = JSON.stringify(t.manifest);
+  const { state } = await finish(wire, t);
+  expect(await store.restore(state.record_id)).toEqual(encode(t.serialized));
+  expect(
+    await store.db.query("SELECT hint::json->>'request_id' AS hint FROM uploads").get(),
+  ).toEqual({ hint: 'hint��😀' });
+  const row = await store.db
+    .query<{ cid: number }>('SELECT conversation_id AS cid FROM requests')
+    .get();
+  const page = await interactions(store, row!.cid, new URLSearchParams());
+  expect(JSON.stringify(page)).toContain('input 😀��');
+  expect(JSON.stringify(page)).toContain('output �😀');
+  for (const query of ['input', 'output'])
+    expect((await bodySearch(store, { query })).rows).toHaveLength(1);
+  expect((await store.integrity()).mismatches).toBe(0);
+});
+
+test('an assembled upload larger than the archive budget fails once and leaves old roots intact', async () => {
+  const { store, wire } = setup(2_000_000);
+  const seed = encode(chat([{ role: 'user', content: 'retained' }], 'old answer'));
+  const { id } = await store.ingest(seed);
+  // Reproduce a near-full archive without relying on exact compression ratios.
+  for (let i = 0; i < 310 && (await store.metrics()).allocated < 1_710_000; i++)
+    await store.ingest(
+      encode(chat([{ role: 'user', content: 'question ' + '1'.repeat(500) }], 'success')),
+    );
+  const before = await store.metrics();
+  expect(before.allocated).toBeGreaterThanOrEqual(1_710_000);
+  const t = transfer(
+    chat(
+      Array.from({ length: 2900 }, () => ({ role: 'user', content: 'x'.repeat(490) })),
+      'oversized',
+    ),
+  );
+  const partial = await wire.receive(encode(t.manifestBody));
+  expect(partial.state).toBe('partial');
+  expect(await store.metrics()).toEqual(before);
+  await expect(wire.receive(encode(objectBody(t, partial.missing)))).rejects.toThrow(
+    'record_exceeds_storage_budget',
+  );
+  expect((await wire.list()).uploads[0]).toMatchObject({
+    state: 'failed',
+    reason: 'record_exceeds_storage_budget',
+  });
+  expect(await store.db.query('SELECT count(*) n FROM pending_pins').get()).toEqual({ n: 0 });
+  await wire.maintain();
+  expect(await store.metrics()).toEqual(before);
+  expect(await store.restore(id)).toEqual(seed);
+  expect((await store.integrity()).mismatches).toBe(0);
+});
+
+test('upload indicator counts only pending uploads and fetches only their details', async () => {
+  const { wire } = setup();
+  const first = transfer(env([{ content: 'pending'.repeat(300) }]));
+  const second = transfer(env([{ content: 'complete'.repeat(300) }]));
+  await finish(wire, second);
+  expect(await wire.partialCount()).toBe(0);
+  expect((await wire.receive(encode(first.manifestBody))).state).toBe('partial');
+  expect(await wire.partialCount()).toBe(1);
+  expect((await wire.list(true)).uploads.map((row) => row.upload_id)).toEqual([
+    first.manifest.upload_id,
+  ]);
+  expect((await wire.list()).uploads).toHaveLength(2);
+  await finish(wire, first);
+  expect(await wire.partialCount()).toBe(0);
+  expect((await wire.list(true)).uploads).toEqual([]);
 });

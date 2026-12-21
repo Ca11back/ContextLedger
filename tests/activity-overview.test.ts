@@ -1,7 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { expect, test } from 'bun:test';
 import type {
   ActivityOverviewConversations,
   ActivityOverviewHeatmap,
@@ -18,13 +15,11 @@ import {
 import { activityOverviewHttp } from '../src/server/activity-overview';
 import { type ActivityDb, activityDays, activityRange } from '../src/server/activity-time';
 import { conversationHttp } from '../src/server/conversation-api';
-import { Ledger } from '../src/server/storage';
+import { Ledger } from './support/postgres';
 
-const fixtures: { store: Ledger; directory: string }[] = [];
 function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), 'ledger-activity-overview-'));
   const store = new Ledger({
-    database: join(directory, 'ledger.sqlite'),
+    database: crypto.randomUUID(),
     maxStorageBytes: 128 * 1024 * 1024,
     reserveBytes: 256 * 1024,
     maxBodyBytes: 1024 * 1024,
@@ -34,16 +29,8 @@ function fixture() {
     source: 'primary',
     maintenanceMs: 30_000,
   });
-  fixtures.push({ store, directory });
   return store;
 }
-
-afterEach(() => {
-  for (const { store, directory } of fixtures.splice(0)) {
-    store.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 interface RequestOptions {
   source?: string;
@@ -124,11 +111,11 @@ async function insert(
   };
   store.config.source = source;
   const { id } = await store.ingest(Buffer.from(JSON.stringify(envelope)), { receivedAt });
-  const row = store.db
+  const row = (await store.db
     .query<{ conversationId: number | null; turnIndex: number | null }, [number]>(
-      'SELECT conversation_id AS conversationId,turn_index AS turnIndex FROM requests WHERE id=?',
+      'SELECT conversation_id AS "conversationId",turn_index AS "turnIndex" FROM requests WHERE id=?',
     )
-    .get(id)!;
+    .get(id))!;
   return { ...row, receivedAt };
 }
 
@@ -148,14 +135,14 @@ const adminHeaders = {
   authorization: `Basic ${Buffer.from('admin:synthetic-admin-password').toString('base64')}`,
 };
 
-function activity(
+async function activity(
   store: Ledger,
   params: Record<string, string> | URLSearchParams,
   authenticated = true,
 ) {
   const query =
     params instanceof URLSearchParams ? params : new URLSearchParams({ ...range, ...params });
-  return activityOverviewHttp(
+  return await activityOverviewHttp(
     new Request(`http://local/api/activity?${query}`, {
       headers: authenticated ? adminHeaders : undefined,
     }),
@@ -215,7 +202,9 @@ test('activity overview scopes users and Keys and tallies sparse local dates and
     throw new Error('overview must only read indexed request metadata');
   };
 
-  expect(await boundedResponse<ActivityOverviewUsers>(activity(store, { view: 'users' }))).toEqual({
+  expect(
+    await boundedResponse<ActivityOverviewUsers>(await activity(store, { view: 'users' })),
+  ).toEqual({
     items: [
       { source: 'primary', userId: '10', label: 'Same name' },
       { source: 'primary', userId: null, label: '未知用户' },
@@ -225,7 +214,7 @@ test('activity overview scopes users and Keys and tallies sparse local dates and
     cursor: null,
   });
   expect(
-    await boundedResponse<ActivityOverviewKeys>(activity(store, { view: 'keys', ...user })),
+    await boundedResponse<ActivityOverviewKeys>(await activity(store, { view: 'keys', ...user })),
   ).toEqual({
     items: [
       { tokenId: null, label: '未知 Key', cost: archived(2) },
@@ -235,9 +224,9 @@ test('activity overview scopes users and Keys and tallies sparse local dates and
     cursor: null,
   });
 
-  const heatmap = (scope: Record<string, string> = {}) =>
+  const heatmap = async (scope: Record<string, string> = {}) =>
     boundedResponse<ActivityOverviewHeatmap>(
-      activity(store, { view: 'heatmap', ...user, ...scope }),
+      await activity(store, { view: 'heatmap', ...user, ...scope }),
     );
   const beforeChange = activityDay('2026-10-26', [9, 2]);
   const changeDay = activityDay('2026-11-01', [1, 2], [23, 1]);
@@ -277,10 +266,12 @@ test('overview selector pages stay within the JSON budget and retain exact posit
   for (const tokenId of keys) await insert(store, date, { tokenId, format: 'image' });
   for (const userId of users) await insert(store, date, { userId, format: 'image' });
 
-  const userPage = await boundedResponse<ActivityOverviewUsers>(activity(store, { view: 'users' }));
+  const userPage = await boundedResponse<ActivityOverviewUsers>(
+    await activity(store, { view: 'users' }),
+  );
   expect(userPage.items).toHaveLength(50);
   const userTail = await boundedResponse<ActivityOverviewUsers>(
-    activity(store, { view: 'users', cursor: userPage.cursor! }),
+    await activity(store, { view: 'users', cursor: userPage.cursor! }),
   );
   expect(userTail.cursor).toBeNull();
   expect([...userPage.items, ...userTail.items].map(({ userId }) => userId)).toEqual([
@@ -289,35 +280,38 @@ test('overview selector pages stay within the JSON budget and retain exact posit
   ]);
 
   const keyPage = await boundedResponse<ActivityOverviewKeys>(
-    activity(store, { view: 'keys', ...user }),
+    await activity(store, { view: 'keys', ...user }),
   );
   expect(keyPage.items).toHaveLength(50);
   const keyTail = await boundedResponse<ActivityOverviewKeys>(
-    activity(store, { view: 'keys', ...user, cursor: keyPage.cursor! }),
+    await activity(store, { view: 'keys', ...user, cursor: keyPage.cursor! }),
   );
   expect(keyTail.cursor).toBeNull();
   expect([...keyPage.items, ...keyTail.items].map(({ tokenId }) => tokenId)).toEqual(
     [...keys].reverse(),
   );
   const selected = await boundedResponse<ActivityOverviewKeys>(
-    activity(store, { view: 'keys', ...user, selectedTokenId: keys[0]! }),
+    await activity(store, { view: 'keys', ...user, selectedTokenId: keys[0]! }),
   );
   expect(selected.items).toEqual(keyPage.items);
   expect(selected.selected).toEqual(keyTail.items.at(-1));
-  expect(activity(store, { view: 'keys', ...user, cursor: userPage.cursor! }).status).toBe(400);
-  expect(
-    activity(store, { view: 'keys', ...user, userId: 'user1', cursor: keyPage.cursor! }).status,
-  ).toBe(400);
-
-  expect(activity(store, { view: 'users', zone: 'UTC', cursor: userPage.cursor! }).status).toBe(
+  expect((await activity(store, { view: 'keys', ...user, cursor: userPage.cursor! })).status).toBe(
     400,
   );
+  expect(
+    (await activity(store, { view: 'keys', ...user, userId: 'user1', cursor: keyPage.cursor! }))
+      .status,
+  ).toBe(400);
+
+  expect(
+    (await activity(store, { view: 'users', zone: 'UTC', cursor: userPage.cursor! })).status,
+  ).toBe(400);
 });
 
 test('overview authenticates all views and rejects invalid filters', async () => {
   const store = fixture();
   for (const view of ['users', 'keys', 'heatmap', 'conversations']) {
-    const response = activity(store, { view }, false);
+    const response = await activity(store, { view }, false);
     expect(response.status).toBe(401);
     expect(response.headers.get('cache-control')).toBe('no-store');
   }
@@ -363,7 +357,7 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     },
   ];
   for (const filters of invalidFilters) {
-    const response = activity(store, filters);
+    const response = await activity(store, filters);
     expect(response.status).toBe(400);
     expect(response.headers.get('cache-control')).toBe('no-store');
   }
@@ -374,9 +368,9 @@ test('overview authenticates all views and rejects invalid filters', async () =>
     sort: 'recent',
   });
   duplicateSort.append('sort', 'tokens');
-  expect(activity(store, duplicateSort).status).toBe(400);
+  expect((await activity(store, duplicateSort)).status).toBe(400);
   const empty = await boundedResponse<ActivityOverviewHeatmap>(
-    activity(store, {
+    await activity(store, {
       view: 'heatmap',
       ...user,
       from: String(MAX_ACTIVITY_TIMESTAMP),
@@ -421,9 +415,9 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
     throw new Error('rankings must only read indexed request metadata');
   };
   const date = { from: String(Date.parse(first)), to: String(Date.parse(last)) };
-  const get = (scope: Record<string, string> = {}) =>
+  const get = async (scope: Record<string, string> = {}) =>
     boundedResponse<ActivityOverviewConversations>(
-      activity(store, { view: 'conversations', ...user, ...date, ...scope }),
+      await activity(store, { view: 'conversations', ...user, ...date, ...scope }),
     );
   const keyScoped = await get({ tokenId: '20' });
   expect(keyScoped).toEqual({
@@ -444,7 +438,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
   });
   const reading = keyScoped.items[0]!;
   const interactions = await boundedResponse<InteractionList>(
-    conversationHttp(
+    await conversationHttp(
       new Request(
         `http://local/api/conversations/${reading.conversationId}/interactions?anchor=${reading.turnIndex}`,
         { headers: adminHeaders },
@@ -473,7 +467,7 @@ test('conversation rankings apply inclusive receipt bounds, identity and Key fil
   expect(await get({ tokenId: 'invalid' })).toEqual({ items: [], cost: archived(0) });
   expect(
     await boundedResponse<ActivityOverviewHeatmap>(
-      activity(store, { view: 'heatmap', ...user, ...date, tokenId: '' }),
+      await activity(store, { view: 'heatmap', ...user, ...date, tokenId: '' }),
     ),
   ).toEqual({ days: [activityDay('2026-11-01', [23, 2])] });
   const full = await get({ from: range.from, to: range.to, tokenId: '20' });
@@ -507,9 +501,9 @@ test('overview buckets reported starts and retains missing usage, known zero and
     from: String(startedAt),
     to: String(Date.parse('2026-11-01T06:15:00.000Z')),
   };
-  const heatmap = (metric: string) =>
+  const heatmap = async (metric: string) =>
     boundedResponse<ActivityOverviewHeatmap>(
-      activity(store, { view: 'heatmap', ...user, ...selectedDay, metric }),
+      await activity(store, { view: 'heatmap', ...user, ...selectedDay, metric }),
     );
   const tokens = (await heatmap('tokens')).days[0]!;
   expect(tokens.date).toBe('2026-11-01');
@@ -521,12 +515,12 @@ test('overview buckets reported starts and retains missing usage, known zero and
   expect(usd.metricHours?.[1]).toBe(0);
   expect(usd.missingHours?.[1]).toBe(1);
   const matched = await boundedResponse<ActivityOverviewConversations>(
-    activity(store, { view: 'conversations', ...user, ...selectedDay, sort: 'cost' }),
+    await activity(store, { view: 'conversations', ...user, ...selectedDay, sort: 'cost' }),
   );
   expect(
     matched.items.find(({ conversationId }) => conversationId === delayed.conversationId),
   ).toMatchObject({ lastAt: startedAt, timeSource: 'started' });
-  expect(activity(store, { view: 'heatmap', ...user, metric: 'input' }).status).toBe(400);
+  expect((await activity(store, { view: 'heatmap', ...user, metric: 'input' })).status).toBe(400);
 });
 
 test('94 dense days keep high-precision hourly USD responses within the response budget', () => {
@@ -566,7 +560,7 @@ test('conversation rankings cap results and titles and rank partial and complete
   const oldest = await insert(store, date, { thread: 'known-older', usage: known });
   const title = '"'.repeat(119);
   const newer = await insert(store, date, { thread: 'known-newer', usage: known });
-  store.db
+  await store.db
     .query('UPDATE conversations SET title=? WHERE id=?')
     .run(`${title}🧪${'x'.repeat(100_000)}`, newer.conversationId);
   const zero = await insert(store, date, { usage: { promptTokens: 0, completionTokens: 0 } });
@@ -576,9 +570,9 @@ test('conversation rankings cap results and titles and rank partial and complete
     usage: { promptTokens: 2_000, completionTokens: -1 },
   });
   const empty = await insert(store, date);
-  const get = (sort?: string) =>
+  const get = async (sort?: string) =>
     boundedResponse<ActivityOverviewConversations>(
-      activity(store, { view: 'conversations', ...user, ...(sort ? { sort } : {}) }),
+      await activity(store, { view: 'conversations', ...user, ...(sort ? { sort } : {}) }),
     );
   const recent = await get();
   expect(await get('recent')).toEqual(recent);
@@ -629,9 +623,9 @@ test('archived costs share the selected receipt day, keep same-name Keys separat
   await insert(store, '2026-11-02T05:00:00.001Z', { tokenId: '22', cost: { usd: 1 } });
 
   const day = { from: String(Date.parse(first)), to: String(Date.parse(last)) };
-  const ranking = (scope: Record<string, string>) =>
+  const ranking = async (scope: Record<string, string>) =>
     boundedResponse<ActivityOverviewConversations>(
-      activity(store, { view: 'conversations', ...user, ...scope, sort: 'cost' }),
+      await activity(store, { view: 'conversations', ...user, ...scope, sort: 'cost' }),
     );
   const dayKey = await ranking({ ...day, tokenId: '20' });
   expect(dayKey.cost).toEqual(archived(6, [28, 4], [0.875, 4]));
@@ -646,7 +640,7 @@ test('archived costs share the selected receipt day, keep same-name Keys separat
   expect((await ranking({})).cost).toEqual(archived(9, [39, 6], [1.875, 5]));
 
   const dayKeys = await boundedResponse<ActivityOverviewKeys>(
-    activity(store, { view: 'keys', ...user, costFrom: day.from, costTo: day.to }),
+    await activity(store, { view: 'keys', ...user, costFrom: day.from, costTo: day.to }),
   );
   expect(dayKeys.items).toEqual([
     { tokenId: '22', label: 'Same Key', cost: archived(0) },
@@ -666,7 +660,7 @@ test('unsafe quota or USD totals remain unavailable and unsafe quota sorts after
   });
   await insertConversation(store, date, { thread: 'overflows', cost: { quota: 1, usd: 1 } });
   const result = await boundedResponse<ActivityOverviewConversations>(
-    activity(store, { view: 'conversations', ...user, sort: 'cost' }),
+    await activity(store, { view: 'conversations', ...user, sort: 'cost' }),
   );
   expect(result.cost).toEqual(archived(3, [null, 3], [null, 3]));
   expect(result.items.map(({ conversationId, cost }) => [conversationId, cost])).toEqual([
@@ -688,7 +682,7 @@ test('conversation token rankings put complete and partial zero ahead of entirel
     usage: { promptTokens: -1, completionTokens: Number.MAX_SAFE_INTEGER + 1 },
   });
   const result = await boundedResponse<ActivityOverviewConversations>(
-    activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
+    await activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
   );
   expect(
     result.items.map(({ conversationId, totalTokens, missingUsageRequests }) => [
@@ -732,7 +726,7 @@ test('conversation rankings keep safely representable token sums and mark larger
   });
   await insert(store, date, { thread: 'partial-overflow', usage: { completionTokens: 1 } });
   const result = await boundedResponse<ActivityOverviewConversations>(
-    activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
+    await activity(store, { view: 'conversations', ...user, sort: 'tokens' }),
   );
   expect(
     result.items.map(({ conversationId, requestCount, totalTokens, missingUsageRequests }) => [
@@ -764,17 +758,70 @@ test('background work counts toward heatmaps and Key costs but never occupies a 
   });
   for (const sort of ['recent', 'tokens', 'cost']) {
     const result = await boundedResponse<ActivityOverviewConversations>(
-      activity(store, { view: 'conversations', ...user, sort }),
+      await activity(store, { view: 'conversations', ...user, sort }),
     );
     expect(result.items.map((item) => item.conversationId)).toEqual([chat.conversationId]);
   }
   const keys = await boundedResponse<ActivityOverviewKeys>(
-    activity(store, { view: 'keys', ...user }),
+    await activity(store, { view: 'keys', ...user }),
   );
   expect(keys.items[0]!.cost).toEqual(archived(2, [17, 2], [1.5, 2]));
   const heatmap = await boundedResponse<ActivityOverviewHeatmap>(
-    activity(store, { view: 'heatmap', ...user, metric: 'tokens' }),
+    await activity(store, { view: 'heatmap', ...user, metric: 'tokens' }),
   );
   expect(heatmap.days[0]?.hours[1]).toBe(2);
   expect(heatmap.days[0]?.metricHours?.[1]).toBe(20);
+});
+
+test('all retained history spans sparse years, paginates in local days and excludes expired items', async () => {
+  const store = fixture();
+  const all = (view: string, extra: Record<string, string> = {}) =>
+    activity(
+      store,
+      new URLSearchParams({
+        view,
+        zone: range.zone,
+        span: 'all',
+        ...(view !== 'users' && user),
+        ...extra,
+      }),
+    );
+  await insert(store, '2022-02-03T00:00:00Z', { tokenId: '25' });
+  await insert(store, '2026-11-01T05:15:00Z');
+  await insert(store, '2026-11-01T06:15:00Z');
+  expect((await boundedResponse<ActivityOverviewUsers>(await all('users'))).items.length).toBe(1);
+  expect((await boundedResponse<ActivityOverviewKeys>(await all('keys'))).items.length).toBe(2);
+  expect(
+    (await boundedResponse<ActivityOverviewConversations>(await all('conversations'))).cost
+      .requestCount,
+  ).toBe(3);
+  const first = await boundedResponse<ActivityOverviewHeatmap>(await all('heatmap'));
+  expect(first.days).toHaveLength(1);
+  expect(first.days[0]!.hours[1]).toBe(2);
+  expect(first.before).toBeNumber();
+  const next = await boundedResponse<ActivityOverviewHeatmap>(
+    await all('heatmap', { before: String(first.before) }),
+  );
+  expect(next.days.map((d) => d.date)).toEqual(['2022-02-02']);
+  expect(next.before).toBeUndefined();
+  expect((await all('heatmap', { from: '0' })).status).toBe(400);
+  expect((await all('users', { span: 'forever' })).status).toBe(400);
+  store.config.maxAgeDays = 90;
+  await store.maintain(Date.parse('2026-11-03T00:00:00Z'));
+  expect(
+    (await boundedResponse<ActivityOverviewHeatmap>(await all('heatmap'))).before,
+  ).toBeUndefined();
+});
+
+test('overview always works with a metadata-only archive and never reads content tables', async () => {
+  const store = fixture();
+  await insertConversation(store, '2026-11-01T04:00:00.000Z', { thread: 'metadata-only' });
+  // Make any accidental payload lookup or object scan fail at the SQL boundary.
+  await store.db.exec(
+    'ALTER TABLE request_payloads RENAME TO hidden_payloads; ALTER TABLE objects RENAME TO hidden_objects',
+  );
+  for (const view of ['users', 'keys', 'heatmap', 'conversations']) {
+    const result = await activity(store, { view, ...(view !== 'users' && user) });
+    expect(result.status).toBe(200);
+  }
 });

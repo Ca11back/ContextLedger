@@ -1,212 +1,50 @@
 # 部署和运维
 
-当前源码配套插件 0.3.7。下文示例使用[自行构建的镜像](#构建当前源码的运行镜像)。如使用 GHCR，请先核实具体版本和协议。
+ContextLedger 1.0.2 只使用 PostgreSQL。服务启动时按顺序执行镜像内的 SQL 迁移，完成后才开始监听。推荐给 CL 单独的 PostgreSQL 19 实例、卷和内存预算。new-api 只需通过 HTTP 与 CL 通信。
 
-## 快速开始
+**从 0.x 升级会中断历史连续性。** 1.0 没有 SQLite 驱动或自动导入器。需要旧数据时保留旧库和对应的旧服务版本，另行安排离线转换及核对。直接启动 1.0 会在新数据库中开始收录。回退到旧服务后，切换期间写入 PostgreSQL 的请求仍只保存在 PostgreSQL 中。
 
-下面假设 new-api 用 Docker Compose 部署，ContextLedger 加进同一个 Compose 文件。
+## 构建当前源码的运行镜像
 
-**1. 准备目录和配置**
-
-在 new-api 的 `docker-compose.yml` 旁边：
-
-```sh
-mkdir -p contextledger/data
-sudo chown 1000:1000 contextledger/data      # 镜像里以 UID 1000 运行
-sudo chmod 700 contextledger/data            # 数据库里是完整对话，别让其他账号读
-curl -fsSL -o contextledger/ledger.env https://raw.githubusercontent.com/Ca11back/ContextLedger/main/deploy/ledger.env.example
-chmod 600 contextledger/ledger.env
-```
-
-打开 `contextledger/ledger.env`，把密码和令牌换成你自己生成的（两个不能一样），例如用 `openssl rand -base64 24` 生成。
-
-**2. 加入 Compose**
-
-把下面这段加到 `services:` 下面，网络名换成 new-api 实际用的网络。完整示例见 [compose.example.yaml](compose.example.yaml)。
-
-```yaml
-  contextledger:
-    image: local/contextledger:0.9.1
-    container_name: contextledger
-    restart: unless-stopped
-    networks:
-      - default                          # 换成 new-api 所在的网络
-    ports:
-      - "127.0.0.1:18740:3000"           # 只在本机开放
-    env_file:
-      - ./contextledger/ledger.env
-    volumes:
-      - ./contextledger/data:/data
-```
-
-启动：
-
-```sh
-docker compose up -d contextledger
-docker compose ps contextledger          # 状态变成 healthy 就是启动好了
-curl -fsS http://127.0.0.1:18740/healthz # 显示版本号和支持的协议版本
-```
-
-**3. 配置插件**
-
-在 new-api 后台安装 ContextLedger 插件，新建一个请求处理实例：
-
-- 接收地址：`http://contextledger:3000/api/ingest`
-- 上传令牌：`ledger.env` 里的 `LEDGER_INGEST_TOKEN`
-- 来源名称：`ledger.env` 里的 `LEDGER_SOURCE`
-
-**4. 打开网页**
-
-在服务器上打开 `http://127.0.0.1:18740/`。不在服务器本机的话，用 SSH 转发：
-
-```sh
-ssh -N -L 18740:127.0.0.1:18740 <你的服务器>
-```
-
-然后在自己电脑上打开同样的地址。用户名默认 `admin`，密码是 `LEDGER_ADMIN_PASSWORD`。
-
-## 版本和升级
-
-本版只接收 wire 3 上传，归档格式为 envelope 2。数据库仅支持 schema 12。当前服务也接收插件 0.3.6 的报告。版本号与上传协议号独立，切换前核对健康检查和插件说明。
-
-### 构建当前源码的运行镜像
-
-在仓库根目录运行以下命令。将 Compose 的 `image` 设为生成的本地标签后启动服务。运行包的输出路径须为空缺路径。
+使用 Bun 1.5.0，在仓库根目录运行以下命令。制品目录应为新路径。镜像包含服务端、客户端和 `migrations/`，不含数据库及运维脚本。
 
 ```sh
 bun install --frozen-lockfile
 bun run build
-bun run package:runtime --output artifacts/contextledger-0.9.1
-docker build -t local/contextledger:0.9.1 artifacts/contextledger-0.9.1
+bun run audit:client
+bun run package:runtime --output artifacts/contextledger-1.0.2
+docker build -t local/contextledger:1.0.2 artifacts/contextledger-1.0.2
 ```
 
-### 升级到插件 0.3.7
+## 使用 Compose
 
-1. 现有 schema 12 可沿用。先备份数据库并升级服务，暂时保留插件 0.3.6。确认 `/healthz` 的 `wire` 包含 3 且 `entryCategory` 为 `true`。仅支持 wire 3 的旧服务会拒收新增的入口字段。
-2. 升级插件，核对实例的「请求类别」和「记录范围」。默认范围不变。用一条经过协议转换的请求确认正文、线程和消耗。若需回退，先切回旧插件并确认没有待完成的新格式上传，再回退服务。旧服务不能重新接收带入口字段的报告。
-3. 启动不会自动调整历史会话。需要修复旧记录时，先在离线副本上演练。将 `LEDGER_DATABASE` 指向副本，备份目录权限设为 700，目标文件必须尚不存在。
+1. 将 [ledger.env.example](ledger.env.example) 复制为 `deploy/ledger.env`，权限设为 `0600`。分别生成登录密码、上传令牌和数据库密码。示例用 `LEDGER_PG_PASSWORD` 拼接连接串，请用随机十六进制字符串。PostgreSQL 初始化后，修改环境文件不会自动修改库内密码。
+2. 在 [compose.example.yaml](compose.example.yaml) 中把外部网络名换成 new-api 所在的网络。只有 CL 应用加入该网络，数据库仅加入独立的内部网络。示例中应用限额 768 MiB，数据库限额 1 GiB，按宿主机余量调整。
+3. 在仓库根目录执行下列命令。使用已有 PostgreSQL 时，可省去 `ledger-db` 服务和对应依赖，直接提供 `LEDGER_DATABASE_URL`。数据库必须已创建，应用账号需要在专属 schema 中建表和创建函数的权限。
 
 ```sh
-bun run scripts/backfill-conversations.ts --backup /path/to/backups/before-entry.sqlite --thinking --rebuild
-bun run integrity
+docker compose --env-file deploy/ledger.env -f deploy/compose.example.yaml up -d
+curl -fsS http://127.0.0.1:18740/healthz
 ```
 
-历史记录根据请求和回复中相互吻合的协议特征纠正格式，冲突时单独保留。重建可能改变会话和轮次编号。核对请求数、原文哈希、未转换请求的线程与消耗、跨渠道续接和工具调用。正式重建时需停采并用最新一致性快照，避免覆盖演练后新增的数据。
+确认返回版本 `1.0.2`、`wire: [3]` 和 `entryCategory: true`。健康检查反映启动状态，查询能力可登录后通过活动总览确认。插件 0.3.7 使用 `http://contextledger:3000/api/ingest`、相同的来源和上传令牌。用一条测试请求核对请求详情、会话与费用。
 
-### 为已有 schema 12 归档补充后台任务分类
+1.0.2 首次启动会将历史提问的去重标识从预览 JSON 提取到 `interaction_messages.input_key`，重建对应索引并更新统计信息。原始归档内容不变。迁移完成后，旧程序无法直接打开新版数据库。
 
-新请求入库时会识别 Codex 记忆任务。服务启动不扫描历史正文。若需补齐旧记录的分类，停止采集后，在已配置相同数据库路径和服务环境变量的源码目录执行以下命令。
+## 归档配额与备份
+
+`LEDGER_MAX_STORAGE_MB` 设置逻辑归档预算。从 1.0.0 升级时会在 PostgreSQL 中一次性重算历史用量，升级期间请暂停写入并等待健康检查通过。压缩载荷按实际字节计入，共享压缩块只计一次。请求和派生记录参照入库时的行大小估算，计入索引开销。右上角「归档」读取事务内维护的计数器。展开详情才查询 `pg_database_size(current_database())`，服务端缓存该数值 10 分钟。数据库可复用空间可能在清理后继续占用磁盘，请另行监控卷的可用空间，预留 WAL 和备份空间。
+
+归档达到预算的 98% 时自动按收录顺序清理到 95% 或以下，每批最多 64 条，批次之间允许写入。若新请求会超出预算，在同一事务内淘汰所需的旧记录，写入失败一起回滚。单条可容纳的请求不会因独占超过 95% 而被立即删除。可叠加按天过期。上传期间的清单与待组装分块单独预留，最多 16 个活跃上传，总预留不超过 64 MiB 和归档预算四分之一中的较小值。
+
+使用匹配版本的 PostgreSQL 工具做备份和恢复演练。以下命令在已配置连接凭据的维护环境运行，恢复目标应为空库。切换前先在独立目标核验请求数、内容哈希、费用及会话关联。
 
 ```sh
-bun run scripts/backfill-conversations.ts --background
+pg_dump -Fc -d ledger -f ledger.dump
+pg_restore --exit-on-error -d ledger_restore ledger.dump
 ```
 
-命令只将有明确记忆标记的普通 Responses 请求改为记忆任务，输出本次更新的请求数。原文、费用、会话和轮次编号保持不变。完整重建已包含此分类，无需重复执行。工具参数恢复和回复状态提示在阅读时生效，无需回填。
-
-### 从早于 schema 12 的旧版切换
-
-**旧库需要单独离线迁移。** 服务启动前只读检查库版本，遇到不支持的库会退出。当前源码不含旧库转换器，也不在启动时自动备份或迁移。
-
-1. 安排维护窗口，记录服务镜像、插件版本和配置，确认待完成上传和网关日志覆盖。停采期间可能漏记请求。
-2. 暂停旧插件和旧服务，制作经过验证的一致性快照。保留原始库和 WAL，禁止用空库覆盖原库。
-3. 在独立路径完成一次性数据转换，重建索引。核对请求数、请求编号、问答原文、分支、费用和时间。确认完整性检查通过后才切换。若先前只演练了副本，须补齐演练后写入的数据。
-4. 将配套服务指向验收后的新库。确认 `/healthz` 支持 wire 3 和 `entryCategory`，再启用配套插件。用一条可核验请求检查上报、阅读和金额。保留回退所需的旧版本和旧库。
-
-### 为已有 schema 12 归档补充思考配置
-
-新请求入库时自动提取模型的思考配置。已有 schema 12 数据库升级后，服务启动只创建派生表，不扫描历史正文。若需显示历史思考配置，请停止采集，在已配置相同数据库路径和服务环境变量的源码目录执行以下命令。备份目标须为尚不存在的文件，所在目录权限须为 700。
-
-```sh
-bun run scripts/backfill-conversations.ts --backup /path/to/backups/before-thinking.sqlite --thinking
-```
-
-命令先备份，再逐条验证归档并在一个事务内重建思考配置索引。校验失败会回滚索引写入。无需加 `--rebuild`，该选项会重新划分会话。原始请求中未记录的设置无法补出。回填期间应暂停网关流量，避免漏记。
-
-### 同格式升级服务端
-
-下列步骤仅适用于数据库和上传协议均未变化的升级。
-
-1. 记下现在用的镜像版本，回滚时要用：`docker compose images contextledger`。
-2. 准备好新镜像（本地构建可跳过 pull），停掉旧服务：
-
-   ```sh
-   docker compose pull contextledger
-   docker compose stop contextledger
-   ```
-
-3. 创建手动备份：
-
-   ```sh
-   docker compose run --rm --no-deps contextledger bun run server.ts backup /data/backups/before-upgrade-2026-11-19.sqlite
-   ```
-
-4. 启动并确认健康：
-
-   ```sh
-   docker compose up -d --no-deps contextledger
-   docker compose ps contextledger
-   curl -fsS http://127.0.0.1:18740/healthz
-   ```
-
-停机这段时间插件上传不了，会漏记，挑空闲时段升级。
-
-### 回滚
-
-暂停采集，恢复配套插件与镜像。确认旧服务恢复后再启用旧插件。
-
-- **数据库格式没变**：把 `image` 改回记下的旧版本，`docker compose up -d --no-deps contextledger`。
-- **数据库格式变了**：旧版本读不了新格式，要用升级前的备份。先把 compose 里的 `image` 改回记下的旧版本，再把下面的内容保存成 `rollback.sh`，按你的挂载目录和备份文件名改好路径，用 `bash rollback.sh` 运行。任何一步失败都会停下，不会启动一个空库。不要直接粘贴进终端，`set -e` 出错时会关掉当前终端。
-
-  ```sh
-  set -eu
-  data=contextledger/data
-  snapshot="$data/backups/before-upgrade-2026-11-19.sqlite"   # 换成实际要恢复的备份
-  sudo test -s "$snapshot"                                           # 文件不存在或为空就停下
-
-  docker compose stop contextledger
-  ready="$data/.restore-$(date +%s).sqlite"
-  sudo install -m 600 -o 1000 -g 1000 "$snapshot" "$ready"           # 先复制好，失败不动当前库
-  keep=$(sudo mktemp -d "$data/upgraded-XXXXXXXX")                   # 升级后的数据移到这里留着
-  sudo chown 1000:1000 "$keep"
-  for f in ledger.sqlite ledger.sqlite-wal ledger.sqlite-shm ledger.sqlite-journal; do
-    if sudo test -e "$data/$f"; then sudo mv "$data/$f" "$keep/"; fi
-  done
-  sudo mv "$ready" "$data/ledger.sqlite"
-  docker compose up -d --no-deps contextledger
-  docker compose ps contextledger
-  ```
-
-  升级之后新记下的内容不在旧备份里，回滚后网页上看不到，但还留在 `$keep` 目录里。确认不需要了再删。
-
-## 备份
-
-服务运行时备份：
-
-```sh
-docker compose exec contextledger bun run server.ts backup /data/backups/manual-2026-11-19.sqlite
-```
-
-服务停止时备份：
-
-```sh
-docker compose run --rm --no-deps contextledger bun run server.ts backup /data/backups/manual-2026-11-19.sqlite
-```
-
-- 每次用新文件名，目标已存在会拒绝（`backup_destination_exists`）。
-- 备份被强行中断（比如容器被杀、断电）时可能留下 `.contextledger-backup-*.tmp` 文件。确认没有备份命令在运行后，可以把它和同名的 `-wal`、`-shm`、`-journal` 文件一起删掉。
-- 运行时备份期间数据库没法整理日志文件，流量大时可能有几条上传被暂时拒绝（HTTP 507）而漏记。尽量挑空闲时段；不能接受漏记的话，停服务再备份。
-- `backups` 目录权限必须是 700，服务会自动创建。备份文件需自行清理。目标文件系统需支持硬链接。
-- 备份里是完整的对话内容，和数据库一样要保管好。
-
-恢复：按上面「数据库格式变了」的步骤，把要恢复的备份放回去。
-
-## 磁盘空间
-
-`LEDGER_MAX_STORAGE_MB` 只限制数据库本身（含 `-wal`、`-shm`），快满时自动从最旧的记录开始删。备份、日志和镜像另算。
-
-额外预留一致性快照、新库、临时文件和回退副本所需空间。按实际大小评估，备份文件不受数据库配额控制。
-
-运行镜像默认设置 `SQLITE_TMPDIR=/data`。SQLite 迁移大量历史记录时会在此目录使用磁盘临时空间，升级前须确认数据卷有足够余量，并且容器内的 Bun 用户可写入。
+在相同版本的源码根目录运行 `bun run integrity`，使用指向待验证数据库的 `LEDGER_DATABASE_URL` 和完整服务配置。检查使用 PostgreSQL 只读快照，逐条还原记录，期间允许继续写入。大库建议在低峰期运行，避免长时间保留旧版本。`bun run integrity --rebuild` 会持有归档写锁并修复对象引用计数，宜在维护窗口执行。
 
 ## 配置
 
@@ -218,9 +56,9 @@ docker compose run --rm --no-deps contextledger bun run server.ts backup /data/b
 | `LEDGER_ADMIN_PASSWORD` | 是 | 网页登录密码，至少 16 个字符 |
 | `LEDGER_INGEST_TOKEN` | 是 | 插件上传用的令牌，至少 24 个字符，不要和密码相同 |
 | `LEDGER_SOURCE` | 是 | 数据来源名称，要和插件里填的一致 |
-| `LEDGER_MAX_STORAGE_MB` | 是 | 存储上限，十进制 MB；`10000` 就是 10 GB |
+| `LEDGER_MAX_STORAGE_MB` | 是 | 逻辑归档预算，十进制 MB，`10000` 就是 10 GB |
 | `LEDGER_MAX_AGE_DAYS` | 否 | 记录最多保留几天，默认不限 |
-| `LEDGER_DATABASE` | 否 | 数据库路径，镜像里默认 `/data/ledger.sqlite` |
+| `LEDGER_DATABASE_URL` | 是 | PostgreSQL 连接串，Compose 示例自动生成 |
 | `LEDGER_HOST` / `PORT` | 否 | 监听地址和端口，镜像里是 `0.0.0.0:3000` |
 | `LEDGER_MAX_BODY_BYTES` | 否 | 单次上传大小上限，默认 1 MiB |
 | `LEDGER_RESERVE_BYTES` | 否 | 额外预留空间 |
@@ -243,34 +81,3 @@ CL 的费用展示使用本地归档。对账按日志时间查找缺档候选�
 - 网页用账号密码登录，插件上传用单独的令牌。
 - 默认只在本机开放端口。要从外网访问，请自己在前面加 HTTPS 和访问控制，或者用 SSH 转发。
 - 数据库和备份里是完整的对话内容，注意目录权限和谁能登录服务器。
-
-## 已知限制
-
-- 同一个数据库只能有一个服务进程。升级时先停旧的再起新的（`docker compose up -d` 会自动这样做）。
-- new-api 交给插件的回复最多约 1 MiB；网关排队满、重启或上传失败时，个别请求可能漏记。
-
-## 附录：从源码构建
-
-需要 [Bun](https://bun.sh) 1.4.5。
-
-```sh
-bun install --frozen-lockfile
-bun run check
-bun run package:runtime --output artifacts/contextledger
-docker build -t contextledger:local artifacts/contextledger
-```
-
-Compose 里把 `image` 换成 `contextledger:local`。
-
-## 附录：数据校验
-
-源码仓库里的 `scripts/integrity.ts` 可以检查所有数据能否完整还原，镜像里没有，要用和服务**相同版本**的源码运行。
-
-1. 停掉服务。
-2. 复制一份服务用的 `ledger.env`（权限 `0600`），把里面的 `LEDGER_DATABASE` 改成宿主机上数据库文件的绝对路径，其他配置保持不变。
-3. 在源码根目录执行：
-
-```sh
-bun --env-file=/secure/maintenance.env run integrity             # 只检查
-bun --env-file=/secure/maintenance.env run integrity --rebuild   # 检查通过后修复计数
-```

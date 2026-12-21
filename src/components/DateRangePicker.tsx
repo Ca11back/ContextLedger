@@ -16,6 +16,8 @@ export function DateRangePicker<Bounds extends DateRange>({
   clear,
   showRange,
   showClear = true,
+  selectAll,
+  allSelected,
   showLegend,
   maxDays,
 }: {
@@ -25,22 +27,37 @@ export function DateRangePicker<Bounds extends DateRange>({
   clear?: () => void;
   showRange?: boolean;
   showClear?: boolean;
+  selectAll?: () => void;
+  allSelected?: boolean;
   showLegend?: boolean;
   maxDays?: number;
 }) {
   const disclosure = useRef<HTMLDetailsElement>(null);
   const summary = useRef<HTMLElement>(null);
   const now = new Date();
-  const active = range.from !== undefined || range.to !== undefined;
+  const active = !allSelected && (range.from !== undefined || range.to !== undefined);
   const options = datePresets.map(({ days, label }) => ({
     days,
     label,
-    selected: matchesDatePreset(range, days, now),
+    selected: !allSelected && matchesDatePreset(range, days, now),
   }));
   const custom = active && !options.some(({ selected }) => selected);
   return (
     <fieldset className="range-picker">
       <legend className={showLegend ? undefined : 'sr-only'}>日期范围</legend>
+      {selectAll && (
+        <button
+          type="button"
+          className="chip"
+          aria-pressed={!!allSelected}
+          onClick={() => {
+            if (disclosure.current) disclosure.current.open = false;
+            selectAll();
+          }}
+        >
+          全部
+        </button>
+      )}
       {options.map(({ days, label, selected }) => (
         <button
           key={days}

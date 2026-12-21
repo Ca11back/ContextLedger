@@ -1,10 +1,10 @@
-import { Database } from 'bun:sqlite';
 import { expect, spyOn, test } from 'bun:test';
 import { ingestDiagnostic, reportFailureContentType } from '../src/server/diagnostics';
 import { LedgerError } from '../src/server/errors';
 import { adminHttp, ingestHttp } from '../src/server/http';
 import type { Ledger } from '../src/server/storage';
 import type { Transport } from '../src/server/transport';
+import { fixtureUrl, TestDatabase } from './support/postgres';
 
 test('diagnostic boundary admits only fixed codes/status and bounded numeric fields', () => {
   const log = spyOn(console, 'info').mockImplementation(() => {});
@@ -37,16 +37,17 @@ test('length validation and cross-upload conflicts retain their actual diagnosti
   }
 });
 
-test('admin failures identify the endpoint, phase, and SQLite category without SQL or URL', () => {
+test('admin failures identify the endpoint, phase, and PostgreSQL category without SQL or URL', async () => {
   const log = spyOn(console, 'error').mockImplementation(() => {});
   const secret = 'synthetic_sql_and_url_secret';
   const store = { config: { adminUser: 'admin', adminPassword: secret } } as Ledger;
-  const db = new Database(':memory:');
+  const db = new TestDatabase(fixtureUrl());
+  Object.assign(store, { db });
   try {
     const request = new Request(`http://local/api/requests?search=${secret}`, {
       headers: { Authorization: `Basic ${Buffer.from(`admin:${secret}`).toString('base64')}` },
     });
-    const response = adminHttp(request, store, 'requests', () =>
+    const response = await adminHttp(request, store, 'requests', () =>
       db.exec(`SELECT * FROM ${secret}`),
     );
     expect(response.status).toBe(500);
@@ -57,10 +58,10 @@ test('admin failures identify the endpoint, phase, and SQLite category without S
       code: 'internal_error',
       endpoint: 'requests',
       phase: 'read',
-      category: 'sqlite_other',
+      category: 'postgres_error',
     });
   } finally {
-    db.close();
+    await db.close();
     log.mockRestore();
   }
 });
@@ -190,5 +191,36 @@ test('ingest success/rejection logs never serialize request content, credentials
   } finally {
     info.mockRestore();
     errors.mockRestore();
+  }
+});
+
+test('dashboard query timeouts are retryable and user cancellation is silent', async () => {
+  const db = new TestDatabase(fixtureUrl());
+  const store = { db, config: { adminUser: 'admin', adminPassword: 'test' } } as unknown as Ledger;
+  const controller = new AbortController();
+  const request = new Request('http://local/api/activity', {
+    headers: { authorization: 'Basic ' + btoa('admin:test') },
+    signal: controller.signal,
+  });
+  const log = spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const timeout = await adminHttp(request, store, 'activity_overview', async () => {
+      await db.exec("SET LOCAL statement_timeout='20ms'");
+      return db.query('SELECT pg_sleep(1)').get();
+    });
+    expect(timeout.status).toBe(503);
+    expect(await timeout.json()).toEqual({ error: 'query_timeout' });
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      code: 'query_timeout',
+      category: 'postgres_timeout',
+    });
+    controller.abort();
+    const cancel = await adminHttp(request, store, 'activity_overview', () =>
+      db.query('SELECT 1').get(),
+    );
+    expect(cancel.status).toBe(499);
+    expect(log).toHaveBeenCalledTimes(1);
+  } finally {
+    log.mockRestore();
   }
 });

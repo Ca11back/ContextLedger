@@ -15,6 +15,7 @@ function scrollKey(event: KeyboardEvent): Direction | undefined {
   }
   if (['PageUp', 'ArrowUp', 'Home'].includes(event.key)) return 'up';
   if (['PageDown', 'ArrowDown', 'End'].includes(event.key)) return 'down';
+  return undefined;
 }
 
 /** Whether the sentinel is within the prefetch distance of the visible scrollport. */

@@ -145,13 +145,17 @@ function previewKey(key: string): string {
 }
 
 /** Reconstruct and verify on demand. No request evidence is kept in a module-level cache. */
-export function recordView(store: Ledger, id: number, params: URLSearchParams): RecordView {
+export async function recordView(
+  store: Ledger,
+  id: number,
+  params: URLSearchParams,
+): Promise<RecordView> {
   if (!Number.isSafeInteger(id) || id <= 0) invalid('invalid_id');
   const path = parsePath(params);
   const offset = integer(params.get('offset'), 0, 'invalid_view_offset');
   const limit = integer(params.get('limit'), 20, 'invalid_view_limit');
   if (limit < 1 || limit > RECORD_VIEW_MAX_ENTRIES) invalid('invalid_view_limit');
-  const detail = store.detail(id);
+  const detail = await store.detail(id);
   if (detail.meta.body_length > MAX_DOCUMENT_BYTES)
     throw new LedgerError(413, 'view_document_too_large');
   let document: unknown;
@@ -213,9 +217,13 @@ export function recordView(store: Ledger, id: number, params: URLSearchParams): 
   return view;
 }
 
-export function recordViewHttp(request: Request, store: Ledger, id: string): Response {
-  return adminHttp(request, store, 'record_view', () => {
+export async function recordViewHttp(
+  request: Request,
+  store: Ledger,
+  id: string,
+): Promise<Response> {
+  return await adminHttp(request, store, 'record_view', async () => {
     if (!/^[1-9]\d*$/.test(id)) invalid('invalid_id');
-    return recordView(store, Number(id), new URL(request.url).searchParams);
+    return await recordView(store, Number(id), new URL(request.url).searchParams);
   });
 }

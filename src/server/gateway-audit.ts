@@ -90,9 +90,9 @@ export class GatewayAudit {
     if (client) this.storage = new AuditStorage(store);
   }
 
-  view(): GatewayAuditResult {
+  async view(): Promise<GatewayAuditResult> {
     const now = this.now();
-    const state = this.storage?.state();
+    const state = await this.storage?.state();
     const config = this.client?.config;
     const checked = config?.consumptionDisabledAt;
     const disabledAt = checked !== undefined && checked <= now ? checked : null;
@@ -128,11 +128,11 @@ export class GatewayAudit {
       gaps: [],
     };
     if (!state || !this.storage) return result;
-    result.coverage = this.storage.coverage(now);
+    result.coverage = await this.storage.coverage(now);
     result.gaps = state.gaps
       .filter((gap) => gap.expiresAt > now)
       .map(({ from, to, retryAt }) => ({ from, to, reason: retryAt ? 'saturated' : 'pending' }));
-    if (state.window) result.candidates = this.storage.candidates(state.window, now);
+    if (state.window) result.candidates = await this.storage.candidates(state.window, now);
     if (
       result.candidates.length > visibleCandidates ||
       result.coverage.length > visibleWindows ||
@@ -169,7 +169,7 @@ export class GatewayAudit {
     if (!config?.auditEnabled || !this.storage || this.running) return;
     const now = this.now();
     if (config.activeHours && !withinScheduledHours(now, config.activeHours)) return;
-    const state = this.storage.state();
+    const state = await this.storage.state();
     if (state.retryAt && state.retryAt > now) return;
     const to = windowSeconds(now) - maturitySeconds;
     const floor = Math.max(1, to - auditRetentionMs / 1000);
@@ -194,12 +194,12 @@ export class GatewayAudit {
     origin: ScanOrigin,
     caller?: AbortSignal,
   ): Promise<GatewayAuditResult> {
-    if (!this.storage || !this.client) return this.view();
-    if (this.running) return { ...this.view(), status: 'busy' };
+    if (!this.storage || !this.client) return await this.view();
+    if (this.running) return { ...(await this.view()), status: 'busy' };
     const now = this.now();
     const storage = this.storage;
     const client = this.client;
-    const state = storage.state();
+
     const controller = new AbortController();
     const timeout = AbortSignal.timeout(this.limits.timeoutMs);
     const signal = AbortSignal.any(
@@ -211,7 +211,9 @@ export class GatewayAudit {
       return gap.retryAt <= now;
     }
     this.running = true;
+    let state: Awaited<ReturnType<typeof storage.state>> | undefined;
     try {
+      state = await storage.state();
       let retained = state.gaps.filter((gap) => gap.expiresAt > now);
       state.anchor ??= window.from;
       if (origin === 'scheduled') {
@@ -224,7 +226,7 @@ export class GatewayAudit {
             state.continuousThrough = null;
           }
         } else {
-          const frontier = storage.restoreScheduleCoverage(state, floor, now);
+          const frontier = await storage.restoreScheduleCoverage(state, floor, now);
           if (frontier < floor) {
             // Start a new proof at the catch-up floor and retain the break in the old one.
             const from = state.expiredGap?.to === frontier ? state.expiredGap.from : frontier;
@@ -232,14 +234,15 @@ export class GatewayAudit {
             state.scheduledThrough = floor;
             state.anchor = floor;
             state.continuousThrough = null;
-            storage.advanceCoverage(state, now);
+            await storage.advanceCoverage(state, now);
             window = { ...window, from: Math.min(window.from, state.scheduledThrough) };
           }
         }
         state.scheduledTo = Math.max(state.scheduledTo ?? 0, window.to);
       }
       const gaps = addWindow(retained, window, now);
-      if (!gaps) return { ...this.view(), status: 'partial', issue: 'limit', truncated: true };
+      if (!gaps)
+        return { ...(await this.view()), status: 'partial', issue: 'limit', truncated: true };
       state.gaps = gaps;
       const range =
         origin === 'scheduled'
@@ -256,7 +259,7 @@ export class GatewayAudit {
       state.runOrigin = origin;
       state.status = 'partial';
       state.issue = undefined;
-      storage.save(state);
+      await storage.save(state);
       const disabledAt = client.config.consumptionDisabledAt;
       const disabledFrom =
         disabledAt !== undefined && disabledAt <= now ? windowSeconds(disabledAt) : null;
@@ -294,7 +297,7 @@ export class GatewayAudit {
             ...state,
             gaps: removeGap(state.gaps, slice),
           };
-          storage.commit(slice, updated, events, now, types);
+          await storage.commit(slice, updated, events, now, types);
           Object.assign(state, updated);
         } catch (error) {
           if (error instanceof LedgerError) throw error;
@@ -323,7 +326,7 @@ export class GatewayAudit {
             break;
           }
           state.gaps = remainder.sort((a, b) => a.from - b.from);
-          storage.save(state);
+          await storage.save(state);
         }
       }
       const remaining = state.gaps.some((gap) => overlaps(gap, range));
@@ -338,7 +341,7 @@ export class GatewayAudit {
         state.failures = 0;
         state.retryAt = undefined;
       }
-      const anyCovered = storage.coverage(now).some((covered) => overlaps(covered, range));
+      const anyCovered = (await storage.coverage(now)).some((covered) => overlaps(covered, range));
       if (state.issue && state.issue !== 'limit') {
         state.status = anyCovered ? 'partial' : state.issue;
       } else if (remaining) {
@@ -347,11 +350,16 @@ export class GatewayAudit {
       } else {
         state.status = 'ok';
       }
-      storage.save(state);
-      return this.view();
+      await storage.save(state);
+      return await this.view();
     } catch (error) {
       if (error instanceof LedgerError && error.code === 'storage_pressure')
-        return { ...this.view(), window: state.window, status: 'partial', issue: 'storage_budget' };
+        return {
+          ...(await this.view()),
+          window: state?.window ?? window,
+          status: 'partial',
+          issue: 'storage_budget',
+        };
       throw error;
     } finally {
       controller.abort();

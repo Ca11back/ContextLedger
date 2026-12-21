@@ -3,7 +3,11 @@ import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ArchivedCost } from '../src/archived-cost-contracts';
-import { overviewDates, overviewDayRange } from '../src/client/activity-overview';
+import {
+  overviewDates,
+  overviewDayRange,
+  validateOverviewSearch,
+} from '../src/client/activity-overview';
 import { calendarDate, recentDays } from '../src/client/dates';
 import {
   activityOverviewConversationsQuery,
@@ -191,6 +195,7 @@ test('overview shows every date, a 24-hour chart on the range scale, and a close
         createElement(QueryClientProvider, { client }, createElement(ActivityOverview)),
       ),
     );
+    expect(html).toContain('aria-pressed="false">全部</button>');
     expect(html).toContain('aria-pressed="true">最近 30 天</button>');
     expect(html).toContain('aria-pressed="false">最近 7 天</button>');
     expect(html).toContain('aria-pressed="false">今天</button>');
@@ -286,6 +291,99 @@ test('an empty day uses its own cost order and does not render previous range re
     expect(html).toContain(
       'aria-sort="descending"><button type="button" aria-description="可排序">归档费用',
     );
+  } finally {
+    client.clear();
+  }
+});
+
+test('all history query omits custom bounds and only renders months with activity', async () => {
+  const { activityCalendar } = await import('../src/client/activity');
+  const range = { from: 0, to: Date.UTC(9999, 11, 30), zone: 'UTC', span: 'all' } as const;
+  const params = new URLSearchParams(String(activityOverviewUsersQuery(range).queryKey.at(-1)));
+  expect(params.get('span')).toBe('all');
+  expect(params.has('from')).toBeFalse();
+  const calendar = activityCalendar(
+    range.from,
+    range.to,
+    {
+      days: ['2001-01-01', '2026-06-05'].map((date) => ({
+        date,
+        hours: Array<number>(24).fill(1),
+      })),
+    },
+    'requests',
+    true,
+  );
+  expect([...calendar.months.keys()]).toEqual(['2001-01', '2026-06']);
+  expect(calendar.days).toHaveLength(61);
+  expect(calendar.total.requests).toBe(48);
+});
+
+test('activity return URL preserves scope, explicit unknown Key and exact ranking filters', () => {
+  const filters = {
+    source: 'demo',
+    userId: '1',
+    tokenId: '',
+    span: 'all',
+    day: '2026-10-31',
+    sort: 'tokens',
+    metric: 'quota',
+  } as const;
+  expect(
+    validateOverviewSearch({ ...filters, userId: 1, start: '2026-10-01', end: '2026-10-30' }),
+  ).toEqual(filters);
+  expect(
+    validateOverviewSearch({
+      start: '2026-10-01',
+      end: '2026-10-30',
+      day: '2026-10-31',
+      tokenId: 2,
+      sort: 'bad',
+    }),
+  ).toEqual({ start: '2026-10-01', end: '2026-10-30' });
+});
+
+test('overview waits for a choice when multiple identities exist and honors explicit deep links', () => {
+  const client = createDashboardQueryClient();
+  const range = { ...recentDays(30), zone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  const items = [
+    { source: 'one', userId: '7', label: 'First' },
+    { source: 'two', userId: '7', label: 'Second' },
+  ];
+  const render = (filters = {}) =>
+    renderToStaticMarkup(
+      createElement(
+        WithRouter,
+        null,
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(ActivityOverview, { filters }),
+        ),
+      ),
+    );
+  try {
+    const key = activityOverviewUsersQuery(range).queryKey;
+    client.setQueryData(key, { pages: [{ items, cursor: null }], pageParams: [null] });
+    const markup = render();
+    expect(markup).toContain('请选择用户');
+    expect(markup).toContain('Second · two');
+    expect(markup).not.toContain('selected="">First');
+    expect(
+      client
+        .getQueryCache()
+        .getAll()
+        .some((q) => String(q.queryKey[1]).includes('userId=')),
+    ).toBe(false);
+    expect(render({ source: 'two', userId: '7' })).toContain('selected="">Second');
+    client.setQueryData(key, {
+      pages: [{ items: items.slice(0, 1), cursor: 'more' }],
+      pageParams: [null],
+    });
+    expect(render()).toContain('请选择用户');
+    client.setQueryData(key, { pages: [{ items: [], cursor: null }], pageParams: [null] });
+    expect(render()).toContain('没有用户');
+    expect(render()).not.toContain('请选择用户');
   } finally {
     client.clear();
   }

@@ -90,12 +90,14 @@ export function ActivityConversationRanking({
   sort,
   setSort,
   clearDate,
+  onOpen,
 }: {
   query: UseQueryResult<ActivityOverviewConversations>;
   date: string | undefined;
   sort: ActivityOverviewSort;
   setSort: (sort: ActivityOverviewSort) => void;
   clearDate: () => void;
+  onOpen?: (id: number) => void;
 }) {
   const caption = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -158,10 +160,20 @@ export function ActivityConversationRanking({
           <tbody>
             {hasItems ? (
               items.map((item) => (
-                <tr key={item.conversationId}>
+                <tr key={item.conversationId} data-ranked-conversation={item.conversationId}>
                   <th scope="row">
                     <Link
                       to="/"
+                      onClick={(event) => {
+                        if (
+                          event.button === 0 &&
+                          !event.ctrlKey &&
+                          !event.metaKey &&
+                          !event.shiftKey &&
+                          !event.altKey
+                        )
+                          onOpen?.(item.conversationId);
+                      }}
                       search={
                         item.searchRecordId === undefined
                           ? openAt({}, item.conversationId, item.turnIndex)

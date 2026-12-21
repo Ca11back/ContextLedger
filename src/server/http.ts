@@ -3,6 +3,7 @@ import {
   type DiagnosticEndpoint,
   type FailurePhase,
   ingestDiagnostic,
+  queryTimedOut,
   reportFailureContentType,
   reportFailureDiagnostic,
 } from './diagnostics';
@@ -88,7 +89,7 @@ export async function ingestHttp(
     );
     ingestDiagnostic(
       response.status,
-      ledgerError?.code ?? 'internal_error',
+      ledgerError?.code ?? (queryTimedOut(error) ? 'query_timeout' : 'internal_error'),
       receivedBytes,
       performance.now() - started,
       ledgerError?.reason,
@@ -96,7 +97,7 @@ export async function ingestHttp(
     return response;
   }
 }
-export function adminHttp(
+export async function adminHttp(
   request: Request,
   store: Ledger,
   endpoint: DiagnosticEndpoint,
@@ -107,10 +108,10 @@ export function adminHttp(
   try {
     requireAdmin(request, store.config);
     phase = 'read';
-    const result = action();
+    const result = await store.db.read(request.signal, action, endpoint);
     phase = 'response';
     return privateHeaders(Response.json(result));
   } catch (error) {
-    return privateHeaders(failure(error, { endpoint, phase, started }));
+    return privateHeaders(failure(error, { endpoint, phase, started }, request.signal));
   }
 }

@@ -10,7 +10,7 @@ test('client audit follows concatenated modules and fails closed on omitted grap
   for (const name of [
     './src/server/config.ts',
     '/project/src/server/storage.ts',
-    'external module bun:sqlite',
+    'external module bun',
     './src/credentials.server.ts',
   ]) {
     expect(() =>

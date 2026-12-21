@@ -30,9 +30,9 @@ test('calendar preserves zero dates and shares data between daily and weekday vi
     },
   );
   expect(activity.days.map((day) => day.total.requests)).toEqual([17, 0, 0, 0, 0, 0, 0, 2, 0]);
-  expect(activity.days[0].hours.map((b) => b.requests)).toEqual(sample);
+  expect(activity.days[0]!.hours.map((b) => b.requests)).toEqual(sample);
   expect(activity.maxHourly).toBe(8);
-  expect(activity.weekdays[0].map((b) => b.value).filter(Boolean)).toEqual([7, 8, 4]);
+  expect(activity.weekdays[0]!.map((b) => b.value).filter(Boolean)).toEqual([7, 8, 4]);
   expect(activity.weekdays.flat().reduce((sum, count) => sum + count.requests, 0)).toBe(
     activity.total.requests,
   );
@@ -63,7 +63,7 @@ test('metric buckets preserve missing, fallback, zero, and drilldown counts inde
     },
     'usd',
   );
-  expect(calendar.weekdays[3][8]).toEqual({ requests: 3, value: 0, missing: 2, fallback: 1 });
+  expect(calendar.weekdays[3]![8]).toEqual({ requests: 3, value: 0, missing: 2, fallback: 1 });
   expect(calendar.latestActive?.date).toBe('2026-10-08');
   expect(calendar.latestActive?.total.value).toBeNull();
 });
