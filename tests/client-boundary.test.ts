@@ -24,3 +24,13 @@ test('client audit follows concatenated modules and fails closed on omitted grap
     ]),
   ).toThrow('Server module');
 });
+
+test('client audit rejects a second React runtime across nested bundles', () => {
+  const runtime = '/node_modules/react/cjs/react.production.js';
+  const first = { name: './react', identifier: 'loader!/app' + runtime };
+  const second = { name: './react', identifier: 'loader!/build' + runtime };
+  expect(assertClientModules([first, { modules: [first] }])).toBe(3);
+  expect(() => assertClientModules([first, { modules: [second] }])).toThrow(
+    'Multiple React runtimes',
+  );
+});

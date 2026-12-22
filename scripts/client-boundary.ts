@@ -9,6 +9,13 @@ interface ModuleNode {
   filteredChildren?: number;
 }
 export function assertClientModules(modules: ModuleNode[]): number {
+  const react = new Set<string>();
+  const count = inspectModules(modules, react);
+  if (react.size > 1) throw new Error('Multiple React runtimes in emitted client graph');
+  return count;
+}
+
+function inspectModules(modules: ModuleNode[], react: Set<string>): number {
   let count = 0;
   for (const module of modules) {
     for (const identity of [module.name, module.identifier]) {
@@ -20,10 +27,14 @@ export function assertClientModules(modules: ModuleNode[]): number {
       )
         throw new Error(`Server module in emitted client graph: ${name}`);
     }
+    // An external node_modules symlink can give one React runtime two module IDs.
+    // Track the compiled identity, not its realpath or its display name.
+    const id = (module.identifier || module.name || '').replaceAll('\\', '/');
+    if (/\/react\/cjs\/react\.(production|development)\.js(?:[?#]|$)/.test(id)) react.add(id);
     count++;
     if (module.filteredModules || module.filteredChildren)
       throw new Error('Client graph unexpectedly omitted modules');
-    if (module.modules) count += assertClientModules(module.modules);
+    if (module.modules) count += inspectModules(module.modules, react);
   }
   return count;
 }
