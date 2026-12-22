@@ -1,5 +1,6 @@
 import type { Attachment, AttachmentList } from '../attachment-contracts';
 import { type Envelope, object } from '../contracts';
+import { packFile, unpackFile } from './attachment-codec';
 import { downloadImage, fileLimit } from './attachment-download';
 import {
   type Candidate,
@@ -80,6 +81,8 @@ async function prepare(
     }
     meta.originalHash = originalHash;
     meta.storedHash = payload === bytes ? originalHash : hash(payload);
+    if (!meta.preview && !meta.mime.toLowerCase().startsWith('image/'))
+      payload = await packFile(payload);
     meta.storedBytes = payload.length;
     return { meta, payload };
   } catch {
@@ -259,13 +262,18 @@ export class AttachmentArchive {
     const limit = this.store.config.maxStorageBytes;
     let available = limit - (await this.store.storageSummary()).allocated;
     for (const { meta, payload } of items) {
+      const known = payload
+        ? await db
+            .query<{ bytes: number }>(
+              'SELECT octet_length(payload) AS bytes FROM attachment_blobs WHERE original_hash=? AND stored_hash=?',
+            )
+            .get(meta.originalHash!, meta.storedHash!)
+        : null;
+      if (known) meta.storedBytes = known.bytes;
       const overhead = 256 + Buffer.byteLength(projectionJson(meta));
       if (available < overhead) break;
       if (payload) {
         const { originalHash, storedHash } = meta;
-        const known = await db
-          .query('SELECT 1 FROM attachment_blobs WHERE original_hash=? AND stored_hash=?')
-          .get(originalHash!, storedHash!);
         if (!known && available < overhead + 256 + payload.length) {
           delete meta.originalHash;
           delete meta.storedHash;
@@ -313,8 +321,7 @@ export async function serveAttachment(db: Database, id: number, ordinal: number,
     .get(id, ordinal);
   if (!row) throw new LedgerError(404, 'attachment_not_found');
   const meta: Attachment = JSON.parse(row.metadata);
-  if (hash(row.payload) !== row.stored_hash)
-    throw new LedgerError(500, 'attachment_integrity_error');
+  const payload = await unpackFile(row.payload, row.stored_hash);
   const mime = meta.preview;
   if (preview && (!mime || !/^image\/(jpeg|png|webp|gif)$/.test(mime)))
     throw new LedgerError(404, 'no_preview');
@@ -322,7 +329,7 @@ export async function serveAttachment(db: Database, id: number, ordinal: number,
     .replace(/[/\\\p{Cc}]/gu, '_')
     .toWellFormed();
   const filename = mime ? name.replace(/\.[^.]+$/, '') + '.' + mime.slice(6) : name;
-  return new Response(Buffer.from(row.payload), {
+  return new Response(Buffer.from(payload), {
     headers: {
       'Content-Type': preview ? mime! : 'application/octet-stream',
       'Content-Disposition': preview

@@ -162,6 +162,8 @@ test('multipart over the regular report limit is download-only and reports limit
   const items = await save(s, env);
   expect(items.map((x) => x.reason)).toEqual([undefined, 'size', 'reference']);
   expect(items[0]?.origin).toBe('ingress');
+  expect(items[0]!.storedBytes!).toBeLessThan(bytes.length);
+  expect(items[0]!.storedHash).toBe(hash(bytes));
   const res = await serveAttachment(s.db, 1, 0, false);
   expect(res.headers.get('Content-Disposition')).toContain('attachment;');
   expect(hash(await res.bytes())).toBe(hash(bytes));
@@ -301,4 +303,44 @@ test('attachment staging is independent of archive writer locks and fails fast u
       await lock;
     }
   }
+});
+
+test('file compression is transparent, bounded and distinguishes originals from corrupt frames', async () => {
+  const { packFile, unpackFile } = await import('../src/server/attachment-codec');
+  for (const size of [128, 4000, 100000, fileLimit]) {
+    const original = Buffer.alloc(size, 42);
+    const packed = Buffer.from(await packFile(original));
+    expect(packed.length).toBeLessThan(size);
+    expect(hash(await unpackFile(packed, hash(original)))).toBe(hash(original));
+    expect(await unpackFile(packed, hash(packed))).toBe(packed);
+    const wrongSize = Buffer.from(packed);
+    wrongSize.writeUInt32LE(size + 1, 4);
+    for (const bad of [wrongSize, packed.subarray(0, -1), packed.subarray(1), Buffer.alloc(32)]) {
+      await expect(unpackFile(bad, hash(original))).rejects.toMatchObject({
+        code: 'attachment_integrity_error',
+      });
+    }
+  }
+  const zst = Bun.zstdCompressSync(Buffer.alloc(128));
+  expect(await packFile(zst)).toBe(zst);
+  expect(await unpackFile(zst, hash(zst))).toBe(zst);
+});
+
+test('a repeated file reuses the physical length of an existing uncompressed blob, SVG stays raw', async () => {
+  const s = store();
+  const bytes = Buffer.alloc(2048, 65);
+  const upload = async (mime: string) => {
+    const { batch, env } = capture(
+      [{ kind: 'document', mime, size: bytes.length, ref: '[media:0]' }],
+      { captureFiles: true },
+    );
+    batch.items[0]!.data = 'data:' + mime + ';base64,' + bytes.toString('base64');
+    expect((await post(s, batch)).status).toBe(202);
+    return (await save(s, env))[0]!;
+  };
+  expect((await upload('image/svg+xml')).storedBytes).toBe(bytes.length);
+  const item = await upload('text/plain');
+  expect(item.storedBytes).toBe(bytes.length);
+  expect(item.storedHash).toBe(item.originalHash);
+  expect(await s.db.query('SELECT count(*) FROM attachment_blobs').values()).toEqual([[1]]);
 });
