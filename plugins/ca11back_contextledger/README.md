@@ -14,7 +14,7 @@ new-api logs who called which model and how many tokens they used, but not what 
 This plugin only sends data. You need a running ContextLedger service that new-api can reach, for example in the same Docker network. Follow the [deployment guide](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md) first.
 
 - The reporting scope controls described below are available in new-api v1.0.0-rc.53.
-- Upgrade to ContextLedger 1.1.0 first. Verify the version and wire 3 at `/healthz`.
+- Upgrade to ContextLedger 1.2.0 first. Verify the version and wire 3 at `/healthz`.
 - It is not a channel type. It needs no vendor account or API key.
 
 ## Privacy

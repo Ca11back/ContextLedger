@@ -12,7 +12,7 @@ new-api 的日志只记谁调了哪个模型、用了多少 token，不记聊了
 插件只负责发送。你需要先部署好 ContextLedger 服务，并且 new-api 能访问到它，比如放在同一个 Docker 网络里。部署步骤见[部署说明](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md)。
 
 - 下文的「记录范围」配置可在 new-api v1.0.0-rc.53 上使用。
-- 请先升级到 ContextLedger 1.1.0，检查 `/healthz` 中的版本和 wire 3。
+- 请先升级到 ContextLedger 1.2.0，检查 `/healthz` 中的版本和 wire 3。
 - 它不是渠道类型，不需要任何厂商账号或 API Key。
 
 ## 隐私
