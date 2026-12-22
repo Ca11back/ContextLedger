@@ -134,7 +134,11 @@ export function chat(
   final: Record<string, unknown>,
   events: CapturedEvent[],
 ): AdapterResult {
-  const input = array(body.messages).flatMap((item) => chatMessage(item));
+  const input = array(body.messages).flatMap((item, i) => {
+    const messages = chatMessage(item);
+    for (const m of messages) if (m.media) m.mediaPointer = `/messages/${i}/content`;
+    return messages;
+  });
   const finalChoices = array(final.choices);
   const first = finalChoices.map(object).find((choice, index) => (choice.index ?? index) === 0);
   if (first?.message) {

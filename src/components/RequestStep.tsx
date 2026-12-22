@@ -116,7 +116,7 @@ export function TurnMetadata({ turn }: { turn: TurnSummary }) {
           </>
         )}
       </dl>
-      {turn.media && <Attachments recordId={turn.recordId} />}
+      {turn.media && <Attachments recordId={turn.recordId} folded />}
       <GatewayLogDetails recordId={turn.recordId} />
     </>
   );

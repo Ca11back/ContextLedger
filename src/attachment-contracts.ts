@@ -11,6 +11,7 @@ export interface Attachment {
   storedHash?: string;
   storedBytes?: number;
   preview?: string;
+  changed?: boolean;
   downloadedAt?: number;
   reason?:
     | 'reference'
@@ -24,3 +25,23 @@ export interface Attachment {
     | 'quota';
 }
 export type AttachmentList = { pending: boolean; items: Attachment[] };
+
+export interface MessageAttachments extends AttachmentList {
+  recordId: number;
+  laterTurn?: number;
+  incomplete?: boolean;
+}
+export interface AttachmentEntry {
+  recordId: number;
+  turn: number;
+  item: Attachment;
+  count: number;
+  firstTurn: number;
+  lastTurn: number;
+  input: boolean;
+  output: boolean;
+}
+export interface AttachmentPage {
+  entries: AttachmentEntry[];
+  next: number | null;
+}

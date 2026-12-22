@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import type { Envelope } from '../src/contracts';
 import { downloadImage, fileLimit, parseHosts } from '../src/server/attachment-download';
+import {
+  alignAttachments,
+  attachmentExcerpt,
+  conversationAttachments,
+  messageAttachments,
+} from '../src/server/attachment-reader';
 import { outputAttachments } from '../src/server/attachment-sources';
 import { attachmentContentType, listAttachments, serveAttachment } from '../src/server/attachments';
 import { hash } from '../src/server/codec';
@@ -343,4 +349,270 @@ test('a repeated file reuses the physical length of an existing uncompressed blo
   expect(item.storedBytes).toBe(bytes.length);
   expect(item.storedHash).toBe(item.originalHash);
   expect(await s.db.query('SELECT count(*) FROM attachment_blobs').values()).toEqual([[1]]);
+});
+
+function reported(env: Envelope, entry: string, body: object, paths: string[]) {
+  env.context.entry = entry;
+  env.context.format = entry;
+  env.report.request = {
+    body,
+    media: paths.map((path, index) => ({ index, path, mimeType: 'image/png', bytes: png.length })),
+  };
+  env.report.response = { status: 200, body: {} };
+  return env;
+}
+const placeholder = '[media:0]';
+const imagePart = { type: 'input_image', image_url: placeholder };
+
+test('raw positions survive instructions, tool expansion, Claude blocks and merged Gemini text', () => {
+  for (const [entry, body, path, index] of [
+    [
+      'openai_responses',
+      { instructions: 'system', input: [{ role: 'user', content: [imagePart] }] },
+      '/input/0/content/0/image_url',
+      1,
+    ],
+    [
+      'openai',
+      {
+        messages: [
+          { role: 'assistant', content: 'tools', tool_calls: [{}, {}] },
+          { role: 'user', content: [{ type: 'image_url', image_url: { url: placeholder } }] },
+        ],
+      },
+      '/messages/1/content/0/image_url/url',
+      3,
+    ],
+    [
+      'claude',
+      {
+        system: 'test',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'abc' },
+              { type: 'image', source: { data: placeholder } },
+            ],
+          },
+        ],
+      },
+      '/messages/0/content/1/source/data',
+      2,
+    ],
+    [
+      'gemini',
+      {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: 'a' },
+              { text: 'b' },
+              { inlineData: { mimeType: 'image/png', data: placeholder } },
+            ],
+          },
+        ],
+      },
+      '/contents/0/parts/2/inlineData/data',
+      1,
+    ],
+  ] as const) {
+    const env = reported(capture([]).env, entry, body, [path]);
+    const att = {
+      direction: 'input',
+      origin: 'egress',
+      ordinal: 0,
+      path,
+      name: '',
+      mime: 'image/webp',
+      size: 8,
+    } as const;
+    const result = alignAttachments(env, [att]);
+    expect(result?.changed.has(path)).toBeTrue();
+    if (entry === 'claude') expect(result?.messages[index]?.mediaCaption).toBe('abc');
+    if (entry === 'gemini') expect(result?.messages[index]?.mediaCaption).toBe('ab');
+    expect(path.startsWith(result?.messages[index]?.mediaPointer + '/')).toBeTrue();
+    expect(alignAttachments(env, [{ ...att, path: '/another' }])).toBeUndefined();
+    expect(alignAttachments(env, [att, att])).toBeUndefined();
+  }
+});
+
+test('omitted media needs an exact retained suffix, including the original placeholder numbers', () => {
+  const paths = Array.from({ length: 66 }, (_, i) => `/input/0/content/${i}/image_url`);
+  const body = {
+    input: [
+      { role: 'user', content: paths.map((_, i) => ({ ...imagePart, image_url: `[media:${i}]` })) },
+    ],
+  };
+  const env = reported(capture([]).env, 'openai_responses', body, paths);
+  const items = paths.slice(2).map(
+    (path, i) =>
+      ({
+        direction: 'input',
+        origin: 'egress',
+        ordinal: i,
+        path,
+        name: '',
+        mime: 'image/png',
+      }) as const,
+  );
+  const omitted = {
+    direction: 'input',
+    origin: 'egress',
+    ordinal: 64,
+    reason: 'budget',
+    name: '',
+    mime: '',
+  } as const;
+  expect(alignAttachments(env, items)).toBeUndefined();
+  expect(alignAttachments(env, [...items, omitted])?.inputs.length).toBe(64);
+  body.input[0]!.content[5]!.image_url = '[media:1]';
+  expect(alignAttachments(env, [...items, omitted])).toBeUndefined();
+});
+
+async function withMedia(
+  s: Ledger,
+  turn: string,
+  thread: string,
+  send: boolean,
+  images: Buffer[],
+  options: { instructions?: boolean; wrong?: boolean; partial?: boolean; messageId?: string } = {},
+) {
+  const paths = images.map((_, i) => `/input/0/content/${i + 1}/image_url`);
+  const { env, batch } = capture(
+    send
+      ? images.map((bytes, i) => ({
+          ...input,
+          ref: `[media:${i}]`,
+          size: bytes.length,
+          path: options.wrong ? '/messages/0' : paths[i],
+        }))
+      : [],
+    { compressImages: false },
+  );
+  if (send) {
+    for (const [i, bytes] of images.entries())
+      batch.items[i]!.data =
+        'data:image/png;base64,' + (options.partial && i === 1 ? '?' : bytes.toString('base64'));
+    expect((await post(s, batch)).status).toBe(202);
+  }
+  reported(
+    env,
+    'openai_responses',
+    {
+      previous_response_id: 'prev-' + turn,
+      instructions: options.instructions ? 'system' : undefined,
+      client_metadata: {
+        'x-codex-turn-metadata': JSON.stringify({ turn_id: turn, thread_id: thread }),
+      },
+      input: [
+        {
+          type: 'message',
+          id: options.messageId ?? 'abc',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: '检查图片' },
+            ...images.map((_, i) => ({ ...imagePart, image_url: `[media:${i}]` })),
+          ],
+        },
+      ],
+    },
+    paths,
+  );
+  env.report.response = {
+    status: 200,
+    body: {
+      status: 'completed',
+      output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到' }] },
+      ],
+    },
+  };
+  return save(s, env);
+}
+
+test('later evidence uses a single verified request within this conversation, even after reindexing', async () => {
+  const s = store();
+  await withMedia(s, '1', 'thread', false, [png], { instructions: true });
+  await withMedia(s, '2', 'thread', true, [png], { wrong: true });
+  await withMedia(s, '3', 'other', true, [png]);
+  expect((await messageAttachments(s, 1, 1)).items).toHaveLength(0);
+  await withMedia(s, '4', 'thread', true, [png]);
+  const other = Buffer.from(await new Bun.Image(png).resize(2, 2).png().bytes());
+  await withMedia(s, '5', 'thread', true, [other]);
+  const fallback = await messageAttachments(s, 1, 1);
+  expect(fallback.recordId).toBe(4);
+  expect(fallback.laterTurn).toBe(3);
+  expect(fallback.items.map((a) => a.originalHash)).toEqual([hash(png)]);
+  const own = await messageAttachments(s, 5, 0);
+  expect(own.laterTurn).toBeUndefined();
+  expect(own.items[0]?.originalHash).toBe(hash(other));
+  expect((await attachmentExcerpt(s, 4, 0)).text).toBe('检查图片');
+  expect((await attachmentExcerpt(s, 2, 0)).text).toBe('');
+  const gallery = await conversationAttachments(s, 1, 0, null);
+  expect(gallery.entries.map((e) => e.count)).toEqual([1, 2]);
+  expect(
+    (await conversationAttachments(s, 1, 0, hash(png))).entries.map((e) => e.recordId),
+  ).toEqual([4, 2]);
+  const thumb = await serveAttachment(s.db, 4, 0, 'thumb');
+  expect(thumb.headers.get('content-type')).toBe('image/webp');
+  expect((await new Bun.Image(await thumb.bytes()).metadata()).width).toBe(1);
+});
+
+test('same image in two user messages renders twice but the archive groups all positions', async () => {
+  const s = store();
+  await withMedia(s, '1', 'one', true, [png, png]);
+  await withMedia(s, '2', 'one', true, [png], { messageId: 'new' });
+  expect((await messageAttachments(s, 1, 0)).items.length).toBe(2);
+  expect((await messageAttachments(s, 2, 0)).items.length).toBe(1);
+  const { entries } = await conversationAttachments(s, 1, 0, null);
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({
+    count: 2,
+    input: true,
+    output: false,
+    firstTurn: 1,
+    lastTurn: 2,
+  });
+  expect((await conversationAttachments(s, 1, 0, hash(png))).entries.length).toBe(3);
+});
+
+test('a partial archive never borrows the missing image from a later request', async () => {
+  const s = store();
+  await withMedia(s, '1', 'one', true, [png, png], { partial: true });
+  await withMedia(s, '2', 'one', true, [png, png]);
+  const first = await messageAttachments(s, 1, 0);
+  expect(first.items).toHaveLength(1);
+  expect(first.incomplete).toBeTrue();
+  expect(first.laterTurn).toBeUndefined();
+  expect((await messageAttachments(s, 2, 0)).items).toHaveLength(2);
+});
+
+test('generated images are paged separately from the prompt and retain their direction', async () => {
+  const s = store();
+  const { env } = capture([], { compressImages: false });
+  reported(env, 'openai_responses', { input: [{ role: 'user', content: 'draw' }] }, []);
+  const output = [];
+  for (let i = 2; i < 19; i++) {
+    const bytes = await new Bun.Image(png).resize(i, i).png().bytes();
+    output.push({
+      type: 'image_generation_call',
+      status: 'completed',
+      result: Buffer.from(bytes).toString('base64'),
+    });
+  }
+  env.report.response = { status: 200, body: { status: 'completed', output } };
+  await save(s, env);
+  const first = await conversationAttachments(s, 1, 0, null);
+  expect(first.entries).toHaveLength(16);
+  expect(first.entries.every((e) => e.output && !e.input)).toBeTrue();
+  expect(first.next).toBe(16);
+  const last = await conversationAttachments(s, 1, first.next!, null);
+  expect(last.entries).toHaveLength(1);
+  expect(last.next).toBeNull();
+  expect(new Set([...first.entries, ...last.entries].map((e) => e.item.originalHash)).size).toBe(
+    17,
+  );
+  expect((await messageAttachments(s, 1, 0)).items).toHaveLength(0);
 });

@@ -34,9 +34,18 @@ function appendPart(parts: Record<string, unknown>[], value: unknown): void {
     if (part.thoughtSignature !== undefined) last.thoughtSignature = part.thoughtSignature;
   } else parts.push({ ...part });
 }
-function normalizeParts(values: unknown, role: string, completed = true): NormalizedMessage[] {
+function normalizeParts(
+  values: unknown,
+  role: string,
+  completed = true,
+  pointer?: string,
+): NormalizedMessage[] {
   const parts: Record<string, unknown>[] = [];
-  for (const value of array(values)) appendPart(parts, value);
+  const positions: number[] = [];
+  for (const [index, value] of array(values).entries()) {
+    appendPart(parts, value);
+    if (parts.length > positions.length) positions.push(index);
+  }
   const userText =
     role === 'user'
       ? boundedUserText(
@@ -49,7 +58,7 @@ function normalizeParts(values: unknown, role: string, completed = true): Normal
           ),
         )
       : '';
-  return parts.map((p) => {
+  return parts.map((p, i) => {
     const fields = { role };
     if (typeof p.text === 'string') {
       const known = Object.keys(p).every((key) =>
@@ -83,14 +92,18 @@ function normalizeParts(values: unknown, role: string, completed = true): Normal
         completed,
       );
     }
-    if (p.inlineData || p.fileData)
-      return message(
+    if (p.inlineData || p.fileData) {
+      const media = message(
         'media',
         { role, part: p },
         mediaDisplay(p, 'gemini')!.values,
         { role, media: mediaDisplay(p, 'gemini')!.label },
         completed,
       );
+      if (pointer) media.mediaPointer = `${pointer}/${positions[i]}`;
+      if (userText) media.mediaCaption = userText;
+      return media;
+    }
     return message('other', { role, part: p }, [p], fields, completed);
   });
 }
@@ -103,12 +116,14 @@ export function gemini(
     object(body.systemInstruction ?? body.system_instruction).parts,
     'system',
   );
-  for (const value of array(body.contents)) {
+  for (const [i, value] of array(body.contents).entries()) {
     const content = object(value);
     input.push(
       ...normalizeParts(
         content.parts,
         content.role === 'model' ? 'assistant' : string(content.role) || 'user',
+        true,
+        `/contents/${i}/parts`,
       ),
     );
   }

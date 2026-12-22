@@ -31,11 +31,11 @@ import {
   type InteractionSummary,
   sortInteractionMessages,
 } from '../conversation-contracts';
+import { InlineAttachments } from './AttachmentGallery';
 import { Highlight, SearchSelection } from './BodySearch';
 import { EmptyState, ErrorState, Loading } from './Feedback';
 import { Icon } from './Icon';
 import { InteractionRequests } from './InteractionRequests';
-import { MaskedMedia } from './Message';
 import { MessageMarkdown, SourceToggle } from './MessageMarkdown';
 import { RawDrawer } from './RawDrawer';
 import { RequestModel } from './RequestModel';
@@ -308,7 +308,6 @@ function InteractionText({
             />
           )}
         </div>
-        {message.media && <MaskedMedia label={message.media.label} />}
         {hit && highlight ? (
           <MatchedMessage key={hit.excerpt.matchStart} hit={hit} message={message} />
         ) : (
@@ -316,6 +315,9 @@ function InteractionText({
             {text && <MessageMarkdown text={text} source={showSource} />}
             <TextContinuation {...reader} />
           </>
+        )}
+        {message.media && (
+          <InlineAttachments key={message.id} messageId={message.id} label={message.media.label} />
         )}
         {verifiedBy ? (
           <p className="note">正文已由后续请求中的同一条消息核验。</p>

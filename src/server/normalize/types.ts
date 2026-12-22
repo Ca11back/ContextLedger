@@ -45,6 +45,10 @@ export interface NormalizedMessage {
   name?: string;
   callId?: string;
   media?: { label: string };
+  /** Source JSON pointer in the reported request. Never part of the identity hash. */
+  mediaPointer?: string;
+  /** User text from the same wire message when its blocks are normalized separately. */
+  mediaCaption?: string;
   alternatives?: number;
   parts: NormalizedPart[];
   /** Original text leaves eligible for the reading projection. */

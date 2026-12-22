@@ -75,6 +75,7 @@ function blocks(content: unknown, role: string, completed = true): NormalizedMes
   return items.map((item) => {
     const result = block(item, role, completed);
     if (result.kind === 'user') result.userText = userText;
+    if (result.media && userText) result.mediaCaption = userText;
     return result;
   });
 }
@@ -91,9 +92,12 @@ export function claude(
   events: CapturedEvent[],
 ): AdapterResult {
   const input = blocks(body.system, 'system');
-  for (const value of array(body.messages)) {
+  for (const [i, value] of array(body.messages).entries()) {
     const item = object(value);
-    input.push(...blocks(item.content, string(item.role) || 'user'));
+    const parts = blocks(item.content, string(item.role) || 'user');
+    for (const [j, part] of parts.entries())
+      if (part.media) part.mediaPointer = `/messages/${i}/content/${j}`;
+    input.push(...parts);
   }
   if (Array.isArray(final.content))
     return {

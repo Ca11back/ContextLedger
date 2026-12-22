@@ -163,8 +163,11 @@ function inputItems(body: Record<string, unknown>, enrich?: InputEnhancer): Norm
   }
   const items =
     typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : array(body.input);
-  for (const item of items) {
+  for (const [i, item] of items.entries()) {
     const message = responseItem(item);
+    if (message.media)
+      message.mediaPointer =
+        message.wireItemType === 'message' ? `/input/${i}/content` : `/input/${i}`;
     enrich?.(item, message);
     result.push(message);
   }

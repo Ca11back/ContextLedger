@@ -2011,3 +2011,189 @@ button.quota:hover {
 .ledger-attachment summary {
   cursor: pointer;
 }
+
+.request-attachment-list {
+  margin-block: 10px;
+}
+.request-attachment-list > summary,
+.attachment-provenance summary {
+  cursor: pointer;
+  color: var(--lineage-ink);
+}
+.inline-attachments {
+  margin: 6px 0 10px;
+  min-width: 0;
+}
+.attachment-status,
+.attachment-caption,
+.image-switch,
+.attachment-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.attachment-status {
+  flex-wrap: wrap;
+}
+.conversation-files {
+  padding: 14px 18px 20px;
+}
+.conversation-files > p {
+  margin-block: 0 12px;
+}
+.attachment-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+  gap: 12px;
+  margin-block: 6px;
+  align-items: start;
+}
+.inline-attachments .attachment-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 198px), 1fr));
+}
+.interaction-thread .interaction-message-user:has(.attachment-tile + .attachment-tile) {
+  inline-size: min(100%, 66ch);
+}
+.attachment-tile {
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--rule);
+  background: var(--sheet);
+  border-radius: 9px;
+  min-width: 0;
+}
+.inline-attachments .attachment-tile:only-child {
+  max-inline-size: 320px;
+}
+.inline-attachments .attachment-tile:has(.attachment-file) {
+  grid-column: 1 / -1;
+}
+.attachment-thumb {
+  display: block;
+  width: 100%;
+  height: 158px;
+  padding: 5px;
+  background: var(--paper);
+  cursor: zoom-in;
+}
+.attachment-thumb:focus-visible {
+  outline-offset: -3px;
+}
+.attachment-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.attachment-caption {
+  justify-content: space-between;
+  padding: 8px 10px;
+  color: var(--muted);
+}
+.attachment-caption .link {
+  flex: none;
+}
+.attachment-file {
+  padding: 12px 10px 4px;
+  color: var(--lineage-ink);
+}
+.attachment-file svg {
+  flex: none;
+}
+.attachment-tile > p {
+  margin: 0 10px 8px;
+}
+.attachment-provenance {
+  padding: 8px 10px;
+  border-top: 1px solid var(--rule);
+}
+.attachment-sources {
+  max-height: 220px;
+  overflow: auto;
+}
+.attachment-sources > div {
+  padding-block: 6px;
+}
+.attachment-sources .mono {
+  font-size: 11px;
+}
+.image-lightbox {
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  width: min(1240px, 94vw);
+  height: 92dvh;
+  max-height: calc(100dvh - 20px);
+  background: var(--sheet);
+  color: var(--ink);
+  overflow: hidden;
+}
+.image-lightbox[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.image-lightbox::backdrop {
+  background: #11182bd9;
+}
+.image-lightbox header strong {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.image-canvas {
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--paper);
+}
+.image-lightbox .image-canvas button {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  cursor: zoom-in;
+}
+.image-canvas button:focus-visible {
+  outline-offset: -2px;
+}
+.image-canvas img {
+  display: block;
+  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.image-lightbox .image-canvas .natural {
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  cursor: zoom-out;
+}
+.image-canvas .natural img {
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+}
+.image-lightbox footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 16px;
+}
+.image-switch {
+  flex: none;
+  padding-block: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.attachment-excerpt {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+  margin: 8px auto 8px 0;
+}

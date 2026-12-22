@@ -23,7 +23,7 @@ const origins = {
   reference: '引用',
 };
 
-export function Attachments({ recordId }: { recordId: number }) {
+export function Attachments({ recordId, folded = false }: { recordId: number; folded?: boolean }) {
   const base = '/api/attachments/' + recordId;
   const query = useQuery({
     queryKey: ['attachments', recordId],
@@ -40,7 +40,7 @@ export function Attachments({ recordId }: { recordId: number }) {
       </p>
     );
   if (!query.data.items.length) return null;
-  return (
+  const content = (
     <section className="ledger-attachments" aria-label="请求附件">
       <strong>附件 · {query.data.items.length}</strong>
       {query.data.items.map((item) => {
@@ -56,7 +56,7 @@ export function Attachments({ recordId }: { recordId: number }) {
                 rel="noreferrer"
                 aria-label={'查看大图 ' + label}
               >
-                <img loading="lazy" src={href + '?preview'} alt={label} />
+                <img loading="lazy" src={href + '?thumb'} alt={label} />
               </a>
             )}
             <div>
@@ -95,5 +95,13 @@ export function Attachments({ recordId }: { recordId: number }) {
         );
       })}
     </section>
+  );
+  return folded ? (
+    <details className="request-attachment-list">
+      <summary>本次请求携带的附件（含历史） · {query.data.items.length}</summary>
+      {content}
+    </details>
+  ) : (
+    content
   );
 }

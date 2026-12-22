@@ -18,6 +18,7 @@ import { conversationQuery, recordViewQuery, requestQuery } from '../client/quer
 import { initialStart, type ReadingStart } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
 import type { ConversationDetail, RequestRow } from '../conversation-contracts';
+import { ConversationAttachments, OpenAttachments } from './AttachmentGallery';
 import { ErrorState, Loading } from './Feedback';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { Icon } from './Icon';
@@ -251,13 +252,25 @@ export function JumpControls({
   toTop,
   toEnd,
   toActivity,
+  toAttachments,
 }: {
   toTop: () => void;
   toEnd: () => void;
   toActivity?: () => void;
+  toAttachments?: () => void;
 }) {
   return (
     <div className="reader-jumps">
+      {toAttachments && (
+        <button
+          type="button"
+          className="jump-button"
+          aria-haspopup="dialog"
+          onClick={toAttachments}
+        >
+          会话附件
+        </button>
+      )}
       {toActivity && (
         <button type="button" className="jump-button" aria-haspopup="dialog" onClick={toActivity}>
           会话活动
@@ -333,6 +346,7 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
     start: initialStart(search.t),
     revision: 0,
   }));
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
   const instance = useId();
   const restart = (start: ReadingStart) =>
@@ -360,16 +374,24 @@ export function ConversationReader({ id, search }: { id: number; search: AppSear
             toTop={() => restart({ kind: 'top' })}
             toEnd={() => restart({ kind: 'tail' })}
             toActivity={() => setActivityOpen(true)}
+            toAttachments={() => setAttachmentsOpen(true)}
           />
         }
       />
-      <InteractionTranscript
-        key={windowKey}
-        query={interactions}
-        detail={detail.data}
-        start={view.start}
-        search={search}
-      />
+      <OpenAttachments.Provider value={() => setAttachmentsOpen(true)}>
+        <InteractionTranscript
+          key={windowKey}
+          query={interactions}
+          detail={detail.data}
+          start={view.start}
+          search={search}
+        />
+      </OpenAttachments.Provider>
+      {attachmentsOpen && (
+        <ConversationDialog title="会话附件" dismiss={() => setAttachmentsOpen(false)}>
+          {() => <ConversationAttachments id={id} />}
+        </ConversationDialog>
+      )}
       {activityOpen && (
         <ConversationDialog title="会话活动" dismiss={() => setActivityOpen(false)}>
           {(close) => (

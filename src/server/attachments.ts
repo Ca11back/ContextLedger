@@ -310,7 +310,12 @@ export async function listAttachments(db: Database, id: number): Promise<Attachm
     .all(id);
   return { pending, items: rows.map((r) => JSON.parse(r.metadata)) };
 }
-export async function serveAttachment(db: Database, id: number, ordinal: number, preview: boolean) {
+export async function serveAttachment(
+  db: Database,
+  id: number,
+  ordinal: number,
+  preview: boolean | 'thumb',
+) {
   const row = await db
     .query<{
       metadata: string;
@@ -325,6 +330,23 @@ export async function serveAttachment(db: Database, id: number, ordinal: number,
   const mime = meta.preview;
   if (preview && (!mime || !/^image\/(jpeg|png|webp|gif)$/.test(mime)))
     throw new LedgerError(404, 'no_preview');
+  if (preview === 'thumb') {
+    try {
+      const thumb = await new Bun.Image(payload, { maxPixels })
+        .resize(320, 320, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 78 })
+        .bytes();
+      return new Response(Buffer.from(thumb), {
+        headers: {
+          'Content-Type': 'image/webp',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        },
+      });
+    } catch {
+      throw new LedgerError(422, 'no_preview');
+    }
+  }
   const name = (meta.name || 'attachment-' + id + '-' + ordinal)
     .replace(/[/\\\p{Cc}]/gu, '_')
     .toWellFormed();
