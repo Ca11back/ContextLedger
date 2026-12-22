@@ -1982,3 +1982,32 @@ button.quota:hover {
     display: none;
   }
 }
+
+.ledger-attachments {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  margin-block: 8px;
+}
+.ledger-attachment {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  border-top: 1px solid var(--rule);
+  padding-block-start: 8px;
+  overflow-wrap: anywhere;
+}
+.ledger-attachment > div {
+  min-width: 0;
+}
+.ledger-attachment img {
+  inline-size: clamp(64px, 15vw, 128px);
+  block-size: 86px;
+  object-fit: contain;
+  background: var(--tool);
+  border-radius: 5px;
+}
+.ledger-attachment summary {
+  cursor: pointer;
+}

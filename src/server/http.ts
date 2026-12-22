@@ -1,3 +1,4 @@
+import { attachmentContentType, attachmentMaxBody } from './attachments';
 import { privateHeaders, requireAdmin, requireIngest } from './auth';
 import {
   type DiagnosticEndpoint,
@@ -50,6 +51,10 @@ export async function ingestHttp(
     requireIngest(request, store.config);
     const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
     phase = 'read';
+    if (contentType.split(';', 1)[0]?.trim() === attachmentContentType) {
+      await store.attachments.receive(() => readBounded(request, attachmentMaxBody));
+      return privateHeaders(new Response(null, { status: 202 }));
+    }
     if (contentType.split(';', 1)[0]?.trim() === reportFailureContentType) {
       const bytes = await readBounded(request, Math.min(256, store.config.maxBodyBytes));
       let diagnostic: unknown;

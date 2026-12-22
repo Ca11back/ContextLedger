@@ -156,7 +156,7 @@ const mediaNames: Record<string, string> = {
 };
 
 export function MaskedMedia({ label }: { label: string }) {
-  return <span className="media-chip">{mediaNames[label] ?? label} · 已由网关遮罩</span>;
+  return <span className="media-chip">{mediaNames[label] ?? label} · 正文已由网关遮罩</span>;
 }
 
 /**

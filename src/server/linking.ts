@@ -4,7 +4,7 @@ import type { AnnouncedOutputItem, NormalizedRequest } from './normalize/types';
 import type { SearchProjection, SearchToolEvidence } from './search-evidence';
 import { publishCharges, SearchIndex } from './search-index';
 import { type Statistics, statisticColumns, statistics } from './statistics';
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 interface Parent {
   id: number;
   source: string;

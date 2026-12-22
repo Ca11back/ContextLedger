@@ -1,6 +1,6 @@
 # 部署和运维
 
-ContextLedger 1.0.2 只使用 PostgreSQL。服务启动时按顺序执行镜像内的 SQL 迁移，完成后才开始监听。推荐给 CL 单独的 PostgreSQL 19 实例、卷和内存预算。new-api 只需通过 HTTP 与 CL 通信。
+ContextLedger 1.1.0 只使用 PostgreSQL。服务启动时按顺序执行镜像内的 SQL 迁移，完成后才开始监听。推荐给 CL 单独的 PostgreSQL 19 实例、卷和内存预算。new-api 只需通过 HTTP 与 CL 通信。
 
 **从 0.x 升级会中断历史连续性。** 1.0 没有 SQLite 驱动或自动导入器。需要旧数据时保留旧库和对应的旧服务版本，另行安排离线转换及核对。直接启动 1.0 会在新数据库中开始收录。回退到旧服务后，切换期间写入 PostgreSQL 的请求仍只保存在 PostgreSQL 中。
 
@@ -12,8 +12,8 @@ ContextLedger 1.0.2 只使用 PostgreSQL。服务启动时按顺序执行镜像�
 bun install --frozen-lockfile
 bun run build
 bun run audit:client
-bun run package:runtime --output artifacts/contextledger-1.0.2
-docker build -t local/contextledger:1.0.2 artifacts/contextledger-1.0.2
+bun run package:runtime --output artifacts/contextledger-1.1.0
+docker build -t local/contextledger:1.1.0 artifacts/contextledger-1.1.0
 ```
 
 ## 使用 Compose
@@ -27,9 +27,19 @@ docker compose --env-file deploy/ledger.env -f deploy/compose.example.yaml up -d
 curl -fsS http://127.0.0.1:18740/healthz
 ```
 
-确认返回版本 `1.0.2`、`wire: [3]` 和 `entryCategory: true`。健康检查反映启动状态，查询能力可登录后通过活动总览确认。插件 0.3.7 使用 `http://contextledger:3000/api/ingest`、相同的来源和上传令牌。用一条测试请求核对请求详情、会话与费用。
+确认返回版本 `1.1.0`、`wire: [3]` 和 `entryCategory: true`。健康检查反映启动状态，查询能力可登录后通过活动总览确认。插件 0.4.0 使用 `http://contextledger:3000/api/ingest`、相同的来源和上传令牌。用一条测试请求核对请求详情、会话与费用。
 
 1.0.2 首次启动会将历史提问的去重标识从预览 JSON 提取到 `interaction_messages.input_key`，重建对应索引并更新统计信息。原始归档内容不变。迁移完成后，旧程序无法直接打开新版数据库。
+
+## 附件采集
+
+先备份 PostgreSQL，再升级 CL 至 1.1.0，确认健康后安装 0.4.0 插件，最后按需开启采集。旧服务会拒收带附件计划的整份报告。迁移 004 只新增附件表、索引、函数和触发器，旧请求不回填。旧版程序遇到迁移版本 4 会拒绝启动。回退前先关闭采集、等暂存和处理队列排空并备份，保留附件数据，勿直接删除迁移记录或表。
+
+- 在 new-api RC53 的请求处理实例分别启用「额外采集图片」「额外采集其他文件」，默认均关。沿用请求类别和用户、Key 筛选。关闭额外采集不会清除常规报告里已有的小图、文件引用、签名链接或历史附件。告知用户并限制后台及备份访问权限。
+- CL 对 JSON 使用 egress，通常能看到官方压缩后的内容。部分渠道还会转换协议。表单文件使用 ingress，推荐全局或已选定分组的实例，晚执行的渠道绑定可能看不到表单。同步采集可能增加延迟，每次尝试可能重复上传。使用同一 /api/ingest 地址，代理需允许 23 MiB 请求体，普通报告仍限 1 MiB。每个钩子最多 1 次上传、8 个文件、合计 16 MiB，单文件最多 8 MiB。按附件顺序从末尾选取，最多记录末尾 64 个附件的详细信息。
+- 网关日志的 findings.category 含随机关联号，不含文件内容。服务校验来源、实例、用户、令牌及出站尝试，再关联到报告。报告丢失或日志截断可能导致无法关联。暂存独立使用最多两个数据库连接，并发超限时跳过附件。临时上传保留 1 小时，超时完成的任务可能无法关联，最多 128 批，总量上限为 64 MiB 与归档预算四分之一的较小值。
+- 「有损压缩归档图片」默认开启，WebP 质量 60，可选 1–100。不缩放，静态 JPEG、PNG、WebP 仅在变小时采用副本。超过 1200 万像素不转码。动图、SVG 及其他文件不转码。原件和归档内容分别计算 SHA-256，有损副本无法恢复原图。相同原件及相同编码共用一个归档对象，最后一条引用淘汰时释放。管理员可在请求详情或原始数据抽屉查看。
+- 仅提取报告里完整的受支持图片字段。启用图片后，可在服务端设置 `LEDGER_ARTIFACT_HOSTS`，例如 `images.example.org,cdn.example.org`。只填信任的生成文件专用域名，禁止通配符，不要填用户可自由上传文件的通用网站。默认空。仅异步下载成功的 Images API 响应 `data[].url`，仅 HTTPS 默认端口及公网 IPv4，禁止重定向、代理与转发凭据。临时地址过期、超限或不可信时只留报告。任务混合网址、正文、文件 ID 和用户提供的网址不触发下载。
 
 ## 归档配额与备份
 

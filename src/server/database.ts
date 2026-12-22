@@ -24,7 +24,12 @@ type Context = {
   signal?: AbortSignal;
   transaction?: 'read' | 'write';
 };
-const migrations = ['001_archive.sql', '002_retention.sql', '003_prompt_keys.sql'];
+const migrations = [
+  '001_archive.sql',
+  '002_retention.sql',
+  '003_prompt_keys.sql',
+  '004_attachments.sql',
+];
 
 const decimalAmounts = new Set([
   'amount',
@@ -67,14 +72,16 @@ function logSlowQuery(start: number, text: string, name: QueryName) {
 export class Database {
   private readonly reader: SQL;
   private readonly writer: SQL;
+  private readonly inbox: SQL;
   private readonly scope = new AsyncLocalStorage<Context>();
   private initialization?: Promise<void>;
   constructor(url: string) {
     if (!/^postgres(ql)?:\/\//.test(url)) throw new Error('A PostgreSQL URL is required');
-    const pool = (max: number, timeout: number) =>
+    const pool = (max: number, timeout: number, connectionTimeout?: number) =>
       new SQL(url, {
         max,
         bigint: true,
+        connectionTimeout,
         // Short dashboard queries should not pay LLVM compilation costs on cold connections.
         connection: {
           jit: 'off',
@@ -84,6 +91,17 @@ export class Database {
       });
     this.reader = pool(4, 15000);
     this.writer = pool(2, 30000);
+    this.inbox = pool(2, 1500, 2);
+  }
+  // The gateway is waiting. Never queue behind the main writer or maintenance.
+  // Only serialize the inbox quota check with other uploads, on a separate pool.
+  async stageAttachments<T>(fn: () => Promise<T>) {
+    await this.ready();
+    return this.inbox.begin(async (tx) => {
+      await tx`SET LOCAL lock_timeout='250ms'`;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(current_schema()), 173903)`;
+      return this.scope.run({ connection: tx, name: 'ingest' }, fn);
+    }) as Promise<T>;
   }
   ready() {
     this.initialization ??= this.migrate();
@@ -197,6 +215,6 @@ export class Database {
     return this.scope.getStore()?.transaction === 'write';
   }
   async close() {
-    await Promise.all([this.reader.close(), this.writer.close()]);
+    await Promise.all([this.reader.close(), this.writer.close(), this.inbox.close()]);
   }
 }

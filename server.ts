@@ -12,7 +12,10 @@ const publicRoot = resolve('dist/client');
 const server = Bun.serve({
   hostname: process.env.LEDGER_HOST ?? '127.0.0.1',
   port: Number(process.env.PORT ?? 3000),
-  maxRequestBodySize: Number(process.env.LEDGER_MAX_BODY_BYTES ?? 1048576),
+  maxRequestBodySize: Math.max(
+    23 * 1024 * 1024,
+    Number(process.env.LEDGER_MAX_BODY_BYTES ?? 1048576),
+  ),
   idleTimeout: 30,
   async fetch(request) {
     const url = new URL(request.url);

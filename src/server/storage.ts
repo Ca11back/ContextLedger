@@ -1,6 +1,7 @@
 import { isEntryCategory } from '../../plugins/ca11back_contextledger/plugin.js';
 import { type Envelope, metadata, object, type RecordMeta } from '../contracts';
 import { rotationStart, rotationTarget } from '../retention';
+import { AttachmentArchive } from './attachments';
 import { decodeParts, hash, type Prepared, prepare, verify } from './codec';
 import type { Config } from './config';
 import { Database } from './database';
@@ -70,6 +71,7 @@ export interface StorageSummary {
 }
 export class Ledger {
   readonly db: Database;
+  readonly attachments = new AttachmentArchive(this);
   readonly conversations: ConversationIndex;
   private readonly interactions: InteractionIndex;
   private pending = 0;
@@ -235,6 +237,7 @@ export class Ledger {
       source: envelope.source,
       received_at: options.receivedAt ?? options.now?.() ?? Date.now(),
     };
+    const attachments = this.attachments.shouldEnqueue(envelope);
     let rotate = false;
     const receipt = await this.transaction(async () => {
       const existing = await this.db
@@ -278,6 +281,7 @@ export class Ledger {
         );
       const id = result!.id;
       await this.db.query('INSERT INTO request_payloads VALUES(?,?)').run(id, prepared.payload);
+      if (attachments) await this.attachments.enqueue(id);
       await indexThinking(this.db, id, thinking);
       const membership = await this.conversations.insert(
         id,
@@ -321,6 +325,7 @@ export class Ledger {
       }
       return { id, duplicate: false, hash: bodyHash };
     });
+    if (attachments) this.attachments.wake();
     if (rotate) {
       const started = performance.now();
       void this.maintain().catch((error) =>
@@ -408,7 +413,10 @@ export class Ledger {
     let first = true;
     for (;;) {
       const more = await this.db.transaction(async () => {
-        if (first) await pruneGatewayAudit(this.db, now);
+        if (first) {
+          await pruneGatewayAudit(this.db, now);
+          await this.db.query('DELETE FROM attachment_inbox WHERE expires_at<=?').run(now);
+        }
         const { allocated } = await this.storageSummary();
         if (allocated >= (max * rotationStart) / 100) this.cleaning = true;
         if (!this.cleaning && !this.config.maxAgeDays) return false;
@@ -550,6 +558,7 @@ export class Ledger {
     }, 'rebuild_conversations');
   }
   async close() {
+    await this.attachments.close();
     await this.maintenance;
     return await this.db.close();
   }
@@ -572,6 +581,7 @@ const captureKeys = [
   'lifecycle_residue',
   'lifecycle_omissions',
   'request_plugins',
+  'attachments',
 ];
 const contextKeys = [
   'format',

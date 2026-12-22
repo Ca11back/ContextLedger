@@ -1,21 +1,17 @@
 ---
 changelogVersion: 1
 plugin: "ca11back_contextledger"
-version: "0.3.7"
+version: "0.4.0"
 locale: "zh-CN"
 ---
 # Changelog
 
-## [0.3.7]
+## [0.4.0]
 
 ### Added
 
-- 增加「请求类别」选项。默认保持采集范围，可选「仅会话相关请求」。
-
-### Fixed
-
-- 按客户端入口识别 Responses 流和 Codex 预热。保留上游格式用于解释用量，仅发送入口类别，省略请求路径。
+- 支持按实例选择图片和其他附件，服务端可压缩归档副本。
 
 ### Migration
 
-- 先升级 ContextLedger 服务，确认 `/healthz` 支持 wire 3 且 `entryCategory` 为 `true`，再启用此插件。已有 schema 12 可沿用。
+- 先升级服务至 1.1.0，确认健康后在 new-api RC53 安装 0.4.0，最后按需开启额外采集。旧版服务会拒收带附件计划的整份报告。

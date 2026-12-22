@@ -1,7 +1,7 @@
 // ContextLedger request plugin for new-api apiVersion 1.
 // Sends eligible finished requests to a self-hosted ContextLedger service: https://github.com/Ca11back/ContextLedger
 export const meta = {
-  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.3.7',
+  apiVersion: 1, key: 'ca11back_contextledger', name: 'ContextLedger', version: '0.4.0', optional: true,
   author: { name: 'Ca11back', url: 'https://github.com/Ca11back' },
   description: {
     en: 'ContextLedger: save readable request and reply content for admin audit',
@@ -12,6 +12,26 @@ export const meta = {
       url: { type: 'string', format: 'url', title: { en: 'Ingestion URL', 'zh-CN': '接收地址' } },
       token: { type: 'string', format: 'password', title: { en: 'Ingestion token', 'zh-CN': '上传令牌' } },
       source: { type: 'string', title: { en: 'Source identity', 'zh-CN': '来源名称' } },
+      captureImages: {
+        type: 'boolean', default: false,
+        title: { en: 'Collect image attachments', 'zh-CN': '额外采集图片' },
+        description: { en: 'Upload input images and process reported images. Existing reports may already include image data.', 'zh-CN': '上传输入图片，提取报告中的图片。关闭后常规报告仍可能包含图片数据。' },
+      },
+      captureFiles: {
+        type: 'boolean', default: false,
+        title: { en: 'Collect other attachments', 'zh-CN': '额外采集其他文件' },
+        description: { en: 'Upload original documents, audio, video and other files. Uploads can add latency.', 'zh-CN': '上传文档、音视频等原文件，可能增加请求耗时。' },
+      },
+      compressImages: {
+        type: 'boolean', default: true, visibleWhen: { captureImages: true },
+        title: { en: 'Compress archived images', 'zh-CN': '有损压缩归档图片' },
+        description: { en: 'Allow ContextLedger to keep a smaller WebP copy. Does not change model inputs.', 'zh-CN': '允许服务端保存较小的 WebP 副本，不修改模型输入。' },
+      },
+      imageQuality: {
+        type: 'integer', default: 60, minimum: 1, maximum: 100,
+        visibleWhen: { captureImages: true, compressImages: true },
+        title: { en: 'WebP quality', 'zh-CN': 'WebP 质量' },
+      },
       reportCategories: {
         type: 'string',
         title: { en: 'Request categories', 'zh-CN': '请求类别' },
@@ -364,6 +384,8 @@ export function createEnvelope(ctx, record, uploadId) {
   if (object(ctx.instance) && typeof ctx.instance.id === 'string' && ctx.instance.id)
     context.instanceId = ctx.instance.id.slice(0, 256);
   const normalized = normalizeReport(context, selectReport(record));
+  const attachments = attachmentPlan(ctx, record);
+  if (attachments) normalized.capture.attachments = attachments;
   const requestPlugins = summarizeRequestPlugins(record.requestPlugins);
   if (requestPlugins) normalized.capture.request_plugins = requestPlugins;
   return { version: 2, upload_id: uploadId, source: ctx.config.source, context, capture: normalized.capture, report: normalized.report };
@@ -537,13 +559,95 @@ export function isCodexPrewarmReport(ctx, record) {
   return complete;
 }
 
+// No shared JS state between calls. A finding is public, so carry only an opaque
+// correlation ID, never a file name, URL, user ID or credential.
+function capturePrefix(ctx) {
+  return 'cl.' + utils.sha256(ctx.instance.id).slice(0, 16) + '.';
+}
+function captureEnabled(ctx) {
+  return ctx.config?.captureImages === true || ctx.config?.captureFiles === true;
+}
+function shortField(value) {
+  // Only our data member may expand to media when the host streams this JSON.
+  return typeof value === 'string' && !value.includes('[media:') ? value.slice(0, 256) : '';
+}
+function collect(ctx, req, stage) {
+  const pass = { action: 'continue' };
+  if (!captureEnabled(ctx) || ctx.format === 'embedding' || !ctx.instance?.id ||
+      !shouldReport(ctx.config, ctx) || !categoryAllowed(ctx, {})) return pass;
+  if (entryCategory(ctx, {}) === 'embedding' ||
+      (entryCategory(ctx, {}) === 'openai_responses' && req.body?.generate === false)) return pass;
+  const files = utils.attachments();
+  if (!files.length) return pass;
+  const id = utils.uuid();
+  const prefix = capturePrefix(ctx);
+  let budget = 16 * 1024 * 1024, refs = 0;
+  const items = [];
+  for (let i = files.length - 1; i >= 0 && items.length < 64; i--) {
+    const f = files[i];
+    const item = { index: i, name: shortField(f.filename), mime: shortField(f.mime),
+      kind: f.kind, path: shortField(f.path), size: f.size };
+    const capture = f.kind === 'image' ? ctx.config.captureImages : ctx.config.captureFiles;
+    if (!f.ref) item.reason = 'reference';
+    else if (capture !== true) item.reason = 'disabled';
+    else if (!Number.isSafeInteger(f.size) || f.size <= 0 || f.size > 8 * 1024 * 1024) item.reason = 'size';
+    else if (refs >= 8 || f.size > budget) item.reason = 'budget';
+    else {
+      refs++;
+      budget -= f.size;
+      item.data = f.ref;
+    }
+    items.push(item);
+  }
+  const batch = { id, source: ctx.config.source, instance: ctx.instance.id,
+    user: ctx.user?.id ?? null, token: ctx.token?.id ?? null, stage,
+    attempt: ctx.attempt, items: items.reverse(), omitted: files.length - items.length };
+  if ([batch.source, batch.instance].some(s => typeof s !== 'string' || s.includes('[media:'))) return pass;
+  let marker = 'failed';
+  try {
+    const res = utils.fetch({ url: ctx.config.url, method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.contextledger.attachments+json', Authorization: 'Bearer ' + ctx.config.token },
+      body: JSON.stringify(batch) });
+    if (res.status === 202) marker = id;
+  } catch { /* optional capture must never reject the relay */ }
+  return { action: 'continue', findings: [{ rule: 'attachments', category: prefix + marker, count: files.length }] };
+}
+export function ingress(ctx, req) {
+  return req.form === true ? collect(ctx, req, 'ingress') : { action: 'continue' };
+}
+export function egress(ctx, req) {
+  return collect(ctx, req, 'egress');
+}
+function attachmentPlan(ctx, record) {
+  if (!captureEnabled(ctx) || !ctx.instance?.id) return;
+  const plan = { images: ctx.config.captureImages === true, files: ctx.config.captureFiles === true,
+    quality: ctx.config.compressImages === false ? 0 : (ctx.config.imageQuality ?? 60) };
+  const prefix = capturePrefix(ctx);
+  const matches = [];
+  for (const step of record.requestPlugins || []) {
+    if (step.plugin !== 'ca11back_contextledger' || !['egress','ingress'].includes(step.stage)) continue;
+    for (const finding of step.findings || []) {
+      if (typeof finding.category === 'string' && finding.category.startsWith(prefix))
+        matches.push({ stage: step.stage, batch: finding.category.slice(prefix.length) });
+    }
+  }
+  // A task may turn a form into JSON. Prefer its outgoing representation.
+  const outgoing = matches.filter(m => m.stage === 'egress');
+  const selected = outgoing.length ? outgoing : matches;
+  if (selected.length === 1) Object.assign(plan, selected[0]);
+  else if (selected.length) plan.batch = 'ambiguous';
+  if (plan.stage === 'egress') plan.attempt = ctx.attempt;
+  return plan;
+}
+function categoryAllowed(ctx, record) {
+  const mode = ctx.config?.reportCategories;
+  return mode === undefined || mode === 'all' || (mode === 'conversation' && conversationEntries.includes(entryCategory(ctx, record)));
+}
 export function report(ctx, record) {
   if (ctx.format === 'embedding') return;
   if (!shouldReport(ctx.config, record)) return;
   const entry = entryCategory(ctx, record);
-  const categories = ctx.config?.reportCategories;
-  if (categories !== undefined && categories !== 'all' &&
-      (categories !== 'conversation' || !conversationEntries.includes(entry))) return;
+  if (!categoryAllowed(ctx, record)) return;
   if (isCodexPrewarmReport({ entry, format: ctx.format }, record)) return;
   const send = (contentType, body) => utils.fetch({
     url: ctx.config.url,

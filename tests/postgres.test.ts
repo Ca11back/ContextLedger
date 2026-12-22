@@ -10,7 +10,7 @@ test('PostgreSQL reuses its schema and rolls back an interrupted archive write',
   const reopened = new TestDatabase(url);
   await reopened.ready();
   expect(await db.query('SELECT version FROM ledger_migrations ORDER BY version').values()).toEqual(
-    [[1], [2], [3]],
+    [[1], [2], [3], [4]],
   );
   await expect(
     db.transaction(async () => {

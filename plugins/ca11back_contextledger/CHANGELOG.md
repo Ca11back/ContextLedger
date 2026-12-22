@@ -1,23 +1,19 @@
 ---
 changelogVersion: 1
 plugin: "ca11back_contextledger"
-version: "0.3.7"
+version: "0.4.0"
 locale: "en"
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
 
-## [0.3.7]
+## [0.4.0]
 
 ### Added
 
-- Choose **Conversation requests only** under **Request categories** to narrow reporting. The default keeps the existing scope.
-
-### Fixed
-
-- Use the client route to identify Responses streams and Codex prewarm acknowledgements. Keep the upstream format for usage and send only the route category, omitting the request path.
+- Collect images and other attachments per instance with optional compression in the collector.
 
 ### Migration
 
-- Upgrade ContextLedger first. Check that `/healthz` supports wire 3 and returns `entryCategory: true` before enabling this plugin. Existing schema 12 databases remain compatible.
+- Upgrade ContextLedger to 1.1.0, check service health, then install 0.4.0 on new-api RC53 before enabling collection. Older services reject the entire report when it includes an attachment plan.

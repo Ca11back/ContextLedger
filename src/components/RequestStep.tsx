@@ -15,6 +15,7 @@ import { scrollToReaderItem } from '../client/reading';
 import { type AppSearch, openAt } from '../client/search';
 import type { MessageView, TurnView } from '../client/transcript';
 import type { TurnSummary } from '../conversation-contracts';
+import { Attachments } from './Attachments';
 import { GatewayLogDetails } from './GatewayLogDetails';
 import { LeadingHistory, MessageList } from './Message';
 import { RequestBadges } from './RequestBadges';
@@ -115,6 +116,7 @@ export function TurnMetadata({ turn }: { turn: TurnSummary }) {
           </>
         )}
       </dl>
+      {turn.media && <Attachments recordId={turn.recordId} />}
       <GatewayLogDetails recordId={turn.recordId} />
     </>
   );

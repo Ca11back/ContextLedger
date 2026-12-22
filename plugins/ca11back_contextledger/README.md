@@ -5,7 +5,7 @@ translations:
 ---
 # ContextLedger
 
-Version 0.3.7 identifies the client protocol across upstream conversions and adds an option to record conversation requests only.
+Version 0.4.0 optionally collects images and other attachments without changing model inputs.
 
 new-api logs who called which model and how many tokens they used, but not what was said. This plugin sends the content of eligible finished requests and replies to your own [ContextLedger](https://github.com/Ca11back/ContextLedger) service, where administrators can browse and search it in a web page.
 
@@ -13,8 +13,8 @@ new-api logs who called which model and how many tokens they used, but not what 
 
 This plugin only sends data. You need a running ContextLedger service that new-api can reach, for example in the same Docker network. Follow the [deployment guide](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md) first.
 
-- The reporting scope controls described below are available in new-api v1.0.0-rc.52.
-- Upgrade ContextLedger first. Check that `/healthz` includes 3 in `wire` and returns `entryCategory: true` before enabling this version. You can keep a schema 12 database.
+- The reporting scope controls described below are available in new-api v1.0.0-rc.53.
+- Upgrade to ContextLedger 1.1.0 first. Verify the version and wire 3 at `/healthz`.
 - It is not a channel type. It needs no vendor account or API key.
 
 ## Privacy
@@ -66,7 +66,7 @@ The plugin trims each record so that people can read it:
 - Encrypted fields such as `encrypted_content` are dropped. Nobody can read or audit them.
 - Random padding in Responses stream deltas is removed before upload, including when the stream events are kept.
 - For streamed replies, only the final reply is kept when it provably contains everything the stream fragments said.
-- Images are never sent. new-api already replaces them with placeholders like `[media:N]`.
+- Extra attachment collection is off by default. Regular reports may still contain inline images, file IDs and signed links.
 - The archive keeps request timing, protocol and model, gateway identity labels and IDs, and the available host usage and charges. Request paths, attempts, response content type, and original response size are omitted. The request-plugin summary contains up to 12 entries with plugin keys, stages, rejection or unchecked status, and counts of changes and masked spans when available. It marks truncated summaries and omits patch paths, values, and plugin messages.
 
 It never sends the plugin configuration or request headers.
@@ -75,9 +75,15 @@ It never sends the plugin configuration or request headers.
 
 Long conversations repeat their whole history in every request. The plugin splits the content into small pieces and first sends only a list of their fingerprints. The service answers with the pieces it does not have yet, and the plugin uploads just those. The longer a conversation runs, the less each request has to upload.
 
+## Extra attachments
+
+Turn on images and other files separately. Synchronous uploads can add latency. Failed uploads let the request continue. Capture runs at egress for JSON or ingress for form files. Each hook sends up to eight attachments, 8 MiB each and 16 MiB combined. The plugin log carries a random batch ID. Truncation may prevent matching. Allow 23 MiB bodies on the ingestion proxy.
+
+The collector keeps smaller lossy WebP copies at quality 60 by default without resizing. Disable compression to keep originals. Downloads of generated Images API results require trusted hosts in LEDGER_ARTIFACT_HOSTS on the collector. Text and mixed task URLs never trigger downloads.
+
 ## Limits
 
-- new-api lets a plugin make at most 4 HTTP calls per request, each up to 1 MiB. So one request can upload about 3 MiB of new content. A larger new conversation is saved as "incomplete" and finished by its next requests. Incomplete records that nobody finishes within 1 hour are dropped.
+- The report hook allows four HTTP calls, each with up to 1 MiB of JSON. So one request can upload about 3 MiB of new content. A larger new conversation is saved as "incomplete" and finished by its next requests. Incomplete records that nobody finishes within 15 minutes are dropped.
 - new-api passes at most about 1 MiB of each reply to plugins. The rest cannot be saved.
 - When the gateway is busy or restarting, or the upload fails, some requests may not be saved.
 - Content is uploaded over the URL you configure. Use a private network or HTTPS.

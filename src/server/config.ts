@@ -1,8 +1,10 @@
 import type { GatewayConfigIssue } from '../gateway-contracts';
+import { parseHosts } from './attachment-download';
 import { type GatewayConfig, loadGatewayConfig } from './gateway-config';
 
 export interface Config {
   database: string;
+  artifactHosts?: string[];
   maxStorageBytes: number;
   maxAgeDays?: number;
   maxBodyBytes: number;
@@ -39,6 +41,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   );
   const config: Config = {
     database: required('LEDGER_DATABASE_URL'),
+    artifactHosts: parseHosts(env.LEDGER_ARTIFACT_HOSTS),
     maxStorageBytes,
     maxBodyBytes,
     reserveBytes,

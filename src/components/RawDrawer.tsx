@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PointerEvent, useEffect, useId, useRef, useState } from 'react';
 import { recordViewQuery } from '../client/queries';
 import type { RecordView } from '../view-contracts';
+import { Attachments } from './Attachments';
 import { ErrorState } from './Feedback';
 import { Icon } from './Icon';
 
@@ -92,6 +93,7 @@ export function RawBrowser({ recordId }: { recordId: number }) {
   const open = (path: string[]) => setLocation({ path, offsets: [0] });
   return (
     <div className="raw-browser">
+      <Attachments recordId={recordId} />
       <nav className="raw-path" aria-label="数据路径">
         <button type="button" className="link" onClick={() => open([])}>
           全部

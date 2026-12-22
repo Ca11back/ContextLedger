@@ -70,6 +70,7 @@ const statuses: Record<string, number | number[]> = {
   json_required: 415,
   empty_body: 400,
   invalid_envelope: 400,
+  invalid_attachments: 400,
   invalid_report_diagnostic: 400,
   body_too_large: 413,
   upload_id_conflict: 409,
