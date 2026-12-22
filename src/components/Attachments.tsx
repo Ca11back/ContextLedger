@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import type { AttachmentList } from '../attachment-contracts';
+import { archiveLabel } from '../client/attachment-label';
 import { bytes, dateTime } from '../client/format';
 import { readJson } from '../client/queries';
 import { ErrorState } from './Feedback';
@@ -46,7 +47,7 @@ export function Attachments({ recordId, folded = false }: { recordId: number; fo
       {query.data.items.map((item) => {
         const href = base + '/' + item.ordinal;
         const label = item.name || item.mime || '附件 ' + (item.ordinal + 1);
-        const compressed = item.originalHash !== item.storedHash;
+        const archive = archiveLabel(item);
         return (
           <div key={item.ordinal} className="ledger-attachment">
             {item.preview && (
@@ -64,14 +65,14 @@ export function Attachments({ recordId, folded = false }: { recordId: number; fo
                 {item.direction === 'input' ? '输入' : '输出'} · {origins[item.origin]} · {label}
               </div>
               <div className="muted small">
-                {item.reason ? reasonLabels[item.reason] : compressed ? 'WebP 压缩副本' : '原件'}
+                {item.reason ? reasonLabels[item.reason] : archive.label}
                 {item.size !== undefined && ' · ' + bytes(item.size)}
-                {compressed && item.storedBytes !== undefined && ' → ' + bytes(item.storedBytes)}
+                {archive.copy && item.storedBytes !== undefined && ' → ' + bytes(item.storedBytes)}
                 {item.downloadedAt && ' · CL 下载于 ' + dateTime(item.downloadedAt)}
               </div>
               {item.storedHash && (
                 <a className="link small" href={href} download>
-                  下载{compressed ? '副本' : '原件'}
+                  下载{archive.copy ? '审计副本' : '原件'}
                 </a>
               )}
               {(item.path || item.originalHash) && (
@@ -83,13 +84,14 @@ export function Attachments({ recordId, folded = false }: { recordId: number; fo
                       原件 SHA-256 <code>{item.originalHash}</code>
                     </div>
                   )}
-                  {compressed && (
+                  {archive.copy && (
                     <div>
                       副本 SHA-256 <code>{item.storedHash}</code>
                     </div>
                   )}
                 </details>
               )}
+              {archive.note && <div className="muted small">{archive.note}</div>}
             </div>
           </div>
         );

@@ -351,12 +351,18 @@ test('a repeated file reuses the physical length of an existing uncompressed blo
   expect(await s.db.query('SELECT count(*) FROM attachment_blobs').values()).toEqual([[1]]);
 });
 
-function reported(env: Envelope, entry: string, body: object, paths: string[]) {
+function reported(
+  env: Envelope,
+  entry: string,
+  body: object,
+  paths: string[],
+  mimeType = 'image/png',
+) {
   env.context.entry = entry;
   env.context.format = entry;
   env.report.request = {
     body,
-    media: paths.map((path, index) => ({ index, path, mimeType: 'image/png', bytes: png.length })),
+    media: paths.map((path, index) => ({ index, path, mimeType, bytes: png.length })),
   };
   env.report.response = { status: 200, body: {} };
   return env;
@@ -471,13 +477,48 @@ test('omitted media needs an exact retained suffix, including the original place
   expect(alignAttachments(env, [...items, omitted])).toBeUndefined();
 });
 
+test('JPEG MIME aliases do not create a false changed marker', () => {
+  const path = '/input/0/content/0/image_url';
+  const env = reported(
+    capture([]).env,
+    'openai_responses',
+    {
+      input: [
+        { type: 'message', role: 'user', content: [{ ...imagePart, image_url: '[media:0]' }] },
+      ],
+    },
+    [path],
+    'image/jpeg',
+  );
+  const result = alignAttachments(env, [
+    {
+      direction: 'input',
+      origin: 'egress',
+      ordinal: 0,
+      path,
+      name: '',
+      mime: 'image/jpg',
+      size: png.length,
+    },
+  ]);
+  expect(result?.changed.size).toBe(0);
+});
+
 async function withMedia(
   s: Ledger,
   turn: string,
   thread: string,
   send: boolean,
   images: Buffer[],
-  options: { instructions?: boolean; wrong?: boolean; partial?: boolean; messageId?: string } = {},
+  options: {
+    instructions?: boolean;
+    wrong?: boolean;
+    partial?: boolean;
+    messageId?: string;
+    kind?: 'turn' | 'compaction';
+    duplicate?: boolean;
+    history?: boolean;
+  } = {},
 ) {
   const paths = images.map((_, i) => `/input/0/content/${i + 1}/image_url`);
   const { env, batch } = capture(
@@ -501,13 +542,18 @@ async function withMedia(
     env,
     'openai_responses',
     {
-      previous_response_id: 'prev-' + turn,
+      previous_response_id:
+        options.history || options.kind === 'compaction' ? undefined : 'prev-' + turn,
       instructions: options.instructions ? 'system' : undefined,
       client_metadata: {
-        'x-codex-turn-metadata': JSON.stringify({ turn_id: turn, thread_id: thread }),
+        'x-codex-turn-metadata': JSON.stringify({
+          turn_id: turn,
+          thread_id: thread,
+          ...(options.kind === 'compaction' ? { request_kind: 'compaction' } : {}),
+        }),
       },
       input: [
-        {
+        ...Array.from({ length: options.duplicate ? 2 : 1 }, () => ({
           type: 'message',
           id: options.messageId ?? 'abc',
           role: 'user',
@@ -515,7 +561,17 @@ async function withMedia(
             { type: 'input_text', text: '检查图片' },
             ...images.map((_, i) => ({ ...imagePart, image_url: `[media:${i}]` })),
           ],
-        },
+        })),
+        ...(options.history
+          ? [
+              {
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: '收到' }],
+              },
+              { type: 'message', role: 'user', id: 'next', content: '继续' },
+            ]
+          : []),
       ],
     },
     paths,
@@ -558,6 +614,91 @@ test('later evidence uses a single verified request within this conversation, ev
   const thumb = await serveAttachment(s.db, 4, 0, 'thumb');
   expect(thumb.headers.get('content-type')).toBe('image/webp');
   expect((await new Bun.Image(await thumb.bytes()).metadata()).width).toBe(1);
+});
+
+test('a full-history continuation can supply an image without indexing the old prompt again', async () => {
+  const s = store();
+  await withMedia(s, '1', 'history', false, [png], { instructions: true });
+  await withMedia(s, '2', 'history', true, [png], { history: true });
+  expect(
+    await s.db
+      .query("SELECT message_index FROM interaction_messages WHERE request_id=2 AND side='input'")
+      .values(),
+  ).toEqual([[2]]);
+  expect(await messageAttachments(s, 1, 1)).toMatchObject({
+    recordId: 2,
+    laterRequestKind: 'turn',
+    items: [{ originalHash: hash(png) }],
+  });
+});
+
+test('a compaction replay is resolved by its own index and is excluded from message indexing', async () => {
+  const s = store();
+  await withMedia(s, '1', 'compact', false, [png], { instructions: true });
+  await withMedia(s, '2', 'compact', true, [png], { kind: 'compaction' });
+  expect(
+    await s.db.query('SELECT count(*) FROM interaction_messages WHERE request_id=2').values(),
+  ).toEqual([[0]]);
+  const result = await messageAttachments(s, 1, 1);
+  expect(result.recordId).toBe(2);
+  expect(result.laterRequestKind).toBe('compaction');
+  expect(result.items).toHaveLength(1);
+});
+
+test('fallback ignores empty keys and ambiguous replay keys', async () => {
+  const noKey = store();
+  await withMedia(noKey, '1', 'no-key', false, [png], { instructions: true, messageId: '' });
+  await withMedia(noKey, '2', 'no-key', true, [png], { messageId: '' });
+  expect((await messageAttachments(noKey, 1, 1)).items).toHaveLength(0);
+
+  const duplicate = store();
+  await withMedia(duplicate, '1', 'duplicate', false, [png], { instructions: true });
+  await withMedia(duplicate, '2', 'duplicate', true, [png], { duplicate: true });
+  expect((await messageAttachments(duplicate, 1, 1)).items).toHaveLength(0);
+});
+
+test('newer unrelated images do not displace the nearest compaction candidate', async () => {
+  const s = store();
+  await withMedia(s, '1', 'bounded', false, [png], { instructions: true });
+  await withMedia(s, '2', 'bounded', true, [png], { kind: 'compaction' });
+  for (let i = 3; i <= 6; i++)
+    await withMedia(s, String(i), 'bounded', true, [png], { messageId: 'different-' + i });
+  const result = await messageAttachments(s, 1, 1);
+  expect(result.recordId).toBe(2);
+  expect(result.laterRequestKind).toBe('compaction');
+});
+
+test('gallery retains compaction evidence without changing normal counts or representatives', async () => {
+  const s = store();
+  const other = Buffer.from(await new Bun.Image(png).resize(2, 2).png().bytes());
+  await withMedia(s, '1', 'gallery', true, [png]);
+  await withMedia(s, '2', 'gallery', true, [png, other], { kind: 'compaction' });
+  const gallery = await conversationAttachments(s, 1, 0, null);
+  expect(gallery.entries).toMatchObject([
+    {
+      recordId: 2,
+      compaction: true,
+      compactions: 1,
+      count: 0,
+      firstTurn: null,
+      lastTurn: null,
+      item: { originalHash: hash(other) },
+    },
+    {
+      recordId: 1,
+      compaction: false,
+      compactions: 1,
+      count: 1,
+      firstTurn: 1,
+      lastTurn: 1,
+      item: { originalHash: hash(png) },
+    },
+  ]);
+  const sources = await conversationAttachments(s, 1, 0, hash(png));
+  expect(sources.entries.map((e) => [e.turn, e.compaction])).toEqual([
+    [2, true],
+    [1, false],
+  ]);
 });
 
 test('same image in two user messages renders twice but the archive groups all positions', async () => {

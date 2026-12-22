@@ -6,6 +6,7 @@ import type {
   AttachmentPage,
   MessageAttachments,
 } from '../attachment-contracts';
+import { archiveLabel } from '../client/attachment-label';
 import { bytes } from '../client/format';
 import { readJson } from '../client/queries';
 import { EmptyState, ErrorState, Loading } from './Feedback';
@@ -22,7 +23,7 @@ function name(item: Attachment) {
 function Download({ file }: { file: FileRef }) {
   return (
     <a className="link small" download href={url(file)}>
-      下载{file.item.originalHash === file.item.storedHash ? '原件' : '副本'}
+      下载{archiveLabel(file.item).copy ? '审计副本' : '原件'}
     </a>
   );
 }
@@ -167,6 +168,7 @@ function Sources({ id, digest }: { id: number; digest: string }) {
               rel="noreferrer"
             >
               请求 {file.turn}
+              {file.compaction ? '（上下文压缩）' : ''}
             </a>
             <span> · {file.item.direction === 'output' ? '模型输出' : '输入'} · </span>
             <Download file={file} />
@@ -186,9 +188,13 @@ function Provenance({ id, entry }: { id: number; entry: AttachmentEntry }) {
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary>
-        {entry.count === 1
-          ? `来源 · 请求 ${entry.turn}`
-          : `${entry.count} 个请求 · 首次 ${entry.firstTurn} / 最近 ${entry.lastTurn}`}
+        {entry.count === 0
+          ? entry.compactions === 1
+            ? `仅见于请求 ${entry.turn}（上下文压缩）`
+            : `仅见于 ${entry.compactions} 个上下文压缩请求`
+          : entry.count === 1
+            ? `来源 · 请求 ${entry.turn}`
+            : `${entry.count} 个请求 · 首次 ${entry.firstTurn} / 最近 ${entry.lastTurn}`}
       </summary>
       {open && <Sources id={id} digest={entry.item.originalHash!} />}
     </details>
@@ -209,6 +215,7 @@ function Tiles({
       <div className="attachment-tiles">
         {files.map((file) => {
           const { item } = file;
+          const archive = archiveLabel(item);
           const entry = 'count' in file ? file : null;
           const label =
             item.name || (item.preview ? `图片 ${images.indexOf(file) + 1}` : name(item));
@@ -230,29 +237,19 @@ function Tiles({
                 </div>
               )}
               <div className="attachment-caption small">
-                <span>
-                  {entry &&
-                    (entry.input && entry.output
-                      ? '输入与模型输出 · '
-                      : entry.output
-                        ? '模型输出 · '
-                        : '输入 · ')}
-                  {item.preview ? item.name || item.preview.slice(6).toUpperCase() : item.mime}
-                  {item.size !== undefined && (
-                    <>
-                      {' '}
-                      ·{' '}
-                      {bytes(
-                        item.originalHash === item.storedHash
-                          ? item.size
-                          : (item.storedBytes ?? item.size),
-                      )}
-                    </>
-                  )}
-                </span>
+                <span>{archive.label}</span>
                 <Download file={file} />
               </div>
-              {item.changed && <p className="muted small">格式或大小与客户端上报的不同</p>}
+              <p className="muted small">
+                {entry?.input && entry.output ? '输入与模型输出 · ' : entry?.input ? '输入 · ' : ''}
+                {item.preview ? item.name || item.preview.slice(6).toUpperCase() : item.mime}
+                {item.size !== undefined &&
+                  ` · ${bytes(archive.copy ? (item.storedBytes ?? item.size) : item.size)}`}
+              </p>
+              {archive.note && <p className="muted small">{archive.note}</p>}
+              {item.changed && (
+                <p className="muted small">网关发出的格式或大小与客户端上报的不同</p>
+              )}
               {conversation && entry && <Provenance id={conversation} entry={entry} />}
             </div>
           );
@@ -271,7 +268,9 @@ export function ConversationAttachments({ id }: { id: number }) {
   if (!files.length) return <EmptyState title="这段会话暂无已归档附件" />;
   return (
     <div className="conversation-files">
-      <p className="muted small">按原件合并，展示最近收录的版本。展开来源可查看每次请求。</p>
+      <p className="muted small">
+        按原件合并，优先展示最近的普通请求。上下文压缩保留在来源中，不计入普通请求数。
+      </p>
       <Tiles files={files} conversation={id} />
       <More query={query} />
     </div>
@@ -325,11 +324,12 @@ export function InlineAttachments({ messageId, label }: { messageId: string; lab
                   href={`/?tab=requests&r=${data.recordId}`}
                 >
                   {data.laterTurn}
-                </a>{' '}
-                后来携带的图片，无法确认与最初发送的一致。
+                </a>
+                {data.laterRequestKind === 'compaction' ? '（上下文压缩）携带' : ' 后来携带'}
+                的图片，无法确认与最初发送的一致。
               </>
             ) : (
-              '发往模型的版本'
+              '随这条消息由网关发出'
             )}
           </div>
           <Tiles files={data.items.map((item) => ({ item, recordId: data.recordId }))} />

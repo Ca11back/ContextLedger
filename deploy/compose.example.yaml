@@ -1,7 +1,7 @@
 # 从项目根目录指定 --env-file 和 -f deploy/compose.example.yaml。
 services:
   contextledger:
-    image: local/contextledger:1.1.0
+    image: local/contextledger:1.2.0
     restart: unless-stopped
     depends_on:
       ledger-db:
