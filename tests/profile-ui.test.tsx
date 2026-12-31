@@ -1065,6 +1065,17 @@ function renderRequestReader(search: AppSearch, row: RequestRow | null, output: 
   }
 }
 
+test('the request reader explains the gateway limit for truncated image responses', () => {
+  const image = requestRow({ protocol: 'openai_image', truncated: true });
+  const html = renderRequestReader({}, image, null);
+  expect(html).toContain('图片响应超过网关的 1 MiB 采集上限');
+  expect(html).not.toContain('请求失败');
+  expect(renderRequestReader({}, { ...image, truncated: false }, null)).not.toContain('采集上限');
+  expect(renderRequestReader({}, { ...image, protocol: 'openai_responses' }, null)).toContain(
+    '网关只记录了这次回复的一部分。',
+  );
+});
+
 test('the search request reader shows operations, results, consuming turn and paged output', () => {
   const search: AppSearch = { tab: 'requests', r: 41 };
   const html = renderRequestReader(search, searchRow, 'Result <1> from the web');

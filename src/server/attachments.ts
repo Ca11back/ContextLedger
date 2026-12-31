@@ -110,17 +110,19 @@ export class AttachmentArchive {
       const db = this.store.db;
       await db
         .stageAttachments(async () => {
-          const totals = await db
+          const { n, bytes: pendingBytes } = (await db
             .query<{ n: number; bytes: number }>(
               'SELECT count(*) n,coalesce(sum(octet_length(payload)),0) bytes FROM attachment_inbox',
             )
-            .get();
-          if (
-            totals!.n >= 128 ||
-            totals!.bytes + bytes.length >
-              Math.min(64 * 1024 * 1024, this.store.config.maxStorageBytes / 4)
-          )
-            throw new LedgerError(507, 'storage_pressure');
+            .get())!;
+          const maxBytes = Math.min(64 * 1024 * 1024, this.store.config.maxStorageBytes / 4);
+          const full = n >= 128;
+          if (full || pendingBytes + bytes.length > maxBytes)
+            throw new LedgerError(507, 'storage_pressure', {
+              reason: full ? 'attachment_inbox_batches' : 'attachment_inbox_bytes',
+              pendingBatches: n,
+              pendingBytes,
+            });
           const result = await db
             .query('INSERT INTO attachment_inbox VALUES(?,?,?) ON CONFLICT DO NOTHING')
             .run(String(batch.id), Date.now() + lifetime, bytes);

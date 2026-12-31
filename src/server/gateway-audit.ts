@@ -132,7 +132,11 @@ export class GatewayAudit {
     result.gaps = state.gaps
       .filter((gap) => gap.expiresAt > now)
       .map(({ from, to, retryAt }) => ({ from, to, reason: retryAt ? 'saturated' : 'pending' }));
-    if (state.window) result.candidates = await this.storage.candidates(state.window, now);
+    if (state.window)
+      result.candidates = await this.storage.candidates(
+        state.runOrigin === 'scheduled' ? null : state.window,
+        now,
+      );
     if (
       result.candidates.length > visibleCandidates ||
       result.coverage.length > visibleWindows ||

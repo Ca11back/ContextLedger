@@ -550,7 +550,13 @@ export function RequestReader({ recordId, search }: { recordId: number; search: 
         {row?.partial && (
           <p className="note">回复不完整，可能是流中断或提前停止。可在网关日志中核对结束原因。</p>
         )}
-        {row?.truncated && <p className="note">网关只记录了这次回复的一部分。</p>}
+        {row?.truncated && (
+          <p className="note">
+            {row.protocol === 'openai_image'
+              ? '图片响应超过网关的 1 MiB 采集上限。归档中可能缺少生成的图片，请在客户端查看结果。'
+              : '网关只记录了这次回复的一部分。'}
+          </p>
+        )}
         {info ? (
           <SearchFacts info={info} search={search} />
         ) : row?.conversationId != null && row.turnIndex != null ? (

@@ -90,7 +90,12 @@ export interface GatewayWindow {
 }
 
 export type GatewayAuditReason =
-  'unknown_path' | 'unknown_scope' | 'unverified_identity' | 'zero_output' | 'error_log';
+  | 'unknown_path'
+  | 'unknown_scope'
+  | 'unverified_identity'
+  | 'positive_output'
+  | 'zero_output'
+  | 'error_log';
 
 export interface GatewayAuditCandidate {
   requestId: string;

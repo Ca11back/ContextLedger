@@ -295,10 +295,10 @@ export class AuditStorage {
           SELECT 1 FROM requests r WHERE c."userId"<>0 AND c."tokenId"<>0
             AND r.host_request_id=c."requestId" AND r.source=?
             AND r.user_id=c."userId"::text AND r.token_id=c."tokenId"::text
-        )`)
+        )
+        ORDER BY (reason='positive_output') DESC,"createdAt" DESC,"requestId"`)
             .all(JSON.stringify(candidates), source)
         : [];
-      incoming.sort((a, b) => b.createdAt - a.createdAt || a.requestId.localeCompare(b.requestId));
       const clipped = incoming.length > this.maxCandidates;
       incoming.length = Math.min(incoming.length, this.maxCandidates);
       const affectedCandidates = (await this.db
@@ -341,11 +341,13 @@ export class AuditStorage {
         DELETE FROM gateway_audit_candidates
         WHERE (source,created_at,request_id,user_id,token_id,type,reason) IN (
           SELECT source,created_at,request_id,user_id,token_id,type,reason
-          FROM gateway_audit_candidates ORDER BY observed_at DESC,created_at DESC,source,request_id,user_id,token_id,type,reason
+          FROM gateway_audit_candidates c
+          ORDER BY (reason='positive_output' AND observed_at>? AND ${noArchive}) DESC,
+            observed_at DESC,created_at DESC,source,request_id,user_id,token_id,type,reason
           OFFSET ?
         )
       `)
-        .run(this.maxCandidates);
+        .run(now - auditRetentionMs, this.maxCandidates);
       if (clipped || dropped.changes) state.candidatesClippedUntil = now + auditRetentionMs;
 
       const existing = await this.db
@@ -403,7 +405,7 @@ export class AuditStorage {
     });
   }
 
-  async candidates(window: GatewayWindow, now: number): Promise<GatewayAuditCandidate[]> {
+  async candidates(window: GatewayWindow | null, now: number): Promise<GatewayAuditCandidate[]> {
     const rows = await this.db
       .query<
         {
@@ -414,34 +416,46 @@ export class AuditStorage {
           events: number;
           types: number;
           reason: GatewayAuditReason;
-          deleted: number;
-          pending: number;
+          deleted: boolean;
+          pending: boolean;
         },
-        [string, number, number, number, number, number]
+        [string, number | null, number | null, number, number, number]
       >(`
       WITH matches AS (
         SELECT c.request_id,c.user_id,c.token_id,max(c.created_at) AS latest,
           sum(c.events) AS events,bool_or(c.type=2)::int+2*bool_or(c.type=5)::int AS types,
           CASE
             WHEN bool_or(c.reason='unverified_identity') THEN 'unverified_identity'
+            WHEN bool_or(c.reason='positive_output') THEN 'positive_output'
             WHEN bool_or(c.reason='zero_output') THEN 'zero_output'
             WHEN bool_or(c.reason='unknown_scope') THEN 'unknown_scope'
             WHEN bool_or(c.reason='unknown_path') THEN 'unknown_path'
             ELSE 'error_log'
           END AS reason
         FROM gateway_audit_candidates c
-        WHERE c.source=?1 AND c.created_at>=?2 AND c.created_at<?3 AND c.observed_at>?4 AND ${noArchive}
+        WHERE c.source=?1 AND (?2::bigint IS NULL OR (c.created_at>=?2 AND c.created_at<?3))
+          AND c.observed_at>?4 AND ${noArchive}
         GROUP BY c.request_id,c.user_id,c.token_id
-        ORDER BY latest DESC,c.request_id,c.user_id,c.token_id LIMIT ?6
+      ), candidates AS (
+        SELECT m.*,
+          EXISTS(SELECT 1 FROM gateway_audit_deletions d WHERE d.source=?1 AND d.request_id=m.request_id
+            AND d.user_id=m.user_id AND d.token_id=m.token_id AND d.removed_at>?4) AS deleted,
+          EXISTS(SELECT 1 FROM uploads u WHERE u.source=?1 AND u.state='partial' AND u.expires_at>?5
+            AND (u.hint::json->>'request_id')=m.request_id) AS pending
+        FROM matches m
       )
-      SELECT m.*,
-        EXISTS(SELECT 1 FROM gateway_audit_deletions d WHERE d.source=?1 AND d.request_id=m.request_id
-          AND d.user_id=m.user_id AND d.token_id=m.token_id AND d.removed_at>?4) AS deleted,
-        EXISTS(SELECT 1 FROM uploads u WHERE u.source=?1 AND u.state='partial' AND u.expires_at>?5
-          AND (u.hint::json->>'request_id')=m.request_id) AS pending
-      FROM matches m ORDER BY m.latest DESC,m.request_id,m.user_id,m.token_id
+      SELECT * FROM candidates
+      ORDER BY (reason='positive_output' AND NOT deleted AND NOT pending) DESC,
+        (reason='zero_output'),latest DESC,request_id,user_id,token_id LIMIT ?6
     `)
-      .all(this.source, window.from, window.to, now - auditRetentionMs, now, this.maxCandidates);
+      .all(
+        this.source,
+        window?.from ?? null,
+        window?.to ?? null,
+        now - auditRetentionMs,
+        now,
+        this.maxCandidates,
+      );
     return rows.map((row) => ({
       requestId: row.request_id,
       userId: row.user_id || null,

@@ -13,8 +13,8 @@ new-api logs who called which model and how many tokens they used, but not what 
 
 This plugin only sends data. You need a running ContextLedger service that new-api can reach, for example in the same Docker network. Follow the [deployment guide](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md) first.
 
-- The reporting scope controls described below are available in new-api v1.0.0-rc.53.
-- Upgrade to ContextLedger 1.2.0 first. Verify the version and wire 3 at `/healthz`.
+- Plugin 0.4.0 works with new-api v1.0.0 and v1.0.0-rc.53.
+- Upgrade to ContextLedger 1.2.0 or later first. Verify the version and wire 3 at `/healthz`.
 - It is not a channel type. It needs no vendor account or API key.
 
 ## Privacy
@@ -84,8 +84,9 @@ The collector keeps smaller lossy WebP copies at quality 60 by default without r
 ## Limits
 
 - The report hook allows four HTTP calls, each with up to 1 MiB of JSON. So one request can upload about 3 MiB of new content. A larger new conversation is saved as "incomplete" and finished by its next requests. Incomplete records that nobody finishes within 15 minutes are dropped.
-- new-api passes at most about 1 MiB of each reply to plugins. The rest cannot be saved.
-- When the gateway is busy or restarting, or the upload fails, some requests may not be saved.
+- new-api 1.0 keeps up to 1 MiB of each response for reports. Beyond that limit, it keeps only complete stream events before the cutoff and omits the body of a non-streaming response.
+- The [report queue](https://github.com/QuantumNous/new-api/blob/v1.0.0/pluginkit/v1.md#L2994-L3004) holds up to 256 requests and 64 MiB of request and response data combined. A single large request can exceed that budget and lose its report. Even after a successful attachment upload, ContextLedger needs the report to link the batch to its request.
+- Gateway restarts and upload failures can leave gaps in the archive.
 - Content is uploaded over the URL you configure. Use a private network or HTTPS.
 
 Embedding requests (`format=embedding`) are not sent to ContextLedger.

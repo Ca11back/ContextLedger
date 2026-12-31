@@ -46,17 +46,21 @@ export async function ingestHttp(
 ) {
   const started = performance.now();
   let receivedBytes = 0;
+  const read = (max: number) =>
+    readBounded(request, max, (size) => {
+      receivedBytes = size;
+    });
   let phase: FailurePhase = 'authorization';
   try {
     requireIngest(request, store.config);
     const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
     phase = 'read';
     if (contentType.split(';', 1)[0]?.trim() === attachmentContentType) {
-      await store.attachments.receive(() => readBounded(request, attachmentMaxBody));
+      await store.attachments.receive(() => read(attachmentMaxBody));
       return privateHeaders(new Response(null, { status: 202 }));
     }
     if (contentType.split(';', 1)[0]?.trim() === reportFailureContentType) {
-      const bytes = await readBounded(request, Math.min(256, store.config.maxBodyBytes));
+      const bytes = await read(Math.min(256, store.config.maxBodyBytes));
       let diagnostic: unknown;
       try {
         diagnostic = JSON.parse(bytes.toString('utf8'));
@@ -68,9 +72,7 @@ export async function ingestHttp(
       return privateHeaders(new Response(null, { status: 204 }));
     }
     if (!contentType.startsWith('application/json')) throw new LedgerError(415, 'json_required');
-    const bytes = await readBounded(request, store.config.maxBodyBytes, (size) => {
-      receivedBytes = size;
-    });
+    const bytes = await read(store.config.maxBodyBytes);
     phase = 'receive';
     const result = await receiver.receive(bytes);
     phase = 'response';
@@ -97,7 +99,7 @@ export async function ingestHttp(
       ledgerError?.code ?? (queryTimedOut(error) ? 'query_timeout' : 'internal_error'),
       receivedBytes,
       performance.now() - started,
-      ledgerError?.reason,
+      ledgerError?.limit,
     );
     return response;
   }

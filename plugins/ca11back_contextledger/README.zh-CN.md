@@ -11,8 +11,8 @@ new-api 的日志只记谁调了哪个模型、用了多少 token，不记聊了
 
 插件只负责发送。你需要先部署好 ContextLedger 服务，并且 new-api 能访问到它，比如放在同一个 Docker 网络里。部署步骤见[部署说明](https://github.com/Ca11back/ContextLedger/blob/main/deploy/README.md)。
 
-- 下文的「记录范围」配置可在 new-api v1.0.0-rc.53 上使用。
-- 请先升级到 ContextLedger 1.2.0，检查 `/healthz` 中的版本和 wire 3。
+- 插件 0.4.0 兼容 new-api v1.0.0 和 v1.0.0-rc.53。
+- 请先升级到 ContextLedger 1.2.0 或更高版本，检查 `/healthz` 中的版本和 wire 3。
 - 它不是渠道类型，不需要任何厂商账号或 API Key。
 
 ## 隐私
@@ -82,8 +82,9 @@ CL 在后台按原分辨率处理图片，默认 WebP 质量 60，仅在变小�
 ## 限制
 
 - 常规报告每次最多发 4 次 HTTP 请求，每次最多 1 MiB，所以一次请求最多补传约 3 MiB 新内容。更大的新对话会先标成「没传完」，由同一段对话后面的请求接着补齐。15 分钟内没补齐的会被丢弃。
-- new-api 每条回复最多交给插件约 1 MiB，超出部分存不下来。
-- 网关繁忙、重启或者上传失败时，个别请求可能漏记。
+- new-api 1.0 的报告最多保留 1 MiB 响应。超限时只保留截断前的完整流式事件，非流式响应不提供正文。
+- [报告队列](https://github.com/QuantumNous/new-api/blob/v1.0.0/pluginkit/v1.md#L2994-L3004)最多容纳 256 个请求，请求和响应数据合计最多 64 MiB。单个大请求也可能超限，导致网关丢弃报告。附件上传成功后，CL 仍需收到报告才能关联归档。
+- 网关重启或上传失败时，个别请求可能漏记。
 - 内容会发往你配置的地址，请走内网或 HTTPS。
 
 Embedding 请求（`format=embedding`）不会发送到 ContextLedger。

@@ -1,6 +1,6 @@
 # 部署和运维
 
-ContextLedger 1.2.0 只使用 PostgreSQL。服务启动时按顺序执行镜像内的 SQL 迁移，完成后才开始监听。推荐给 CL 单独的 PostgreSQL 19 实例、卷和内存预算。new-api 只需通过 HTTP 与 CL 通信。
+ContextLedger 1.2.1 只使用 PostgreSQL。服务启动时按顺序执行镜像内的 SQL 迁移，完成后才开始监听。推荐给 CL 单独的 PostgreSQL 19 实例、卷和内存预算。new-api 只需通过 HTTP 与 CL 通信。
 
 **从 0.x 升级会中断历史连续性。** 1.0 没有 SQLite 驱动或自动导入器。需要旧数据时保留旧库和对应的旧服务版本，另行安排离线转换及核对。直接启动 1.0 会在新数据库中开始收录。回退到旧服务后，切换期间写入 PostgreSQL 的请求仍只保存在 PostgreSQL 中。
 
@@ -12,8 +12,8 @@ ContextLedger 1.2.0 只使用 PostgreSQL。服务启动时按顺序执行镜像�
 bun install --frozen-lockfile
 bun run build
 bun run audit:client
-bun run package:runtime --output artifacts/contextledger-1.2.0
-docker build -t local/contextledger:1.2.0 artifacts/contextledger-1.2.0
+bun run package:runtime --output artifacts/contextledger-1.2.1
+docker build -t local/contextledger:1.2.1 artifacts/contextledger-1.2.1
 ```
 
 ## 使用 Compose
@@ -27,7 +27,9 @@ docker compose --env-file deploy/ledger.env -f deploy/compose.example.yaml up -d
 curl -fsS http://127.0.0.1:18740/healthz
 ```
 
-确认返回版本 `1.2.0`、`wire: [3]` 和 `entryCategory: true`。健康检查反映启动状态，查询能力可登录后通过活动总览确认。插件 0.4.0 使用 `http://contextledger:3000/api/ingest`、相同的来源和上传令牌。用一条测试请求核对请求详情、会话与费用。
+确认返回版本 `1.2.1`、`wire: [3]` 和 `entryCategory: true`。健康检查反映启动状态，查询能力可登录后通过活动总览确认。插件 0.4.0 使用 `http://contextledger:3000/api/ingest`、相同的来源和上传令牌。用一条测试请求核对请求详情、会话与费用。
+
+从 1.2.0 升级到 1.2.1 只需更换服务镜像。继续使用插件 0.4.0 和 wire 3，数据库结构不变。
 
 1.0.2 首次启动会将历史提问的去重标识从预览 JSON 提取到 `interaction_messages.input_key`，重建对应索引并更新统计信息。原始归档内容不变。迁移完成后，旧程序无法直接打开新版数据库。
 
@@ -92,13 +94,17 @@ pg_restore --exit-on-error -d ledger_restore ledger.dump
 | `LEDGER_GATEWAY_AUDIT_ACTIVE_HOURS` / `LEDGER_GATEWAY_AUDIT_TIME_ZONE` | 否 | 可选定时执行窗口，支持跨午夜。例如 `02:00-05:00` 与 `Asia/Shanghai`。无窗口时全天可执行。配置窗口后，未指定时区使用 UTC |
 | `LEDGER_NEW_API_CONSUMPTION_DISABLED_AT` | 否 | 运维确认 New API 消耗日志已关闭的 UTC 时间，格式为 `YYYY-MM-DDTHH:mm:ssZ`。重新开启后移除该项 |
 
+### 排查上传拒收
+
+查看服务日志中的 `ingest_outcome`。HTTP 507 的 `reason` 为 `attachment_inbox_batches` 或 `attachment_inbox_bytes` 时，附件暂存区已达到批数上限或无法容纳本批数据。`pending_batches` 和 `pending_bytes` 表示拒收前的暂存量，`received_bytes` 表示本次实际读取的字节数。`archive_budget` 表示归档空间预算不足。
+
 ### 官方日志查询与对账
 
 在 New API 的「安全与访问」为专用非 Root 管理员创建只勾选「日志读取」的 `nap_` 令牌，将令牌写入 CL 私有的 `ledger.env`。公网地址和带点的主机名使用 HTTPS。可信内网的单标签容器服务名（如 `http://new-api:3000`）、回环地址及 IPv4/IPv6 私有地址可使用 HTTP。按请求展开「网关日志」可查 New API 已有明细。配置完成后，通过一次短时窗的手动对账确认网关支持日志导出。
 
 网关配置留空可继续使用归档、读取和费用统计。网关地址、令牌或对账配置有误时，CL 暂停 New API 日志查询与对账，并在网关详情显示固定原因。
 
-CL 的费用展示使用本地归档。对账按日志时间查找缺档候选，手动对账最大选择 24 小时。低频定时对账可用上表设置开启，建议先观察短窗耗时和日志量。确认关掉了消耗日志时，记录核实时间以便界面提示覆盖不足。
+CL 的费用展示使用本地归档。对账按日志时间查找缺档候选，手动对账只展示所选时段的候选，最长 24 小时。定时对账展示最近 7 天内发现且仍保留的候选，优先显示有输出 Token 的待核实会话请求。零输出候选默认折叠。旧候选沿用原分类，重新检查对应时段后更新。低频定时对账可用上表设置开启，建议先观察短窗耗时和日志量。确认关掉了消耗日志时，记录核实时间以便界面提示覆盖不足。
 
 ## 安全
 
