@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import type { Envelope } from '../src/contracts';
@@ -124,6 +124,32 @@ test('disabled or excluded collection sends nothing, keeps scoped reports and fa
   ).batch.items;
   expect(items.filter((v) => v.data).map((v) => v.index)).toEqual([8, 9]);
   expect(items[0]!.reason).toBe('budget');
+});
+test('attachment pressure logs bytes read and inbox occupancy without exposing the batch', async () => {
+  const s = store();
+  const { batch } = capture([input]);
+  batch.items[0]!.data = 'data:image/png;base64,' + png.toString('base64');
+  const size = Buffer.byteLength(JSON.stringify(batch));
+  s.config.maxStorageBytes = 6 * size;
+  expect((await post(s, batch)).status).toBe(202);
+  const log = spyOn(console, 'info').mockImplementation(() => {});
+  try {
+    const response = await post(s, { ...batch, id: crypto.randomUUID() });
+    expect(response.status).toBe(507);
+    expect(await response.json()).toEqual({ error: 'storage_pressure' });
+    expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual({
+      event: 'ingest_outcome',
+      status: 507,
+      code: 'storage_pressure',
+      reason: 'attachment_inbox_bytes',
+      pending_batches: 1,
+      pending_bytes: size,
+      received_bytes: size,
+      duration_ms: expect.any(Number),
+    });
+  } finally {
+    log.mockRestore();
+  }
 });
 test('matches a report exactly, preserves compressed and original hashes, shares and releases blobs', async () => {
   const s = store();
