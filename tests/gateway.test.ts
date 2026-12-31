@@ -650,6 +650,73 @@ test('audit uses half-open timestamps and both types; repeats replace events and
   expect(calls).toHaveLength(4);
 });
 
+test('only verified conversation consumption with a positive token count is flagged', async () => {
+  const store = open();
+  const client = new GatewayClient(gateway, async (url) =>
+    exported(
+      url.searchParams.get('type') === '2'
+        ? [
+            row('positive'),
+            row('positive', { completion_tokens: 0 }),
+            row('claude', { other: '{"request_path":"/v1/messages"}' }),
+            row('zero', { completion_tokens: 0 }),
+            row('missing', { completion_tokens: null }),
+            row('invalid', { completion_tokens: '1' }),
+            row('unverified', { token_id: null }),
+            row('unknown', { other: '{"request_path":"/other"}' }),
+          ]
+        : [row('error', { type: 5 })],
+    ),
+  );
+  const audit = new GatewayAudit(store, client);
+  const { candidates } = await audit.compare({ from: second, to: second + 1 }, liveSignal());
+  expect(Object.fromEntries(candidates.map((c) => [c.requestId, c.reason]))).toEqual({
+    positive: 'positive_output',
+    claude: 'positive_output',
+    zero: 'zero_output',
+    missing: 'unknown_scope',
+    invalid: 'unknown_scope',
+    unverified: 'unverified_identity',
+    unknown: 'unknown_scope',
+    error: 'error_log',
+  });
+});
+
+test('scheduled results keep older positive candidates ahead of newer zero output across scans', async () => {
+  const store = open();
+  let now = (second + 900) * 1000;
+  const rows = [
+    row('older'),
+    ...Array.from({ length: 2000 }, (_, i) =>
+      row(`zero-${i}`, { created_at: second + 700, completion_tokens: 0 }),
+    ),
+  ];
+  const client = new GatewayClient({ ...gateway, auditEnabled: true }, async (url) => {
+    const from = Number(url.searchParams.get('start_timestamp'));
+    const end = Number(url.searchParams.get('end_timestamp'));
+    return exported(
+      url.searchParams.get('type') === '2'
+        ? rows.filter((item) => item.created_at >= from && item.created_at <= end)
+        : [],
+    );
+  });
+  const audit = new GatewayAudit(store, client, () => now);
+  expect((await audit.tick())?.candidates).toMatchObject([{ requestId: 'older' }]);
+  now += auditIntervalMs;
+  const result = await audit.tick();
+  expect(result?.window?.from).toBeGreaterThan(second);
+  expect(result?.truncated).toBe(true);
+  expect(result?.candidates).toHaveLength(100);
+  expect(result?.candidates[0]).toMatchObject({ requestId: 'older', reason: 'positive_output' });
+  const manual = await audit.compare({ from: second + 700, to: second + 701 }, liveSignal());
+  expect(manual.candidates).toHaveLength(100);
+  expect(manual.candidates.every((item) => item.reason === 'zero_output')).toBe(true);
+  now += auditIntervalMs;
+  expect((await audit.tick())?.candidates[0]?.requestId).toBe('older');
+  now += 7 * 86_400_000;
+  expect((await audit.view()).candidates).toEqual([]);
+});
+
 test('incomplete, invalid, wrong-type, and locked export responses commit no coverage', async () => {
   const window = { from: second, to: second + 1 };
   const last = { success: true, data: { count: 0 } };

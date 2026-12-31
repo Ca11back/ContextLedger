@@ -293,14 +293,15 @@ export function verifiedEvent(item: GatewayRow, userId: number, tokenId: number)
   return detailEvent(item, item.type);
 }
 
+const conversationPath =
+  /^\/(?:v1\/(?:chat\/completions|completions|responses(?:\/compact)?|messages|alpha\/search)|v1(?:beta)?\/models\/[^/]+:(?:generateContent|streamGenerateContent))$/;
+
 export function comparableEvent(item: GatewayRow) {
   const stream = object(item.other.stream_status);
   return (
     !item.otherMalformed &&
     typeof item.other.request_path === 'string' &&
-    /^\/(?:v1\/(?:chat\/completions|completions|responses(?:\/compact)?|messages|alpha\/search)|v1(?:beta)?\/models\/[^/]+:(?:generateContent|streamGenerateContent))$/.test(
-      item.other.request_path,
-    ) &&
+    conversationPath.test(item.other.request_path) &&
     item.other.violation_fee !== true &&
     item.other.is_task !== true &&
     !item.other.task_id &&
@@ -329,6 +330,8 @@ function auditEvent(item: GatewayRow, type: GatewayLogType): AuditEvent | null {
   if (userId === null || tokenId === null) reason = 'unverified_identity';
   else if (path.length === 0) reason = 'unknown_path';
   else if (type === 5) reason = 'error_log';
+  else if (conversationPath.test(path) && (count(row.completion_tokens) ?? 0) > 0)
+    reason = 'positive_output';
   else if (
     /^\/v1\/(?:chat\/completions|responses(?:\/compact)?)$/.test(path) &&
     row.completion_tokens === 0

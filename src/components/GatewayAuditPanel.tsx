@@ -38,6 +38,7 @@ const candidateReason = {
   unknown_path: '网关日志缺少可核实的请求路径',
   unknown_scope: '无法核实该请求属于归档范围',
   unverified_identity: '无法核实用户或 Key 身份',
+  positive_output: '有输出，未发现归档',
   zero_output: '输出为零，需核实归档条件',
   error_log: '发现网关错误日志',
 } satisfies Record<GatewayAuditCandidate['reason'], string>;
@@ -87,43 +88,62 @@ async function compare(window: GatewayWindow, signal: AbortSignal) {
   return response.json() as Promise<GatewayAuditResult>;
 }
 
+function CandidateList({ candidates }: { candidates: GatewayAuditCandidate[] }) {
+  if (!candidates.length) return null;
+  return (
+    <ul className="gateway-candidate-list">
+      {candidates.map((candidate) => (
+        <li key={JSON.stringify([candidate.requestId, candidate.userId, candidate.tokenId])}>
+          <div className="gateway-event-heading">
+            <code className="mono gateway-request-id">{candidate.requestId}</code>
+            <span className="tag quiet">{candidateStatus[candidate.status]}</span>
+          </div>
+          <p className="muted small">
+            <AuditTime seconds={candidate.createdAt} /> · {logTypes(candidate.types)}{' '}
+            {candidate.eventCount.toLocaleString()} 条
+            {candidate.userId !== null && ` · 用户 #${candidate.userId}`}
+            {candidate.tokenId !== null && ` · Key #${candidate.tokenId}`}
+            {' · '}
+            {candidateReason[candidate.reason]}
+          </p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function AuditCandidates({ result }: { result: GatewayAuditResult }) {
   if (result.candidates.length === 0 && result.status === 'idle') return null;
   const counts = { pending_verification: 0, upload_pending: 0, known_deleted: 0 };
-  for (const candidate of result.candidates) counts[candidate.status]++;
+  const visible: GatewayAuditCandidate[] = [];
+  const zero: GatewayAuditCandidate[] = [];
+  let positive = 0;
+  for (const candidate of result.candidates) {
+    counts[candidate.status]++;
+    if (candidate.status === 'pending_verification' && candidate.reason === 'positive_output')
+      positive++;
+    if (candidate.reason === 'zero_output') zero.push(candidate);
+    else visible.push(candidate);
+  }
+  const retention = retentionLabel(result.limits.retentionSeconds);
   return (
     <section className="gateway-candidates" aria-label="对账候选">
-      <h3>对账候选</h3>
+      <h3>
+        对账候选 · {result.runOrigin === 'scheduled' ? `近 ${retention} 发现` : '本次检查时段'}
+      </h3>
       <p>候选来自可见网关日志，仍需结合采集范围与本地线索确认。</p>
       <p className="muted small">
-        {candidateStatus.pending_verification} {counts.pending_verification.toLocaleString()} ·{' '}
-        {candidateStatus.upload_pending} {counts.upload_pending.toLocaleString()} ·{' '}
-        {candidateStatus.known_deleted} {counts.known_deleted.toLocaleString()}
+        当前显示 {result.candidates.length} 条 · 待核实 {counts.pending_verification}（其中有输出{' '}
+        {positive}） · 上传中 {counts.upload_pending} · 已知删除 {counts.known_deleted}
         {' · 保留 '}
-        {retentionLabel(result.limits.retentionSeconds)}，至多{' '}
-        {result.limits.candidates.toLocaleString()} 条
+        {retention}，至多 {result.limits.candidates.toLocaleString()} 条
       </p>
-      {result.candidates.length > 0 ? (
-        <ul className="gateway-candidate-list">
-          {result.candidates.map((candidate) => (
-            <li key={JSON.stringify([candidate.requestId, candidate.userId, candidate.tokenId])}>
-              <div className="gateway-event-heading">
-                <code className="mono gateway-request-id">{candidate.requestId}</code>
-                <span className="tag quiet">{candidateStatus[candidate.status]}</span>
-              </div>
-              <p className="muted small">
-                <AuditTime seconds={candidate.createdAt} /> · {logTypes(candidate.types)}{' '}
-                {candidate.eventCount.toLocaleString()} 条
-                {candidate.userId !== null && ` · 用户 #${candidate.userId}`}
-                {candidate.tokenId !== null && ` · Key #${candidate.tokenId}`}
-                {' · '}
-                {candidateReason[candidate.reason]}
-              </p>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="muted">当前没有保留的候选。</p>
+      <CandidateList candidates={visible} />
+      {zero.length > 0 && (
+        <details className="gateway-coverage">
+          <summary>零输出候选（{zero.length}）</summary>
+          <CandidateList candidates={zero} />
+        </details>
       )}
     </section>
   );
