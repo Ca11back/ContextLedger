@@ -1,15 +1,15 @@
 import {
   type FailureContext,
   failureDiagnostic,
+  type IngestLimit,
   queryTimedOut,
-  type StagingLimitReason,
 } from './diagnostics';
 
 export class LedgerError extends Error {
   constructor(
     public status: number,
     public code: string,
-    public reason?: StagingLimitReason,
+    public limit?: IngestLimit,
   ) {
     super(code);
   }

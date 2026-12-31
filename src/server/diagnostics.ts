@@ -27,7 +27,14 @@ const endpointNames = [
   'gateway_audit',
 ] as const;
 export type DiagnosticEndpoint = (typeof endpointNames)[number];
-export type StagingLimitReason = 'active_upload_count' | 'reserved_bytes';
+export type IngestLimit =
+  | 'active_upload_count'
+  | 'reserved_bytes'
+  | {
+      reason: 'attachment_inbox_batches' | 'attachment_inbox_bytes';
+      pendingBatches: number;
+      pendingBytes: number;
+    };
 export type FailurePhase = 'authorization' | 'read' | 'receive' | 'response' | 'maintenance';
 export const reportFailureContentType = 'application/vnd.contextledger.report-failure+json';
 const reportFailurePhases = {
@@ -127,12 +134,30 @@ export function failureDiagnostic(error: unknown, context?: FailureContext, ledg
   );
 }
 
+function limitFields(code: string, limit?: IngestLimit) {
+  if (code === 'staging_limit' && (limit === 'active_upload_count' || limit === 'reserved_bytes'))
+    return { reason: limit };
+  if (code === 'record_exceeds_storage_budget') return { reason: 'archive_budget' };
+  if (
+    code === 'storage_pressure' &&
+    limit &&
+    typeof limit === 'object' &&
+    (limit.reason === 'attachment_inbox_batches' || limit.reason === 'attachment_inbox_bytes')
+  )
+    return {
+      reason: limit.reason,
+      pending_batches: bounded(limit.pendingBatches, 128),
+      pending_bytes: bounded(limit.pendingBytes, 64 * 1024 * 1024),
+    };
+  return {};
+}
+
 export function ingestDiagnostic(
   status: number,
   code: string,
   receivedBytes: number,
   durationMs: number,
-  reason?: StagingLimitReason,
+  limit?: IngestLimit,
 ) {
   const allowed = Object.hasOwn(statuses, code) ? statuses[code] : undefined;
   const safeCode =
@@ -145,10 +170,7 @@ export function ingestDiagnostic(
       event: 'ingest_outcome',
       status: safeCode === 'internal_error' ? 500 : status,
       code: safeCode,
-      ...(safeCode === 'staging_limit' &&
-      (reason === 'active_upload_count' || reason === 'reserved_bytes')
-        ? { reason }
-        : {}),
+      ...limitFields(safeCode, limit),
       received_bytes: bounded(receivedBytes, 1024 * 1024 * 1024),
       duration_ms: bounded(durationMs, 86_400_000),
     }),
